@@ -125,11 +125,14 @@ class CrawlCliTest(CliTestCase):
         self.assertTrue(all(p.startswith("/channels/") for p in paths[2:-5]))
 
     def test_page_ladder_is_planned(self) -> None:
-        code, payload = self.run_cli(
-            "routes", "--pages", "3", "--no-categories", "--no-channels", "--no-top", "--no-tag-index"
-        )
+        code, payload = self.run_cli("routes", "--pages", "3", "--categories", "gaming", "--no-channels", "--no-top", "--no-tag-index",)
         self.assertEqual(code, 0)
-        self.assertEqual([r["path"] for r in payload["routes"]], ["/page1", "/page2", "/page3"])
+        # Depth belongs to the route: the server honours /gaming/page3 and
+        # serves nothing useful at /page3 for this purpose.
+        route = payload["routes"][0]
+        self.assertEqual(route["path"], "/gaming")
+        self.assertEqual(route["paths"], 3)
+        self.assertEqual(payload["total_requests"], 3)
 
 
 class QueryCliTest(CliTestCase):

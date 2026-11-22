@@ -88,8 +88,12 @@ class Route:
     def page_paths(self) -> list[str]:
         if self.max_pages <= 1:
             return [self.path]
-        # The numeric ladder is the only paging the server honours.
-        return [self.path] + [f"/page{n}" for n in range(2, self.max_pages + 1)]
+        # The numeric ladder is the only paging the server honours, and it hangs
+        # off the route itself: /gaming/page50 moves, /page50 does not repeat
+        # /gaming. Measured 2026-11-22: /memes/page1../memes/page999 all serve
+        # fresh items, and /memes/page1000 is a 404.
+        base = self.path.rstrip("/")
+        return [self.path] + [f"{base}/page{n}" for n in range(2, self.max_pages + 1)]
 
 
 @dataclass
@@ -134,18 +138,21 @@ def plan_routes(
     tag_index: bool = True,
     page_ladder: int = 0,
 ) -> list[Route]:
-    """Build the route list. Defaults read every category and channel once."""
+    """Build the route list. Defaults read every category and channel once.
+
+    `page_ladder` is the depth every feed route reaches on its own path, so
+    `--pages 999` reads `/gaming`, `/gaming/page2`, ... `/gaming/page999`.
+    Depth belongs to the route because that is where the server honours it.
+    """
     routes: list[Route] = []
-    if page_ladder > 0:
-        routes.extend(Route(f"/page{n}", "feed", f"page{n}") for n in range(1, page_ladder + 1))
     for category in DEFAULT_CATEGORIES if categories is None else categories:
         category = category.strip("/ ")
         if category:
-            routes.append(Route(f"/{category}", "feed", category))
+            routes.append(Route(f"/{category}", "feed", category, max_pages=page_ladder))
     for channel in DEFAULT_CHANNELS if channels is None else channels:
         channel = channel.strip("/ ")
         if channel:
-            routes.append(Route(f"/channels/{channel}", "feed", f"channel:{channel}"))
+            routes.append(Route(f"/channels/{channel}", "feed", f"channel:{channel}", max_pages=page_ladder))
     if top_memes:
         routes.extend(Route(f"/top-memes/{period}", "feed", f"top:{period}") for period in TOP_MEMES_PERIODS)
     for tag in tags or []:
@@ -155,7 +162,7 @@ def plan_routes(
     for user in users or []:
         user = user.strip("/ ")
         if user:
-            routes.append(Route(f"/user/{user}", "profile", f"user:{user}"))
+            routes.append(Route(f"/user/{user}", "profile", f"user:{user}", max_pages=page_ladder))
     if tag_index:
         routes.append(Route("/memepedia", "tag-index", "memepedia"))
     return routes
