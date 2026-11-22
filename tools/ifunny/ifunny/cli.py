@@ -299,8 +299,22 @@ def cmd_export(args) -> int:
         result["vocabulary"] = dataset_mod.write_vocabulary(store, os.path.join(out_dir, "vocabulary.json"))
     if args.s3_bucket:
         plan = export_mod.plan_s3([out_dir], args.s3_bucket, args.s3_prefix or "ifunny", root=out_dir)
-        result["s3"] = export_mod.upload_s3(plan, dry_run=args.s3_dry_run)
+        if args.s3_parallel:
+            result["s3"] = export_mod.upload_s3_parallel(
+                plan,
+                profile=args.profile,
+                region=args.region,
+                dry_run=args.s3_dry_run,
+                log=print,
+            )
+        else:
+            result["s3"] = export_mod.upload_s3(plan, dry_run=args.s3_dry_run)
     _emit(result)
+    s3 = result.get("s3") or {}
+    # A dry run did no transfer, so it cannot have failed one. Any other result
+    # that reports `uploaded: false` is a failure.
+    if s3 and s3.get("reason") != "dry run" and not s3.get("uploaded"):
+        return 1
     return 0
 
 
@@ -539,6 +553,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("--s3-bucket", default="")
     p_export.add_argument("--s3-prefix", default="ifunny")
     p_export.add_argument("--s3-dry-run", action="store_true")
+    p_export.add_argument("--s3-parallel", action="store_true", help="upload with the thread pool")
+    p_export.add_argument("--profile", default="", help="AWS profile for the upload")
+    p_export.add_argument("--region", default="", help="AWS region for the upload")
 
     p_export.set_defaults(func=cmd_export)
 
