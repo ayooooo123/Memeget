@@ -86,15 +86,22 @@ class ByteCeilingTest(unittest.TestCase):
         store = self._store(3, self.cdn.base)
         client = HttpClient(self.cdn.base, requests_per_second=1000, cache_dir=None)
         out = os.path.join(self.tmp, "media")
+        manifest = os.path.join(self.tmp, "manifest.jsonl")
         try:
             # One worker makes the reservation order fixed; with several, which
             # file meets the ceiling depends on thread timing.
             report = media.download_media(
                 store, client, out, limit=3, max_bytes=250_000, media_types=("picture",), workers=1
             )
+            media.media_manifest(store, out, manifest)
         finally:
             client.close()
             store.close()
+        with open(manifest, encoding="utf-8") as fh:
+            kept = sorted(json.loads(line)["id"] for line in fh)
+        # The two highest-smile memes keep their files. The old loop took rows
+        # from the end of the list, so the ceiling dropped the best one, M0.
+        self.assertEqual(kept, ["M0", "M1"])
         self.assertEqual(report.bytes, 200_000)
         self.assertEqual(report.downloaded, 2)
         self.assertEqual(report.stopped_reason, "byte ceiling reached")

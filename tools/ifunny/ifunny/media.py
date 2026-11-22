@@ -274,16 +274,19 @@ def download_media(
             report.downloaded += 1
             report.bytes += size
 
-    pending = [r for r in records if r]
+    # The rows arrive highest smiles first, and the workers take them in that
+    # order, so a byte ceiling or a CDN stop keeps the best files. The old
+    # `list.pop()` took the lowest-smile row first.
+    pending = iter([r for r in records if r])
     errors: list[BaseException] = []
     blocked: list[CdnBlocked] = []
 
     def runner():
         while True:
             with thread_lock:
-                if not pending or blocked:
-                    return
-                record = pending.pop()
+                record = None if blocked else next(pending, None)
+            if record is None:
+                return
             try:
                 work(record)
             except BaseException as err:  # one worker must not kill the others
