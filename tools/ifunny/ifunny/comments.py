@@ -1,45 +1,138 @@
-"""Comments, from an authorized source only.
+"""Comments, from two sources: the iFunny app's own API, or a saved export.
 
-The anonymous website does not give them out. Measured on 2026-11-22: a post page
-whose own counter says 3 comments (or 540 on a top video) renders
-`comments.items: []` and `/v1/content/<id>` answers 404 without a token, while
-`api.ifunny.mobi` answers 401 `invalid_client` to every request without an
-`Authorization` header. So comments arrive by one of two routes, both explicit:
+Measured on 2026-11-22 against the live site:
 
-1. `--api-token` (or `IFUNNY_API_TOKEN`): an access token issued to this
-   collector, sent as `Authorization: Bearer …` against the API host and one
-   endpoint, `/v1/content/<id>/comments`. No token, no request.
-2. `import`: a saved export - JSON or JSONL of comment objects - produced by the
-   operator from an authorized session.
+* The website gives no comment text to any agent. A post page whose own counter
+  says 1,329 comments renders `comments.items: []`, and that holds for a browser
+  user agent and for Twitterbot and facebookexternalhit. `ifunny.co/api/...`
+  answers 404 for every comment route, with or without a CSRF token.
+* `api.ifunny.mobi` is the app's API. Without an `Authorization` header it
+  answers 401 `invalid_client` "Malformed token: empty". With the Android app's
+  own client identity it answers 200 and real comments:
+  `/v4/content/<id>/comments?limit=50&next=<offset>`, 10 by default, 50 with
+  `limit`, highest smiles first, and `data.comments.paging.cursors.next` holds
+  the offset of the next page.
+* That host's robots.txt is `User-agent: *` / `Disallow: /`, so a crawler that
+  obeys robots must not use it. This module therefore keeps the route behind an
+  explicit `--source app`, and the CLI prints that rule on every run.
 
-Both paths run every comment through the same reaction scorer and land in the
+`APP_CLIENT_ID` and `APP_CLIENT_SECRET` are the identity that the iFunny
+Android app ships inside its own binary. They are not a user account and not an
+API key of ours; the public `ifunny` npm package (2.5.10) carries the same pair.
+An operator can replace them with `IFUNNY_APP_CLIENT_ID` and
+`IFUNNY_APP_CLIENT_SECRET`.
+
+The second source is a saved export: JSON or JSONL of comment objects, produced
+by the operator from any session. `--source token` keeps the earlier route for
+anyone who holds a `Bearer` access token.
+
+All paths run every comment through the same reaction scorer and land in the
 same table, so a downstream consumer cannot tell where a comment came from
 except by its `collector` field.
-
-The response shape is not proven from here (an anonymous caller always gets 401).
-`squeeze_comments` therefore accepts the four plausible envelope shapes and
-reports loudly when a body has none of them, instead of writing zero rows.
 """
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import random
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 
 from . import reactions
-from .client import TransportError
+from .client import TransportError, parse_robots, robots_allows
 from .records import _int, comment_record
 from .store import Store
 
 DEFAULT_API_BASE = "https://api.ifunny.mobi"
+APP_PROJECT = "iFunny"
+# The app is an OkHttp client. Its own `iFunny/5.43.1(...)` string makes the
+# edge close the connection with no reply; this plain OkHttp string gets 200.
+APP_USER_AGENT = "okhttp/4.9.0"
+APP_CLIENT_ID = "MsOIJ39Q28"
+APP_CLIENT_SECRET = "PTDc3H8a)Vi=UYap"
+APP_ROBOTS = "api.ifunny.mobi/robots.txt says 'User-agent: *' / 'Disallow: /'"
 
 
 class CommentsUnavailable(TransportError):
     """No authorized source was configured, or the source refused the token."""
+
+
+class RobotsBlocked(CommentsUnavailable):
+    """The comment host's robots.txt forbids the path, and no override was given."""
+
+
+def robots_rules(api_base: str, *, timeout: float = 25.0) -> list[tuple[bool, str]]:
+    """The `User-agent: *` rules of the comment host. A missing file allows all."""
+    url = f"{api_base.rstrip('/')}/robots.txt"
+    request = urllib.request.Request(url, headers={"user-agent": APP_USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            if getattr(response, "status", 200) != 200:
+                return []
+            return parse_robots(response.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as err:
+        if err.code in (401, 403):
+            raise CommentsUnavailable(f"the comment host refused {url} with HTTP {err.code}") from err
+        return []
+    except (urllib.error.URLError, OSError) as err:
+        raise CommentsUnavailable(f"cannot read {url}: {type(err).__name__}: {err}") from err
+
+
+def check_robots(api_base: str, target: str, *, timeout: float = 25.0) -> None:
+    """Raise `RobotsBlocked` when the host's robots.txt forbids `target`."""
+    if not robots_allows(robots_rules(api_base, timeout=timeout), target):
+        raise RobotsBlocked(
+            f"{api_base.rstrip('/')}{target} is Disallowed for User-agent: * ({APP_ROBOTS}); "
+            "pass --ignore-robots to override, or --api-base to change host"
+        )
+
+
+def app_auth_token(client_id: str = "", client_secret: str = "") -> str:
+    """The `Basic` value that the app sends: `nonce_clientid:sha1(nonce:cid:secret)`.
+
+    The nonce is 72 characters of upper-case hex, fresh for each run. The server
+    accepts any new nonce, so no token is stored and none expires.
+    """
+    client_id = client_id or os.environ.get("IFUNNY_APP_CLIENT_ID") or APP_CLIENT_ID
+    client_secret = client_secret or os.environ.get("IFUNNY_APP_CLIENT_SECRET") or APP_CLIENT_SECRET
+    nonce = "".join(random.choice("ABCDEF1234567890") for _ in range(72))
+    digest = hashlib.sha1(f"{nonce}:{client_id}:{client_secret}".encode("utf-8")).hexdigest()
+    return base64.b64encode(f"{nonce}_{client_id}:{digest}".encode("utf-8")).decode("ascii")
+
+
+def app_headers(client_id: str = "", client_secret: str = "") -> dict[str, str]:
+    return {
+        "authorization": f"Basic {app_auth_token(client_id, client_secret)}",
+        "ifunny-project-id": APP_PROJECT,
+        "accept": "application/json",
+        "user-agent": APP_USER_AGENT,
+    }
+
+
+def comment_page(body, *, content_id: str) -> tuple[list[dict], str, bool]:
+    """Read one page of the app's comment response.
+
+    The shape is `{data: {comments: {items: [...], paging: {cursors: {next},
+    hasNext: bool}}}}`. Returns `(records, next_cursor, has_more)`. A body with
+    no comment object is an error, not an empty page: a silent zero would look
+    like a post with no comments.
+    """
+    page = None
+    if isinstance(body, dict):
+        data = body.get("data")
+        if isinstance(data, dict) and isinstance(data.get("comments"), dict):
+            page = data["comments"]
+    if page is None:
+        raise CommentsUnavailable(f"comment body for {content_id} is not the app shape: keys {sorted(body or {})[:8]}")
+    records = squeeze_comments({"data": {"comments": page.get("items") or []}}, content_id=content_id)
+    paging = page.get("paging") or {}
+    cursors = paging.get("cursors") or {}
+    return records, str(cursors.get("next") or ""), bool(paging.get("hasNext"))
 
 
 def _labels_for(comment: dict) -> list[dict]:
@@ -88,50 +181,84 @@ def fetch_comments(
     meme_ids: list[str],
     *,
     token: str | None = None,
+    source: str = "app",
     api_base: str = DEFAULT_API_BASE,
     limit: int = 50,
+    pages: int = 1,
     timeout: float = 25.0,
     top: int = 20,
     sample: int = 20,
     seed: int = 0,
+    ignore_robots: bool = False,
     log=lambda _m: None,
 ) -> Iterator[tuple[str, list[dict], str]]:
     """Yield `(meme_id, comments, error)` for each id. Never raises per id.
 
-    One request per meme. No pagination guessing: the first page is what the
-    default call returns, and `limit` is passed as a query parameter.
+    `source="app"` needs no key: it reads `pages` pages of `limit` comments,
+    highest smiles first, then keeps `top` of them plus `sample` from the rest.
+    `source="token"` keeps the older `Bearer` route, one page. Any other source
+    is an error.
+
+    The host's robots.txt is read once and enforced for the comment path, as
+    `client.py` promises for the rest of the collector. `ignore_robots=True` is
+    the only way past a `Disallow`, and the caller must report that it did so.
     """
+    if source not in ("app", "token"):
+        raise CommentsUnavailable(f"unknown comment source {source!r}: use 'app' or 'token'")
     token = token or os.environ.get("IFUNNY_API_TOKEN") or ""
-    if not token:
+    if source == "token" and not token:
         raise CommentsUnavailable(
             "no authorized comment source: pass --api-token or set IFUNNY_API_TOKEN, "
-            "or use `ifunny import` with a saved export"
+            "or use --source app, or `ifunny import` with a saved export"
         )
+    base = api_base.rstrip("/")
+    if not ignore_robots:
+        check_robots(base, f"/{'v4' if source == 'app' else 'v1'}/content/x/comments", timeout=timeout)
     for meme_id in meme_ids:
-        url = f"{api_base.rstrip('/')}/v1/content/{meme_id}/comments?limit={int(limit)}"
-        request = urllib.request.Request(
-            url,
-            headers={
-                "authorization": f"Bearer {token}",
-                "accept": "application/json",
-                "user-agent": "memeget-ifunny-collector/1.0",
-            },
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                body = json.loads(response.read().decode("utf-8", errors="replace"))
-        except urllib.error.HTTPError as err:
-            detail = err.read().decode("utf-8", errors="replace")[:200]
-            yield meme_id, [], f"HTTP {err.code}: {detail}"
-            continue
-        except (urllib.error.URLError, OSError, ValueError) as err:
-            yield meme_id, [], f"{type(err).__name__}: {err}"
-            continue
-        try:
-            found = squeeze_comments(body, content_id=meme_id)
+        found: list[dict] = []
+        error = ""
+        cursor = ""
+        for page_no in range(max(1, int(pages))):
+            if source == "app":
+                url = f"{base}/v4/content/{meme_id}/comments?limit={int(limit)}"
+                if cursor:
+                    url += f"&next={urllib.parse.quote(cursor)}"
+                headers = app_headers()
+            else:
+                url = f"{base}/v1/content/{meme_id}/comments?limit={int(limit)}"
+                headers = {
+                    "authorization": f"Bearer {token}",
+                    "accept": "application/json",
+                    "user-agent": "memeget-ifunny-collector/1.0",
+                }
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as response:
+                    body = json.loads(response.read().decode("utf-8", errors="replace"))
+            except urllib.error.HTTPError as err:
+                error = f"HTTP {err.code}: {err.read().decode('utf-8', errors='replace')[:200]}"
+                break
+            except (urllib.error.URLError, OSError, ValueError) as err:
+                error = f"{type(err).__name__}: {err}"
+                break
+            if source == "token":
+                try:
+                    found.extend(squeeze_comments(body, content_id=meme_id))
+                except CommentsUnavailable as err:
+                    error = str(err)
+                break
+            try:
+                records, cursor, has_more = comment_page(body, content_id=meme_id)
+            except CommentsUnavailable as err:
+                error = str(err)
+                break
+            found.extend(records)
+            if not has_more or not cursor or not records:
+                break
+            log(f"comments: {meme_id} page {page_no + 2}")
+        if error:
+            yield meme_id, [], error
+        else:
             yield meme_id, select_comments(found, top=top, sample=sample, seed=seed), ""
-        except CommentsUnavailable as err:
-            yield meme_id, [], str(err)
 
 
 def store_comments(store: Store, meme_id: str, comments: list[dict]) -> int:

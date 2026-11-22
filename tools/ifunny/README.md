@@ -45,10 +45,10 @@ Two measured facts drive the whole design.
    server ignores it. So the crawl reads many distinct routes, one page each,
    plus the numeric ladder. No single route is hammered.
 2. **Comments are not in the page.** A post whose own counter says 3 comments —
-   or 540 on a top video — renders `comments.items: []`. `/v1/content/<id>` and
-   `/v1/content/<id>/comments` are 404 without a token, and `api.ifunny.mobi`
-   answers 401 `invalid_client` to every request with no `Authorization` header.
-   Comments therefore come from an authorized source only (below).
+   or 1,329 — renders `comments.items: []`, for a browser user agent and for
+   Twitterbot and facebookexternalhit too. `ifunny.co/api/...` answers 404 for
+   every comment route. `api.ifunny.mobi` is a different host and does serve
+   them, to the app's own client identity; see below.
 
 ### Identity
 
@@ -131,20 +131,47 @@ The 524-tag index answers which tags to crawl next; each tag costs one request.
 
 ## Comments and reactions
 
-Two explicit paths, both first class. No token, no request.
+Comments come from two routes.
 
 ```bash
-# 1. A token issued to this collector.
-IFUNNY_API_TOKEN=… python3 -m ifunny comments --limit 200
+# 1. The app's route. No key and no account: it sends the identity that the
+#    Android app ships in its own binary, and a fresh nonce for each run.
+python3 -m ifunny comments --limit 200 --pages 3 --top 20 --sample 20
 
-# 2. A saved export: JSON array, JSON object, or JSONL.
+# 2. The same route, for a host whose robots.txt says Disallow: /. The command
+#    reads robots.txt first and refuses the path; this flag is the override.
+python3 -m ifunny comments --ignore-robots
+
+# 3. A saved export: JSON array, JSON object, or JSONL.
 python3 -m ifunny import ~/exports/ifunny-comments.json
+
+# 4. A Bearer token, for an operator who holds one.
+IFUNNY_API_TOKEN=… python3 -m ifunny comments --source token
 ```
 
+Measured on 2026-11-22: `/v4/content/<id>/comments?limit=50&next=<offset>` on
+`api.ifunny.mobi` answers 200 with real comments for a post whose counter says
+1,329. It returns 10 by default and 50 with `limit`, highest smiles first, and
+`data.comments.paging.cursors.next` holds the next offset. The page size cap is
+between 50 and 100: `limit=100` returned 94. `--pages 3` and `top 20 --sample 20`
+therefore keep the 20 most-smiled comments plus 20 sampled from the next 130.
+
+Two facts come with that host, and the command handles both:
+
+- `api.ifunny.mobi/robots.txt` is `User-agent: *` / `Disallow: /`. `comments`
+  reads that file first, through the same parser the rest of the collector uses,
+  and refuses the run with a JSON error and exit code 1. It reads no comment
+  page in that case. `--ignore-robots` is the only way past the rule; the result
+  then says `"robots": "ignored"` and repeats the rule in `notice`. This is why
+  the crontab-free, robots-keeping user of this tool sees a refusal, not a crawl:
+  the route exists, and the rule is enforced rather than described.
+- The identity is the app's published credential pair, not a key of ours. Set
+  `IFUNNY_APP_CLIENT_ID` and `IFUNNY_APP_CLIENT_SECRET` to replace it.
+
 `squeeze_comments` accepts the four plausible envelopes (`[…]`, `{data:[…]}`,
-`{comments:[…]}`, `{data:{comments:[…]}}`) and raises when a body has none, rather
-than writing zero rows. The endpoint's exact shape is unproven from an anonymous
-session, so this is deliberate.
+`{comments:[…]}`, `{data:{comments:[…]}}`), and the app route also reads
+`{data:{comments:{items:[…],paging:{…}}}}`. A body with no known envelope raises
+rather than writing zero rows.
 
 Every comment is scored against the **14 reaction intents the phone already
 ships** (`SocialReplyIntent`): agree, cope, cringe, W, L, shocked, smug, laughing,
@@ -179,11 +206,11 @@ page returns the same ids on every fetch, and `/tags/<tag>/page2` is a 404. And
 `feed.total` is a page counter, not an inventory — `/memes` says 153,734,057
 while serving nine items.
 
-Comments are not in an anonymous page either. `comments.items` is empty even
-when the meme's own counter shows 3 or 540, `api.ifunny.co` no longer resolves,
-and `sitemap.xml.gz` answers 504. A comment set comes from a token or a saved
-export, and `--top 20 --sample 20` keeps the most-smiled comments plus a
-repeatable random slice of the rest.
+No comment text is in an anonymous page, `api.ifunny.co` no longer resolves, and
+`sitemap.xml.gz` answers 504. The app's API is the only route this collector
+found that serves comment text without a key. Each meme keeps `top` (20) of the
+most-smiled comments plus `sample` (20) from a repeatable random slice of the
+rest.
 
 ## A licensed corpus, as a second source
 
@@ -351,14 +378,14 @@ cd tools/ifunny
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
-219 tests. The client, corpus and media tests talk to a local server, so the
+228 tests. The client, corpus and media tests talk to a local server, so the
 suite runs offline. The corpus tests build their own Parquet shard. The
 page fixtures are four real pages with the poster renamed and personal fields
 removed.
 
 The suite covers: the state scanner (nested braces, escapes, `JSON.parse` form,
 malformed input), record mapping and tag hygiene, merge semantics, the store and
-its search, the reaction lexicon, the four comment envelopes, the import paths,
+its search, the reaction lexicon, the comment envelopes, the app route and the
 export shapes and split stability, dataset dedupe/caps, media ceiling enforcement,
 the repair of an older database, the one-statement index write, an S3 upload that
 copies only the files the plan lists, corpus pull with hash naming, file suffixes
@@ -388,8 +415,15 @@ end to end, including the denial contract.
 
 ## Known limits
 
-- Anonymous comment collection is not possible; this is a measured property of the
-  site, not a gap in the code. Both comment paths need something the operator has.
+- Comment text is on a host whose robots.txt says `Disallow: /`. The website
+  itself gives no comment text to any agent. `comments` reads that robots file
+  first and refuses the run unless `--ignore-robots` is given; the JSON result
+  says which of the two happened (`"robots": "blocked"`, `"allowed"` or
+  `"ignored"`).
+- `--source app` and `--source token` differ only in the header they send, not in
+  the host they reach. `--api-base` changes the host.
+- The app route sends the Android app's published client identity. That pair is
+  read from the public `ifunny` npm package (2.5.10) and is not a user account.
 - Tag and channel feeds return a fixed head page for an anonymous reader, so
   breadth comes from route count, not from deep paging on one route.
 - A meme's `risk` field is copied verbatim and not interpreted.

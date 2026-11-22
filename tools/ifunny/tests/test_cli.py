@@ -280,10 +280,64 @@ class QueryCliTest(CliTestCase):
             sorted(hit["label"] for hit in payload["results"][0]["reactions"]), ["cope", "laughing"]
         )
 
-    def test_comments_command_without_a_token_exits_with_a_hint(self) -> None:
-        code, payload = self.run_cli("comments", "--ids", "AAA111")
+    def test_comments_with_source_token_and_no_token_exits_with_a_hint(self) -> None:
+        code, payload = self.run_cli("comments", "--ids", "AAA111", "--source", "token")
         self.assertEqual(code, 2)
         self.assertIn("token", json.dumps(payload).lower())
+
+    def test_comments_blocks_on_robots_and_names_the_override(self) -> None:
+        # The host says Disallow: / for everything.
+        def behaviour(handler):
+            if handler.path == "/robots.txt":
+                return _reply(handler, 200, "text/plain", "User-agent: *\nDisallow: /\n")
+            return _reply(handler, 200, "application/json", "{}")
+
+        self.server.behaviour = behaviour
+        code, payload = self.run_cli("comments", "--ids", "AAA111", "--api-base", self.server.base)
+        self.assertEqual(code, 1, payload)
+        self.assertEqual(payload["robots"], "blocked")
+        self.assertIn("--ignore-robots", payload["errors"][0])
+        self.assertEqual(payload["comments_new"], 0)
+
+    def test_comments_reads_the_app_route_when_robots_allows_it(self) -> None:
+        body = {
+            "data": {
+                "comments": {
+                    "items": [{"id": "c1", "text": "lmao", "num": {"smiles": 5}, "user": {"nick": "a"}}],
+                    "paging": {"cursors": {"next": ""}, "hasNext": False},
+                }
+            }
+        }
+
+        def behaviour(handler):
+            if handler.path == "/robots.txt":
+                return _reply(handler, 200, "text/plain", "User-agent: *\nAllow: /\n")
+            return _reply(handler, 200, "application/json", json.dumps(body))
+
+        self.server.behaviour = behaviour
+        code, payload = self.run_cli("comments", "--ids", "AAA111", "--api-base", self.server.base)
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(payload["comments_new"], 1)
+        self.assertEqual(payload["robots"], "allowed")
+        self.assertEqual(payload["source"], "app")
+
+    def test_the_override_is_recorded_in_the_result(self) -> None:
+        body = {"data": {"comments": {"items": [{"id": "c2", "text": "ok", "num": {"smiles": 1}}],
+                                      "paging": {"cursors": {"next": ""}, "hasNext": False}}}}
+
+        def behaviour(handler):
+            if handler.path == "/robots.txt":
+                return _reply(handler, 200, "text/plain", "User-agent: *\nDisallow: /\n")
+            return _reply(handler, 200, "application/json", json.dumps(body))
+
+        self.server.behaviour = behaviour
+        code, payload = self.run_cli(
+            "comments", "--ids", "AAA111", "--api-base", self.server.base, "--ignore-robots"
+        )
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(payload["robots"], "ignored")
+        self.assertIn("ignored by request", payload["notice"])
+        self.assertEqual(payload["comments_new"], 1)
 
     def test_import_pages_from_saved_html(self) -> None:
         path = os.path.join(self.tmp, "page.html")

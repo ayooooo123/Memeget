@@ -232,26 +232,52 @@ def cmd_comments(args) -> int:
             (max(1, int(args.limit)),),
         ).fetchall()
         ids = [row["id"] for row in rows]
+    _robots_notice = f"{args.api_base} says 'User-agent: *' / 'Disallow: /'"
     log(f"comments: {len(ids)} memes")
     fetched = 0
     stored = 0
     errors: list[str] = []
-    for meme_id, items, error in comments_mod.fetch_comments(
-        ids,
-        token=args.api_token,
-        api_base=args.api_base,
-        limit=args.page_size,
-        timeout=args.timeout,
-        top=args.top,
-        sample=args.sample,
-        seed=args.seed,
-    ):
+    try:
+        stream = comments_mod.fetch_comments(
+            ids,
+            token=args.api_token,
+            source=args.source,
+            api_base=args.api_base,
+            limit=args.page_size,
+            pages=args.pages,
+            timeout=args.timeout,
+            top=args.top,
+            sample=args.sample,
+            seed=args.seed,
+            ignore_robots=args.ignore_robots,
+            log=log,
+        )
+        first = next(stream, None)
+    except comments_mod.RobotsBlocked as err:
+        _emit({"memes": len(ids), "comments_fetched": 0, "comments_new": 0, "errors": [str(err)],
+               "source": args.source, "robots": "blocked", "notice": _robots_notice})
+        return 1
+    except comments_mod.CommentsUnavailable as err:
+        _emit({"memes": len(ids), "comments_fetched": 0, "comments_new": 0, "errors": [str(err)],
+               "source": args.source, "robots": "unknown", "notice": _robots_notice})
+        return 2
+    for meme_id, items, error in ([first] if first is not None else []) + list(stream):
         if error:
             errors.append(f"{meme_id}: {error}")
             continue
         fetched += len(items)
         stored += comments_mod.store_comments(store, meme_id, items)
-    _emit({"memes": len(ids), "comments_fetched": fetched, "comments_new": stored, "errors": errors[:20]})
+    _emit(
+        {
+            "memes": len(ids),
+            "comments_fetched": fetched,
+            "comments_new": stored,
+            "errors": errors[:20],
+            "source": args.source,
+            "robots": "ignored" if args.ignore_robots else "allowed",
+            "notice": f"robots.txt ignored by request: {_robots_notice}" if args.ignore_robots else "",
+        }
+    )
     return 0 if not errors else 1
 
 
@@ -487,16 +513,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_import.add_argument("path")
     p_import.set_defaults(func=cmd_import)
 
-    p_comments = sub.add_parser("comments", help="fetch comments with an API token")
+    p_comments = sub.add_parser("comments", help="fetch comments: the app's route (no key) or a Bearer token")
     add_common(p_comments)
     add_transport(p_comments)
     p_comments.add_argument("--ids", default="", help="comma list; empty selects the most-commented memes")
     p_comments.add_argument("--limit", type=int, default=200, help="how many memes to select")
-    p_comments.add_argument("--page-size", type=int, default=50)
+    p_comments.add_argument("--page-size", type=int, default=50, help="10 to 50; 94 was the most one page returned")
+    p_comments.add_argument("--pages", type=int, default=1, help="pages per meme, highest smiles first")
+    p_comments.add_argument("--source", choices=["app", "token"], default="app",
+                            help="app: the Android app's route, no key (its host says Disallow: /); token: Bearer")
     p_comments.add_argument("--top", type=int, default=20, help="keep this many most-smiled comments")
     p_comments.add_argument("--sample", type=int, default=20, help="plus this many random others")
-    p_comments.add_argument("--api-token", default="")
+    p_comments.add_argument("--api-token", default="", help="Bearer token for --source token")
     p_comments.add_argument("--api-base", default=comments_mod.DEFAULT_API_BASE)
+    p_comments.add_argument("--ignore-robots", action="store_true",
+                            help="go past a Disallow rule of the comment host (default: block)")
     p_comments.set_defaults(func=cmd_comments)
 
     p_search = sub.add_parser("search", help="query the local corpus")

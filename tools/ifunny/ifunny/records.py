@@ -153,8 +153,16 @@ def meme_record(item: dict, *, origin: dict | None = None, collected_at: str | N
     return record
 
 
+def _num(item: dict, key: str):
+    """A counter from the app's `num` object, or from a flat export entry."""
+    num = item.get("num")
+    if isinstance(num, dict):
+        return num.get(key)
+    return None
+
+
 def comment_record(item: dict, *, content_id: str, parent_id: str = "", collected_at: str | None = None) -> dict | None:
-    """Build a comment record from an authorized API or export entry."""
+    """Build a comment record from the app's API response or an export entry."""
     if not isinstance(item, dict):
         return None
     comment_id = _text(item.get("id"))
@@ -169,9 +177,9 @@ def comment_record(item: dict, *, content_id: str, parent_id: str = "", collecte
         "text": text,
         "nick": _text(item.get("nick")) or _text((item.get("user") or {}).get("nick") if isinstance(item.get("user"), dict) else ""),
         "user_id": _text(item.get("user_id")) or _text((item.get("user") or {}).get("id") if isinstance(item.get("user"), dict) else ""),
-        "smiles": _int(item.get("smiles")),
+        "smiles": _int(item.get("smiles")) or _int(_num(item, "smiles")),
         "created": _int(item.get("date")) or _int(item.get("created")),
-        "is_reply": bool(parent_id or item.get("parent_id")),
+        "is_reply": bool(parent_id or item.get("parent_id") or item.get("is_reply")),
         "collector": COLLECTOR,
         "collected_at": collected_at or utc_now_iso(),
     }
