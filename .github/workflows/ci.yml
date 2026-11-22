@@ -1,7 +1,9 @@
 name: CI
 
-# Native Android host tests on pull requests and pushes. The retired Expo app
-# no longer needs Node, TypeScript, or Jest in this workflow.
+# Two jobs with no shared state: the Python tests for the iFunny collector in
+# tools/ifunny, and the native Android host tests. The retired Expo app no
+# longer needs Node, TypeScript, or Jest here. Neither job touches the network;
+# the collector's transport tests start their own local server.
 
 on:
   pull_request:
@@ -16,6 +18,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  ifunny-collector:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install pyarrow
+      - run: python -m unittest discover -s tests -p 'test_*.py'
+        working-directory: tools/ifunny
+
   native:
     runs-on: ubuntu-latest
     timeout-minutes: 45

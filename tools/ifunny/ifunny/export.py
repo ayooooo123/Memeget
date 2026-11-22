@@ -1,0 +1,298 @@
+"""Export a collected corpus for training, evaluation, or object storage.
+
+Three output shapes, each matched to a consumer:
+
+* `jsonl`  - one record per line, UTF-8, no indentation. The universal format;
+  any training script can stream it.
+* `parquet` - columnar and compressed, roughly 5-10x smaller than JSONL. This is
+  what a fine-tune should read. Needs `pyarrow`, which is optional.
+* `splits` - deterministic train/validation/test assignment by a hash of the
+  meme id, so a rebuild never moves a meme between splits and an evaluation set
+  stays disjoint from training.
+
+S3 is a plain `aws s3 cp` away; `plan_s3` computes the object keys and the
+expected transfer size so a caller can check the bill before running anything.
+Uploading itself is left to the AWS CLI, which already carries the operator's
+credentials and retries.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+from dataclasses import dataclass
+
+from .store import Store, attach_tags
+
+SPLITS = ("train", "validation", "test")
+DEFAULT_SPLIT_WEIGHTS = {"train": 0.9, "validation": 0.05, "test": 0.05}
+
+
+def split_for(meme_id: str, weights: dict[str, float] | None = None) -> str:
+    """Deterministic split from the meme id.
+
+    A hash, not a random draw, and not a modulo of the row number: adding new
+    memes later must not reshuffle the old ones, and the evaluation slice must
+    stay the same across rebuilds.
+    """
+    weights = weights or DEFAULT_SPLIT_WEIGHTS
+    digest = hashlib.sha256(("split:" + meme_id).encode("utf-8")).digest()
+    point = int.from_bytes(digest[:8], "big") / float(1 << 64)
+    ceiling = 0.0
+    for name in SPLITS:
+        ceiling += float(weights.get(name, 0.0))
+        if point < ceiling:
+            return name
+    return SPLITS[-1]
+
+
+def write_jsonl(store: Store, path: str, *, kind: str = "memes", since: int = 0, with_reactions: bool = True) -> int:
+    """Stream records to JSONL. Returns the number of lines written."""
+    from . import reactions
+
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    count = 0
+    with open(path, "w", encoding="utf-8") as fh:
+        if kind == "memes":
+            for record in attach_tags(store, list(store.iter_records(kind="memes", since=since))):
+                record["split"] = split_for(record["id"])
+                if with_reactions:
+                    record["text_reactions"] = reactions.meme_text_reactions(record)
+                fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+                count += 1
+        elif kind == "comments":
+            for record in store.iter_records(kind="comments"):
+                fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+                count += 1
+        elif kind == "tagging":
+            count = _write_tagging_pairs(store, fh)
+        else:
+            raise ValueError(f"unknown export kind {kind!r}")
+    return count
+
+
+def _write_tagging_pairs(store: Store, fh) -> int:
+    """One example per meme: the text views a tagging model learns from.
+
+    `targets` is the tag list. `views` is every free text field a person might
+    type to recall the meme, which is the actual training signal for the
+    "tag with any word the user might use" goal.
+    """
+    count = 0
+    for record in attach_tags(store, list(store.iter_records(kind="memes"))):
+        views = []
+        for field in ("title", "caption", "caption_bottom", "ocr"):
+            value = record.get(field) or ""
+            if value.strip():
+                views.append({"field": field, "text": value.strip()})
+        if not record["tags"] and not views:
+            continue
+        fh.write(
+            json.dumps(
+                {
+                    "id": record["id"],
+                    "split": split_for(record["id"]),
+                    "views": views,
+                    "targets": record["tags"],
+                    "smiles": record["smiles"],
+                    "created": record["created"],
+                    "creator": record["creator"].get("nick", ""),
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            + "\n"
+        )
+        count += 1
+    return count
+
+
+def write_splits(store: Store, out_dir: str, *, weights: dict[str, float] | None = None) -> dict:
+    """Write one JSONL per split plus a manifest. Returns the manifest."""
+    os.makedirs(out_dir, exist_ok=True)
+    handles = {name: open(os.path.join(out_dir, f"{name}.jsonl"), "w", encoding="utf-8") for name in SPLITS}
+    from . import reactions
+
+    counts = {name: 0 for name in SPLITS}
+    try:
+        for record in attach_tags(store, list(store.iter_records(kind="memes"))):
+            name = split_for(record["id"], weights)
+            record["split"] = name
+            record["text_reactions"] = reactions.meme_text_reactions(record)
+            handles[name].write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+            counts[name] += 1
+    finally:
+        for handle in handles.values():
+            handle.close()
+    manifest = {
+        "records": sum(counts.values()),
+        "splits": counts,
+        "weights": dict(weights or DEFAULT_SPLIT_WEIGHTS),
+        "rule": "sha256('split:' + meme_id), uniform over [0,1), cumulative weights",
+    }
+    with open(os.path.join(out_dir, "manifest.json"), "w", encoding="utf-8") as fh:
+        json.dump(manifest, fh, indent=2)
+        fh.write("\n")
+    return manifest
+
+
+def _parquet_schema():
+    import pyarrow as pa
+
+    return pa.schema(
+        [
+            ("id", pa.string()),
+            ("split", pa.string()),
+            ("media_type", pa.string()),
+            ("title", pa.string()),
+            ("caption", pa.string()),
+            ("ocr", pa.string()),
+            ("tags", pa.list_(pa.string())),
+            ("smiles", pa.int64()),
+            ("comment_count", pa.int64()),
+            ("created", pa.int64()),
+            ("creator_nick", pa.string()),
+            ("media_fingerprint", pa.string()),
+            ("media_url", pa.string()),
+            ("page_url", pa.string()),
+            ("text_reactions", pa.string()),
+        ]
+    )
+
+
+def write_parquet(store: Store, path: str, *, batch: int = 20_000) -> int:
+    """Write memes to Parquet. Raises ImportError when pyarrow is absent."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from . import reactions
+
+    schema = _parquet_schema()
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    written = 0
+    writer = pq.ParquetWriter(path, schema, compression="zstd")
+    try:
+        rows: list[dict] = []
+
+        def flush() -> None:
+            nonlocal written
+            if not rows:
+                return
+            writer.write_table(pa.Table.from_pylist(rows, schema=schema))
+            written += len(rows)
+            rows.clear()
+
+        for record in attach_tags(store, list(store.iter_records(kind="memes"))):
+            rows.append(
+                {
+                    "id": record["id"],
+                    "split": split_for(record["id"]),
+                    "media_type": record.get("media_type", ""),
+                    "title": record.get("title", ""),
+                    "caption": record.get("caption", ""),
+                    "ocr": record.get("ocr", ""),
+                    "tags": list(record.get("tags") or []),
+                    "smiles": int(record.get("smiles") or 0),
+                    "comment_count": int(record.get("comment_count") or 0),
+                    "created": int(record.get("created") or 0),
+                    "creator_nick": (record.get("creator") or {}).get("nick", ""),
+                    "media_fingerprint": record.get("media_fingerprint", ""),
+                    "media_url": record.get("media_url", ""),
+                    "page_url": record.get("page_url", ""),
+                    "text_reactions": json.dumps(reactions.meme_text_reactions(record), separators=(",", ":")),
+                }
+            )
+            if len(rows) >= batch:
+                flush()
+        flush()
+    finally:
+        writer.close()
+    return written
+
+
+@dataclass
+class S3Plan:
+    local_files: list[str]
+    bucket: str
+    prefix: str
+    total_bytes: int
+    root: str = ""
+
+    def objects(self) -> list[dict]:
+        """Every file that will land in the bucket, with its key.
+
+        The upload is recursive, so the plan must walk subdirectories too. The
+        key is the path relative to `root`, which keeps `splits/train.jsonl`
+        under `splits/` in the bucket.
+        """
+        out = []
+        root = self.root or (os.path.dirname(os.path.abspath(self.local_files[0])) if self.local_files else "")
+        for path in self.local_files:
+            rel = os.path.relpath(os.path.abspath(path), root) if root else os.path.basename(path)
+            out.append(
+                {
+                    "local": path,
+                    "key": f"{self.prefix.strip('/')}/{rel.replace(os.sep, '/')}",
+                    "bytes": os.path.getsize(path),
+                }
+            )
+        return out
+
+    def as_dict(self) -> dict:
+        return {
+            "bucket": self.bucket,
+            "prefix": self.prefix,
+            "files": self.objects(),
+            "total_bytes": self.total_bytes,
+            "total_gigabytes": round(self.total_bytes / 1_000_000_000, 4),
+        }
+
+    def command(self) -> list[str]:
+        if not self.local_files:
+            return []
+        return [
+            "aws",
+            "s3",
+            "cp",
+            "--recursive",
+            "--only-show-errors",
+            (self.root or os.path.dirname(os.path.abspath(self.local_files[0]))) + "/",
+            f"s3://{self.bucket}/{self.prefix.strip('/')}/",
+        ]
+
+
+def plan_s3(local_files: list[str], bucket: str, prefix: str, root: str = "") -> S3Plan:
+    """Expand files and directories into the exact object list.
+
+    A directory expands recursively, because the upload command is recursive and
+    a plan that skipped subdirectories would understate the bill.
+    """
+    files: list[str] = []
+    for entry in local_files:
+        if os.path.isdir(entry):
+            for base, _dirs, names in os.walk(entry):
+                files.extend(os.path.join(base, name) for name in sorted(names))
+        elif os.path.isfile(entry):
+            files.append(entry)
+    files = sorted(dict.fromkeys(files))
+    total = sum(os.path.getsize(p) for p in files)
+    return S3Plan(local_files=files, bucket=bucket, prefix=prefix, total_bytes=total, root=root)
+
+
+def upload_s3(plan: S3Plan, *, dry_run: bool = False) -> dict:
+    """Run `aws s3 cp --recursive`. Caller needs the AWS CLI and credentials."""
+    cmd = plan.command()
+    if not cmd:
+        return {"uploaded": False, "reason": "no files"}
+    if dry_run:
+        return {"uploaded": False, "reason": "dry run", "command": cmd, "plan": plan.as_dict()}
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    return {
+        "uploaded": result.returncode == 0,
+        "command": cmd,
+        "stdout": result.stdout[-4000:],
+        "stderr": result.stderr[-4000:],
+        "plan": plan.as_dict(),
+    }

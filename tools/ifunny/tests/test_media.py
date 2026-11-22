@@ -1,0 +1,136 @@
+"""Media download: byte ceiling, content-addressed names, and the manifest."""
+
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import tempfile
+import threading
+import unittest
+
+from ifunny import media
+from ifunny.client import HttpClient
+from ifunny.records import meme_record
+from ifunny.store import Store
+
+
+class _Cdn:
+    """A tiny CDN that serves one fixed body to any path."""
+
+    def __init__(self, body: bytes) -> None:
+        self.body = body
+        self.requests: list[str] = []
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                outer.requests.append(self.path)
+                self.send_response(200)
+                self.send_header("content-type", "image/jpeg")
+                self.send_header("content-length", str(len(outer.body)))
+                self.end_headers()
+                self.wfile.write(outer.body)
+
+            def log_message(self, *_args):
+                return
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class ByteCeilingTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="ifunny-media-")
+        self.cdn = _Cdn(b"x" * 100_000)
+
+    def tearDown(self) -> None:
+        self.cdn.close()
+
+    def _store(self, count: int, url_base: str) -> Store:
+        store = Store(os.path.join(self.tmp, "c.sqlite3"))
+        for n in range(count):
+            store.upsert_meme(
+                meme_record(
+                    {
+                        "id": f"M{n}",
+                        "url": f"{url_base}/images/{n}.jpg",
+                        "type": "picture",
+                        "media_url": f"{url_base}/images/{n}.jpg",
+                        "tags": ["t"],
+                        "smiles": count - n,
+                    }
+                ),
+                source="t",
+            )
+        return store
+
+    def test_the_ceiling_is_never_exceeded_and_no_partial_file_stays(self) -> None:
+        store = self._store(3, self.cdn.base)
+        client = HttpClient(self.cdn.base, requests_per_second=1000, cache_dir=None)
+        out = os.path.join(self.tmp, "media")
+        try:
+            report = media.download_media(
+                store, client, out, limit=3, max_bytes=250_000, media_types=("picture",)
+            )
+        finally:
+            client.close()
+            store.close()
+        self.assertLessEqual(report.bytes, 250_000)
+        self.assertEqual(report.downloaded, 2)
+        self.assertEqual(report.stopped_reason, "byte ceiling reached")
+        leftovers = [name for name in os.listdir(out) if name.endswith(".part")]
+        self.assertEqual(leftovers, [])
+        self.assertEqual(sum(os.path.getsize(os.path.join(out, name)) for name in os.listdir(out)), report.bytes)
+
+    def test_zero_budget_downloads_nothing(self) -> None:
+        store = self._store(1, self.cdn.base)
+        client = HttpClient(self.cdn.base, requests_per_second=1000, cache_dir=None)
+        try:
+            report = media.download_media(
+                store, client, os.path.join(self.tmp, "media"), limit=1, max_bytes=0, media_types=("picture",)
+            )
+        finally:
+            client.close()
+            store.close()
+        self.assertEqual(report.downloaded, 0)
+        self.assertEqual(report.stopped_reason, "byte ceiling reached")
+        self.assertEqual(self.cdn.requests, [])
+
+    def test_the_manifest_lists_only_files_on_disk(self) -> None:
+        store = self._store(2, self.cdn.base)
+        client = HttpClient(self.cdn.base, requests_per_second=1000, cache_dir=None)
+        out = os.path.join(self.tmp, "media")
+        try:
+            media.download_media(store, client, out, limit=2, max_bytes=1_000_000, media_types=("picture",))
+        finally:
+            client.close()
+        manifest = os.path.join(out, "manifest.jsonl")
+        rows = media.media_manifest(store, out, manifest)
+        store.close()
+        self.assertEqual(rows, 2)
+        with open(manifest, encoding="utf-8") as fh:
+            lines = [line for line in fh if line.strip()]
+        self.assertEqual(len(lines), 2)
+        for line in lines:
+            self.assertTrue(os.path.exists(json.loads(line)["media_path"]))
+
+
+class TargetPathTest(unittest.TestCase):
+    def test_a_fingerprint_names_the_file_and_the_type_picks_the_extension(self) -> None:
+        path = media.target_path("/tmp/x", "abc123", "https://img.getfn.io/images/abc123_1.mp4", "video")
+        self.assertEqual(path, "/tmp/x/abc123.mp4")
+
+    def test_an_unknown_extension_falls_back_to_the_media_type(self) -> None:
+        path = media.target_path("/tmp/x", "", "https://img.getfn.io/images/abc", "picture")
+        self.assertTrue(path.endswith(".jpg"))
+
+
+if __name__ == "__main__":
+    unittest.main()

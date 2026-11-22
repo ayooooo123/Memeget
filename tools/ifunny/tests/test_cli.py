@@ -1,0 +1,235 @@
+"""End-to-end tests through the real CLI, against a local scripted server.
+
+These run `main(argv)` exactly as an operator or another agent would, so a broken
+option, a wrong default, or a JSON payload that is not parseable is caught here
+rather than in a consumer.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import tempfile
+import threading
+import unittest
+
+from ifunny import cli
+from tests.test_client import _Server, _reply
+
+
+def state_page(items: list[dict]) -> str:
+    payload = {"feed": {"items": items, "pagination": {"hasNext": False, "next": ""}}}
+    return (
+        "<!DOCTYPE html><html><body><div id='App'></div>"
+        "<script>window.__INITIAL_STATE__=" + json.dumps(payload) + "</script></body></html>"
+    )
+
+
+FEED_ITEMS = [
+    {
+        "id": "AAA111",
+        "link": "https://ifunny.co/picture/AAA111",
+        "canonical": "https://ifunny.co/picture/a-crying-wojak-AAA111",
+        "url": "https://img.getfn.io/images/" + "1a" * 20 + "_1.jpg",
+        "type": "picture",
+        "title": "a crying wojak in the rain",
+        "ocr": "cope",
+        "tags": ["wojak", "crying", "gaming"],
+        "smiles": 42,
+        "comments": 3,
+        "created": 1700000001,
+        "creator": {"id": "u1", "nick": "ExamplePoster", "profileUrl": "/user/ExamplePoster"},
+        "size": {"w": 640, "h": 480},
+        "thumb": {"m": "https://imageproxy.getfn.io/x.jpg"},
+    },
+    {
+        "id": "BBB222",
+        "link": "https://ifunny.co/picture/BBB222",
+        "url": "https://img.getfn.io/images/" + "2b" * 20 + "_1.jpg",
+        "type": "video",
+        "title": "distracted boyfriend",
+        "ocr": "",
+        "tags": ["template", "girlfriend"],
+        "smiles": 7,
+        "comments": 0,
+        "created": 1700000002,
+        "creator": {"id": "u2", "nick": "SecondPoster", "profileUrl": "/user/SecondPoster"},
+        "size": {"w": 0, "h": 0},
+    },
+]
+
+
+class CliTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.server = _Server()
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.tmp = tempfile.mkdtemp(prefix="ifunny-cli-")
+        self.db = os.path.join(self.tmp, "corpus.sqlite3")
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+    def run_cli(self, *argv: str) -> tuple[int, dict]:
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = cli.main(["--db", self.db, *argv])
+        text = buffer.getvalue().strip()
+        return code, json.loads(text) if text else {}
+
+    def crawl(self) -> dict:
+        self.server.behaviour = lambda handler: _reply(handler, 200, "text/html", state_page(FEED_ITEMS))
+        code, payload = self.run_cli(
+            "crawl",
+            "--base", self.server.base,
+            "--rate", "1000",
+            "--no-cache",
+            "--categories", "gaming",
+            "--no-channels",
+            "--no-top",
+            "--no-tag-index",
+        )
+        self.assertEqual(code, 0, payload)
+        return payload
+
+
+class CrawlCliTest(CliTestCase):
+    def test_a_crawl_stores_the_feed(self) -> None:
+        payload = self.crawl()
+        self.assertEqual(payload["report"]["memes_new"], 2)
+        self.assertEqual(payload["store"]["memes"], 2)
+        self.assertEqual(payload["store"]["unique_tags"], 5)
+        self.assertEqual(payload["transport"]["statuses"], {"200": 2})  # robots.txt + the one feed page
+
+    def test_the_denial_leaves_an_empty_store_and_a_nonzero_exit(self) -> None:
+        self.server.behaviour = lambda handler: _reply(handler, 401, "text/plain", "denied")
+        code, payload = self.run_cli(
+            "crawl", "--base", self.server.base, "--rate", "1000", "--no-cache", "--categories", "gaming",
+            "--no-channels", "--no-top", "--no-tag-index",
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("401", payload["report"]["stop_reason"])
+        self.assertEqual(payload["store"]["memes"], 0)
+        self.assertEqual(len(self.server.requests), 1)
+
+    def test_routes_lists_what_a_crawl_would_do(self) -> None:
+        code, payload = self.run_cli("routes", "--categories", "gaming,memes")
+        self.assertEqual(code, 0)
+        paths = [r["path"] for r in payload["routes"]]
+        self.assertEqual(paths[:2], ["/gaming", "/memes"])
+        self.assertIn("/top-memes/day", paths)
+        self.assertIn("/memepedia", paths)
+        self.assertTrue(all(p.startswith("/channels/") for p in paths[2:-5]))
+
+    def test_page_ladder_is_planned(self) -> None:
+        code, payload = self.run_cli(
+            "routes", "--pages", "3", "--no-categories", "--no-channels", "--no-top", "--no-tag-index"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual([r["path"] for r in payload["routes"]], ["/page1", "/page2", "/page3"])
+
+
+class QueryCliTest(CliTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.crawl()
+
+    def test_overview(self) -> None:
+        code, payload = self.run_cli("overview")
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["store"]["memes"], 2)
+        self.assertEqual(payload["store"]["media_types"], {"picture": 1, "video": 1})
+
+    def test_search(self) -> None:
+        code, payload = self.run_cli("search", "wojak")
+        self.assertEqual(code, 0)
+        self.assertEqual([r["id"] for r in payload["results"]], ["AAA111"])
+
+    def test_search_with_tag_filter(self) -> None:
+        code, payload = self.run_cli("search", "--match-tags", "template")
+        self.assertEqual(code, 0)
+        self.assertEqual([r["id"] for r in payload["results"]], ["BBB222"])
+
+    def test_tag_report(self) -> None:
+        code, payload = self.run_cli("tag", "--min-memes", "1")
+        self.assertEqual(code, 0)
+        self.assertIn("wojak", [t["tag"] for t in payload["tags"]])
+
+    def test_creator_report(self) -> None:
+        code, payload = self.run_cli("creator", "ExamplePoster")
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["creator"]["memes"], 1)
+        self.assertEqual([r["id"] for r in payload["results"]], ["AAA111"])
+
+    def test_similar(self) -> None:
+        code, payload = self.run_cli("similar", "AAA111")
+        self.assertEqual(code, 0)
+        self.assertTrue(payload["found"])
+        kinds = [g["kind"] for g in payload["groups"]]
+        self.assertIn("same_creator", kinds)
+
+    def test_comments_for_an_unknown_meme(self) -> None:
+        code, payload = self.run_cli("comments-for", "nope")
+        self.assertEqual(code, 0)
+        self.assertFalse(payload["found"])
+        self.assertEqual(payload["stored"], 0)
+
+    def test_export_then_reimport_pages(self) -> None:
+        out = os.path.join(self.tmp, "export")
+        code, payload = self.run_cli("export", "--format", "jsonl", "--out-dir", out)
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["jsonl"]["records"], 2)
+
+    def test_export_with_a_dry_run_s3_plan(self) -> None:
+        out = os.path.join(self.tmp, "export")
+        code, payload = self.run_cli(
+            "export", "--format", "jsonl", "--out-dir", out, "--s3-bucket", "example-bucket", "--s3-dry-run"
+        )
+        self.assertEqual(code, 0)
+        self.assertFalse(payload["s3"]["uploaded"])
+
+    def test_s3_plan_needs_no_store(self) -> None:
+        path = os.path.join(self.tmp, "x.jsonl")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("{}")
+        code, payload = self.run_cli("s3-plan", "--files", path, "--bucket", "b")
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["plan"]["total_bytes"], 2)
+
+    def test_import_of_a_saved_export(self) -> None:
+        path = os.path.join(self.tmp, "comments.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump([{"id": "c1", "content_id": "AAA111", "text": "lmao cope"}], fh)
+        code, payload = self.run_cli("import", path)
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["import"]["new"], 1)
+        code, payload = self.run_cli("comments-for", "AAA111")
+        self.assertEqual(payload["stored"], 1)
+        self.assertEqual(
+            sorted(hit["label"] for hit in payload["results"][0]["reactions"]), ["cope", "laughing"]
+        )
+
+    def test_comments_command_without_a_token_exits_with_a_hint(self) -> None:
+        code, payload = self.run_cli("comments", "--ids", "AAA111")
+        self.assertEqual(code, 2)
+        self.assertIn("token", json.dumps(payload).lower())
+
+    def test_import_pages_from_saved_html(self) -> None:
+        path = os.path.join(self.tmp, "page.html")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(state_page(FEED_ITEMS[:1]))
+        code, payload = self.run_cli("import-pages", path, "--label", "saved")
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["report"]["pages"], 1)
+
+    def test_vacuum_reports_sizes(self) -> None:
+        code, payload = self.run_cli("vacuum")
+        self.assertEqual(code, 0)
+        self.assertGreater(payload["after_bytes"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

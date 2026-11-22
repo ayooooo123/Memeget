@@ -1,0 +1,256 @@
+# iFunny corpus collector
+
+Developer tooling that turns the public iFunny website into a local, queryable
+corpus: memes, their captions and OCR text, their tags, their posters, and — when
+an authorized source is available — the comments and the reactions in them.
+
+It is one utility other agents can call. Every command prints one JSON object on
+stdout, so an agent never parses a log. Nothing here ships in an app and nothing
+runs on a device.
+
+```bash
+cd tools/ifunny
+python3 -m ifunny import-pages ~/saved/ifunny/*.html   # fill the store
+python3 -m ifunny overview
+python3 -m ifunny search "crying cat" --min-smiles 100
+python3 -m ifunny export --format all --out-dir ~/projects/ifunny-corpus/export
+```
+
+The live-fetch route is documented under [Identity](#identity); it needs one
+explicit choice from the operator, so it is never the first command.
+
+Standard library only. `pyarrow` is optional and only used for Parquet.
+
+## What the site actually gives an anonymous reader
+
+Measured on 2026-11-22 with one ordinary `GET` and no login. Every public page
+server-renders a `window.__INITIAL_STATE__` object. That object, not a private
+API, is the source.
+
+| route                        | what the state holds                | paging                         |
+|------------------------------|-------------------------------------|--------------------------------|
+| `/`, `/memes`, `/gaming`, …  | `feed.items` (8 items)              | none without a cursor          |
+| `/pageN`                     | `feed.items` (10 items)             | the number in the path, real   |
+| `/tags/<tag>`                | `feed.items` (6 items)              | `?next=` is ignored by the server |
+| `/channels/<name>`           | `feed.items` (6–8 items)            | `?next=` is ignored by the server |
+| `/top-memes/<day\|week\|…>`  | `feed.items` (33 items)             | none; one ranked page          |
+| `/memepedia`                 | `page.tags` (524 tags with counts)  | none                           |
+| `/user/<nick>`               | `user.data` + `feed.items`          | `?next=` is ignored by the server |
+
+Two measured facts drive the whole design.
+
+1. **Paging is wide, not deep.** `/page2` through `/pageN` really move, and
+   `/page500` is a 404, so the ladder is finite. Every `?next=<cursor>` variant
+   (`next`, `after`, `cursor`, `page`) returned the same head items, because the
+   server ignores it. So the crawl reads many distinct routes, one page each,
+   plus the numeric ladder. No single route is hammered.
+2. **Comments are not in the page.** A post whose own counter says 3 comments —
+   or 540 on a top video — renders `comments.items: []`. `/v1/content/<id>` and
+   `/v1/content/<id>/comments` are 404 without a token, and `api.ifunny.mobi`
+   answers 401 `invalid_client` to every request with no `Authorization` header.
+   Comments therefore come from an authorized source only (below).
+
+### Identity
+
+`robots.txt` allows the public browse routes and disallows `/search/`, `/fun/`,
+`/account/`, `/app/` and `?filter=`/`?commentId=` URLs. The client reads that file
+once and refuses a disallowed path before opening a socket.
+
+The default identity is truthful: `memeget-ifunny-collector/1.0 (+<repo URL>)`.
+The site answers **401 to that agent**; measured twice, on the home page and on
+`/tags/gaming`. So the site serves pages only to something it reads as a browser.
+
+That leaves two supported ways to fill a store:
+
+**1. Saved pages (the default path).** Fetch the pages in a browser you already
+use, or from any source you are entitled to use, and import them:
+
+```bash
+python3 -m ifunny import-pages ~/saved/ifunny/*.html --label browsing
+```
+
+`import-pages` decides what a page is from its content, not from a filename:
+a page with a tag list is a tag index, a page with feed items is a feed.
+
+**2. A live crawl with an explicit browser-class string.** This is impersonation
+of a browser by a script, so it is the operator's call, never a default:
+
+```bash
+python3 -m ifunny crawl --user-agent 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' --pages 20
+```
+
+Every request in a run carries that same string unless the operator asks for a
+pool:
+
+```bash
+python3 -m ifunny crawl --user-agents "$UA_A||$UA_B||$UA_C" --rotate-seconds 180,600
+```
+
+The pool is empty by default, so rotation never happens unless it is requested.
+With a pool, the identity is re-picked at a random moment inside the window. It
+is deliberately *not* a reaction to a denial: a `401` or `403` sets a stop flag
+and the run ends after that one request — no retry, no second host, no swapping
+agent to get past a refusal. A denial is a result, not a bug to work around.
+`tests/test_client.py` proves this with a local server that answers 200 only to a
+browser-like fingerprint: the default client gets 401, stops, and leaves the store
+empty.
+
+### Pace
+
+One token bucket for the whole client, shared by all workers: 1 request per second
+by default, with a burst of one. A `429` or `503` halves the rate, honours
+`Retry-After`, and each clean answer walks the rate back up. The floor is a
+sixteenth of the base rate (`--rate-min` overrides it). Pages are cached with
+their `ETag`/`Last-Modified`, so a repeat run turns into `304 Not Modified` with no
+body — the cheapest request that still proves nothing changed.
+
+### Which route to read if tags are the target
+
+Tags are the supervision signal, and they are not spread evenly. Measured on 27
+items from three routes:
+
+| route kind                | items | items carrying tags |
+|---------------------------|-------|---------------------|
+| `/pageN`                  | 10    | 1                   |
+| `/` (home feed)           | 10    | 2                   |
+| `/gaming` (a category)    | 7     | 7                   |
+
+A category or channel feed tags its items; the generic ladder mostly does not.
+So a tagging dataset comes from `--categories`, `--channels` and `--tags`, and
+`--pages` is for volume of untagged items, useful for OCR and description work
+but near-useless as a tag source.
+
+Cost of a full public sweep, measured by route count: 15 categories + 13 channels
++ 4 top-memes periods + 1 tag index = **33 requests**, and `--pages 50` adds 50.
+The 524-tag index answers which tags to crawl next; each tag costs one request.
+
+## Comments and reactions
+
+Two explicit paths, both first class. No token, no request.
+
+```bash
+# 1. A token issued to this collector.
+IFUNNY_API_TOKEN=… python3 -m ifunny comments --limit 200
+
+# 2. A saved export: JSON array, JSON object, or JSONL.
+python3 -m ifunny import ~/exports/ifunny-comments.json
+```
+
+`squeeze_comments` accepts the four plausible envelopes (`[…]`, `{data:[…]}`,
+`{comments:[…]}`, `{data:{comments:[…]}}`) and raises when a body has none, rather
+than writing zero rows. The endpoint's exact shape is unproven from an anonymous
+session, so this is deliberate.
+
+Every comment is scored against the **14 reaction intents the phone already
+ships** (`SocialReplyIntent`): agree, cope, cringe, W, L, shocked, smug, laughing,
+crying, angry, confused, I'm done, hype, sus. The scorer is a small inspectable
+lexicon in `reactions.py`. Each hit records the cue that matched, so a label can
+be audited without re-running a model. No cue, no label: `labels: []` means "no
+reaction found", never "neutral by default".
+
+## What a caller can ask
+
+| command        | question                                                            |
+|----------------|---------------------------------------------------------------------|
+| `overview`     | what is in the store, with type, creator and comment counts         |
+| `search`       | full-text over title, description, caption, OCR and tags, plus filters |
+| `tag`          | collected tags by distinct memes; `--index` reads the site's own list |
+| `creator`      | one poster's memes with totals                                       |
+| `similar`      | same media hash (exact), shared tags (Jaccard), same creator         |
+| `comments-for` | stored comments, their cues, and a per-meme reaction distribution    |
+| `export`       | JSONL, Parquet, deterministic splits, recall pairs, vocabulary       |
+| `media`        | download the pixels, off unless asked                                |
+| `s3-plan`      | object keys, byte total and the exact `aws s3 cp` command           |
+
+Filters on `search`: required tags (all of them), creator, media type, minimum
+smiles, minimum comments, created before/after, featured only, limit, offset. A
+result set always reports `total`, so "no match" is never confused with "no data".
+
+## The dataset shapes
+
+`export --format all` writes:
+
+- `memes.jsonl` — one record per meme, with `split` and `text_reactions`.
+- `memes.parquet` — the same, columnar with zstd, for a training job.
+- `splits/{train,validation,test}.jsonl` — a hash of the meme id decides the
+  split, so rebuilding never moves a meme and the eval slice stays disjoint.
+- `recall-pairs.jsonl` — one row per query style per meme: `title`, `ocr`, and
+  `blind` (the poster's own `description`, or the caption when there is one).
+  A pair whose query would repeat its own target is dropped, so the model never
+  learns to copy its input. Measured: `ocr` equals `title` on every live item,
+  and `captionText` was empty on all 27 sampled items, so `title` and
+  `blind` carry the set.
+- `vocabulary.json` — the collected tags in the app's label-prompt shape, so a
+  zero-shot label set can grow from data. No images, so it is redistributable.
+
+`--per-creator N` and `--per-tag N` cap how much one prolific poster or one
+viral format may contribute. Media dedupe is on by default: iFunny's CDN path
+carries a content hash, so two posts of the same picture collapse to the
+higher-smile one.
+
+## Storage and cost
+
+SQLite by default at `~/projects/ifunny-corpus/ifunny.sqlite3`, in WAL mode with
+an FTS5 index. Idempotent on the meme id, so re-crawls update counts and add tags
+without duplicating rows. A `sightings` table keeps one row per (meme, source,
+time) so popularity over time is recoverable.
+
+S3 is one `aws s3 cp --recursive` away and `export --s3-bucket … --s3-dry-run`
+prints the plan first: object keys, total bytes, total gigabytes. A text-only
+export of a million memes is a few hundred megabytes of JSONL and far less as
+Parquet, so the storage bill is small; images and video are the part that costs,
+which is why `media` is off by default, counts bytes per chunk against one shared
+ceiling, and never leaves a partial file behind.
+
+## Fast without being rude
+
+- One connection per worker, kept alive; a broken connection is dropped and not
+  reused.
+- The page scan is linear in the page size and allocates one string per page.
+- Concurrent workers (`--workers`) serve the media download, which is I/O bound;
+  page reads stay paced by the shared bucket.
+- Conditional requests make a re-crawl of unchanged pages nearly free.
+- A single bad row is counted and skipped; it never ends a crawl.
+
+## Tests
+
+```bash
+cd tools/ifunny
+python3 -m unittest discover -s tests -p 'test_*.py'
+```
+
+148 tests. No network. The transport tests run a real local HTTP server. The
+fixtures are four real pages with the poster renamed and personal fields removed.
+
+The suite covers: the state scanner (nested braces, escapes, `JSON.parse` form,
+malformed input), record mapping and tag hygiene, merge semantics, the store and
+its search, the reaction lexicon, the four comment envelopes, the import paths,
+export shapes and split stability, dataset dedupe/caps, media ceiling enforcement,
+and the CLI end to end, including the denial contract.
+
+## Layout
+
+| file            | role                                                        |
+|-----------------|-------------------------------------------------------------|
+| `state.py`      | read `__INITIAL_STATE__`; accessors for each block          |
+| `client.py`     | polite HTTP: robots, pacing, retries, cache, stop-on-denial |
+| `records.py`    | one feed item → `ifunny.meme/1`; tag hygiene; merges         |
+| `store.py`      | SQLite schema, writes, reads, FTS                            |
+| `crawl.py`      | route plan and the crawl loop                                |
+| `search.py`     | the query surface other agents call                          |
+| `reactions.py`  | the 14 reaction labels and their cues                        |
+| `comments.py`   | token fetch and saved-export import                          |
+| `export.py`     | JSONL, Parquet, splits, S3 plan                              |
+| `dataset.py`    | dedupe, diversity caps, recall pairs, vocabulary             |
+| `media.py`      | optional image/video download with a byte ceiling            |
+| `cli.py`        | the command line, one JSON object per call                   |
+
+## Known limits
+
+- Anonymous comment collection is not possible; this is a measured property of the
+  site, not a gap in the code. Both comment paths need something the operator has.
+- Tag and channel feeds return a fixed head page for an anonymous reader, so
+  breadth comes from route count, not from deep paging on one route.
+- A meme's `risk` field is copied verbatim and not interpreted.
+- `media` fetches from `img.getfn.io` directly; that host serves public images and
+  has no robots file worth obeying for a public object.

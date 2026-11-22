@@ -1,0 +1,522 @@
+"""Command line entry point: `python -m ifunny <command> …`.
+
+Every command prints one JSON object on stdout and exits 0 on success, so an
+agent can parse the result without screen-scraping a log. Human-readable
+progress goes to stderr and only when `--verbose` is set.
+
+Commands
+--------
+  routes                    show the planned public routes and their counts
+  crawl                     read public pages into the local store
+  import-pages              read saved HTML pages into the local store
+  import                    load an authorized comment export (JSON or JSONL)
+  comments                  fetch comments with an authorized API token
+  search                    full-text + filter query over the store
+  tag                       tag vocabulary ranked by distinct memes
+  creator                   one poster's corpus slice
+  similar                   same media, shared tags, same creator
+  comments-for              stored comments and their reaction labels
+  overview                  what the store holds right now
+  export                    JSONL, Parquet, or deterministic splits
+  media                     download images/videos (off unless asked)
+  s3-plan                   object keys and bytes for an S3 copy
+  vacuum                    compact the SQLite file
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from datetime import datetime, timezone
+
+from . import (
+    __version__,
+    comments as comments_mod,
+    crawl as crawl_mod,
+    dataset as dataset_mod,
+    export as export_mod,
+    media as media_mod,
+    search as search_mod,
+)
+from .client import HttpClient, RunStopped, TransportError, Unauthorized
+from .store import Store
+
+DEFAULT_DB = os.path.expanduser("~/projects/ifunny-corpus/ifunny.sqlite3")
+DEFAULT_CACHE = os.path.expanduser("~/projects/ifunny-corpus/cache")
+
+
+def _log(verbose: bool):
+    def emit(message: str) -> None:
+        if verbose:
+            stamp = datetime.now(timezone.utc).strftime("%H:%M:%S")
+            print(f"[{stamp}] {message}", file=sys.stderr, flush=True)
+
+    return emit
+
+
+def _emit(payload: dict) -> None:
+    print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=False))
+
+
+def _rotate_window(raw: str) -> tuple[float, float]:
+    """Read LOW or LOW,HIGH from the command line. Empty means the default."""
+    if not raw.strip():
+        return (180.0, 600.0)
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    values = [float(p) for p in parts]
+    if len(values) == 1:
+        return (values[0], values[0])
+    if len(values) == 2:
+        return (min(values), max(values))
+    raise ValueError(f"--rotate-seconds wants LOW or LOW,HIGH, got {raw!r}")
+
+
+def _client(args, log) -> HttpClient:
+    return HttpClient(
+        base=args.base,
+        user_agent=args.user_agent,
+        requests_per_second=args.rate,
+        rate_min=getattr(args, "rate_min", 0.0),
+        workers=args.workers,
+        cache_dir=None if args.no_cache else args.cache_dir,
+        timeout=args.timeout,
+        retries=args.retries,
+        respect_robots=True,
+        extra_headers=_parse_headers(args.header),
+        user_agents=[ua.strip() for ua in (getattr(args, "user_agents", "") or "").split("||") if ua.strip()],
+        rotate_seconds=_rotate_window(getattr(args, "rotate_seconds", "") or ""),
+        seed=args.seed,
+        logger=log,
+    )
+
+
+def _parse_headers(values: list[str] | None) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    for raw in values or []:
+        if ":" not in raw:
+            continue
+        key, value = raw.split(":", 1)
+        headers[key.strip()] = value.strip()
+    return headers
+
+
+def _store(args) -> Store:
+    return Store(args.db)
+
+
+def cmd_routes(args) -> int:
+    routes = crawl_mod.plan_routes(
+        categories=[] if args.no_categories else (None if not args.categories else args.categories.split(",")),
+        channels=[] if args.no_channels else (None if not args.channels else args.channels.split(",")),
+        tags=[t for t in (args.tags or "").split(",") if t],
+        users=[u for u in (args.users or "").split(",") if u],
+        top_memes=not args.no_top,
+        tag_index=not args.no_tag_index,
+        page_ladder=args.pages,
+    )
+    _emit(
+        {
+            "routes": [
+                {"path": r.path, "kind": r.kind, "label": r.label, "paths": len(r.page_paths())} for r in routes
+            ],
+            "total_routes": len(routes),
+            "total_requests": sum(len(r.page_paths()) for r in routes),
+        }
+    )
+    return 0
+
+
+def cmd_crawl(args) -> int:
+    log = _log(args.verbose)
+    store = _store(args)
+    client = _client(args, log)
+    routes = crawl_mod.plan_routes(
+        categories=[] if args.no_categories else (None if not args.categories else args.categories.split(",")),
+        channels=[] if args.no_channels else (None if not args.channels else args.channels.split(",")),
+        tags=[t for t in (args.tags or "").split(",") if t],
+        users=[u for u in (args.users or "").split(",") if u],
+        top_memes=not args.no_top,
+        tag_index=not args.no_tag_index,
+        page_ladder=args.pages,
+    )
+    log(f"crawl: {len(routes)} routes, {sum(len(r.page_paths()) for r in routes)} requests planned")
+    try:
+        report = crawl_mod.crawl(store, client, routes, delay=args.delay, log=log)
+    finally:
+        client.close()
+    payload = {
+        "report": report.as_dict(),
+        "transport": client.stats_dict(),
+        "store": search_mod.overview(store),
+    }
+    _emit(payload)
+    return 1 if report.stop_reason else 0
+
+
+def cmd_import_pages(args) -> int:
+    log = _log(args.verbose)
+    store = _store(args)
+    paths = list(args.paths)
+    if not paths and os.path.isdir(args.dir):
+        for name in sorted(os.listdir(args.dir)):
+            if name.endswith((".html", ".htm")):
+                paths.append(os.path.join(args.dir, name))
+    report = crawl_mod.CrawlReport()
+    route = crawl_mod.Route(path=args.label or "import", kind="feed", label=args.label or "import")
+    for path in paths:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                html = fh.read()
+        except OSError as err:
+            report.errors.append(f"{path}: {err}")
+            continue
+        try:
+            crawl_mod._ingest_page(store, html, route, os.path.basename(path), report)
+        except Exception as err:
+            report.errors.append(f"{path}: {err}")
+            continue
+        report.pages += 1
+        log(f"imported {path}")
+    report.finished_at = datetime.now(timezone.utc).isoformat()
+    _emit({"report": report.as_dict(), "store": search_mod.overview(store)})
+    return 0
+
+
+def cmd_import(args) -> int:
+    store = _store(args)
+    result = comments_mod.import_export(store, args.path)
+    _emit({"import": result, "store": search_mod.overview(store)})
+    return 0 if not result["errors"] else 1
+
+
+def cmd_comments(args) -> int:
+    log = _log(args.verbose)
+    store = _store(args)
+    if args.ids:
+        ids = [i for i in args.ids.split(",") if i]
+    else:
+        rows = store._conn().execute(
+            "SELECT id FROM memes WHERE comment_count > 0 ORDER BY comment_count DESC LIMIT ?",
+            (max(1, int(args.limit)),),
+        ).fetchall()
+        ids = [row["id"] for row in rows]
+    log(f"comments: {len(ids)} memes")
+    fetched = 0
+    stored = 0
+    errors: list[str] = []
+    for meme_id, items, error in comments_mod.fetch_comments(
+        ids, token=args.api_token, api_base=args.api_base, limit=args.page_size, timeout=args.timeout
+    ):
+        if error:
+            errors.append(f"{meme_id}: {error}")
+            continue
+        fetched += len(items)
+        stored += comments_mod.store_comments(store, meme_id, items)
+    _emit({"memes": len(ids), "comments_fetched": fetched, "comments_new": stored, "errors": errors[:20]})
+    return 0 if not errors else 1
+
+
+def cmd_search(args) -> int:
+    store = _store(args)
+    filters = search_mod.Filters(
+        tags=[t for t in (args.match_tags or "").split(",") if t],
+        creator=args.creator or "",
+        media_type=args.type or "",
+        min_smiles=args.min_smiles,
+        min_comments=args.min_comments,
+        created_after=args.after,
+        created_before=args.before,
+        featured_only=args.featured,
+        limit=args.limit,
+        offset=args.offset,
+    )
+    _emit(search_mod.search(store, args.query or "", filters))
+    return 0
+
+
+def cmd_tag(args) -> int:
+    _emit(search_mod.tag_report(_store(args), limit=args.limit, min_memes=args.min_memes, index=args.index))
+    return 0
+
+
+def cmd_creator(args) -> int:
+    _emit(search_mod.creator_report(_store(args), args.nick, limit=args.limit))
+    return 0
+
+
+def cmd_similar(args) -> int:
+    _emit(search_mod.similar(_store(args), args.meme_id, limit=args.limit))
+    return 0
+
+
+def cmd_comments_for(args) -> int:
+    store = _store(args)
+    payload = search_mod.comments(store, args.meme_id)
+    payload["reactions"] = comments_mod.reaction_summary(store, args.meme_id)
+    _emit(payload)
+    return 0
+
+
+def cmd_overview(args) -> int:
+    _emit({"version": __version__, "db": args.db, "store": search_mod.overview(_store(args))})
+    return 0
+
+
+def cmd_export(args) -> int:
+    store = _store(args)
+    out_dir = args.out_dir
+    os.makedirs(out_dir, exist_ok=True)
+    result: dict = {"out_dir": out_dir}
+    if args.format in ("jsonl", "all"):
+        path = os.path.join(out_dir, f"{args.kind}.jsonl")
+        result["jsonl"] = {"path": path, "records": export_mod.write_jsonl(store, path, kind=args.kind, since=args.since)}
+    if args.format in ("parquet", "all"):
+        path = os.path.join(out_dir, "memes.parquet")
+        try:
+            result["parquet"] = {"path": path, "records": export_mod.write_parquet(store, path)}
+        except ImportError:
+            result["parquet"] = {"error": "pyarrow not installed; pip install pyarrow"}
+    if args.format in ("splits", "all"):
+        result["splits"] = export_mod.write_splits(store, os.path.join(out_dir, "splits"))
+    if args.format in ("recall", "all"):
+        result["recall"] = dataset_mod.write_recall_pairs(
+            store,
+            os.path.join(out_dir, "recall-pairs.jsonl"),
+            per_creator=args.per_creator,
+            per_tag=args.per_tag,
+        )
+    if args.format in ("vocabulary", "all"):
+        result["vocabulary"] = dataset_mod.write_vocabulary(store, os.path.join(out_dir, "vocabulary.json"))
+    if args.s3_bucket:
+        plan = export_mod.plan_s3([out_dir], args.s3_bucket, args.s3_prefix or "ifunny", root=out_dir)
+        result["s3"] = export_mod.upload_s3(plan, dry_run=args.s3_dry_run)
+    _emit(result)
+    return 0
+
+
+def cmd_media(args) -> int:
+    log = _log(args.verbose)
+    store = _store(args)
+    client = _client(args, log)
+    try:
+        report = media_mod.download_media(
+            store,
+            client,
+            args.out_dir,
+            limit=args.limit,
+            media_types=[t for t in args.types.split(",") if t],
+            max_bytes=args.max_bytes,
+            workers=args.workers,
+            log=log,
+        )
+    finally:
+        client.close()
+    # The download loop sees copies of the records, so the paths it found must be
+    # written to disk before they are lost. One manifest next to the pixels keeps
+    # the corpus self-describing.
+    manifest_path = os.path.join(args.out_dir, "manifest.jsonl")
+    manifest_rows = media_mod.media_manifest(store, args.out_dir, manifest_path)
+    _emit(
+        {
+            "media": report.as_dict(),
+            "manifest": {"path": manifest_path, "rows": manifest_rows},
+            "transport": client.stats_dict(),
+        }
+    )
+    return 0
+
+
+def cmd_s3_plan(args) -> int:
+    files = [p for p in args.files.split(",") if p]
+    plan = export_mod.plan_s3(files, args.bucket, args.prefix)
+    _emit({"plan": plan.as_dict(), "command": plan.command()})
+    return 0
+
+
+def cmd_vacuum(args) -> int:
+    store = _store(args)
+    before = os.path.getsize(args.db) if os.path.exists(args.db) else 0
+    store.vacuum()
+    after = os.path.getsize(args.db) if os.path.exists(args.db) else 0
+    _emit({"db": args.db, "before_bytes": before, "after_bytes": after})
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="ifunny", description="Collect and query an iFunny corpus.")
+    parser.add_argument("--db", default=os.environ.get("IFUNNY_DB", DEFAULT_DB), help="SQLite database path")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def add_common(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--verbose", action="store_true", help="progress lines on stderr")
+        p.add_argument("--seed", type=int, default=0, help="seed for any random choice, so a run repeats")
+
+    def add_transport(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--base", default="https://ifunny.co", help="origin to read")
+        p.add_argument(
+            "--user-agents",
+            default="",
+            help="'||'-separated pool; empty keeps one fixed identity (the default)",
+        )
+        p.add_argument("--rotate-seconds", default="", help="LOW or LOW,HIGH seconds between identity changes")
+        p.add_argument(
+            "--user-agent",
+            default="memeget-ifunny-collector/1.0 (+https://github.com/ayooooo123/Memeget)",
+            help="the identity a request carries when no pool is set",
+        )
+        p.add_argument("--rate", type=float, default=1.0, help="base requests per second")
+        p.add_argument("--rate-min", type=float, default=0.0, help="floor for backoff (default: base/16)")
+        p.add_argument("--workers", type=int, default=4, help="worker threads for I/O")
+        p.add_argument("--timeout", type=float, default=25.0, help="per-request timeout, seconds")
+        p.add_argument("--retries", type=int, default=3, help="retries for 429/503")
+        p.add_argument("--cache-dir", default=DEFAULT_CACHE)
+        p.add_argument("--no-cache", action="store_true")
+        p.add_argument("--header", action="append", help="extra header, 'Name: value'")
+
+    def add_routes(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--categories", default="", help="comma list; empty means all site categories")
+        p.add_argument("--channels", default="", help="comma list; empty means all site channels")
+        p.add_argument("--no-categories", action="store_true", help="skip every category route")
+        p.add_argument("--no-channels", action="store_true", help="skip every channel route")
+        p.add_argument("--tags", default="", help="comma list of /tags/<tag> routes")
+        p.add_argument("--users", default="", help="comma list of /user/<nick> routes")
+        p.add_argument("--pages", type=int, default=0, help="also read /page1../pageN")
+        p.add_argument("--no-top", action="store_true", help="skip the four /top-memes routes")
+        p.add_argument("--no-tag-index", action="store_true", help="skip /memepedia")
+
+    p_routes = sub.add_parser("routes", help="show the planned routes")
+    add_common(p_routes)
+    add_routes(p_routes)
+    p_routes.set_defaults(func=cmd_routes)
+
+    p_crawl = sub.add_parser("crawl", help="read public pages into the store")
+    add_common(p_crawl)
+    add_routes(p_crawl)
+    add_transport(p_crawl)
+    p_crawl.add_argument("--delay", type=float, default=0.0, help="extra sleep between pages")
+    p_crawl.set_defaults(func=cmd_crawl)
+
+    p_pages = sub.add_parser("import-pages", help="read saved HTML pages into the store")
+    add_common(p_pages)
+    p_pages.add_argument("paths", nargs="*")
+    p_pages.add_argument("--dir", default="")
+    p_pages.add_argument("--label", default="")
+    p_pages.set_defaults(func=cmd_import_pages)
+
+    p_import = sub.add_parser("import", help="load an authorized comment export")
+    add_common(p_import)
+    p_import.add_argument("path")
+    p_import.set_defaults(func=cmd_import)
+
+    p_comments = sub.add_parser("comments", help="fetch comments with an API token")
+    add_common(p_comments)
+    add_transport(p_comments)
+    p_comments.add_argument("--ids", default="", help="comma list; empty selects the most-commented memes")
+    p_comments.add_argument("--limit", type=int, default=200, help="how many memes to select")
+    p_comments.add_argument("--page-size", type=int, default=50)
+    p_comments.add_argument("--api-token", default="")
+    p_comments.add_argument("--api-base", default=comments_mod.DEFAULT_API_BASE)
+    p_comments.set_defaults(func=cmd_comments)
+
+    p_search = sub.add_parser("search", help="query the local corpus")
+    add_common(p_search)
+    p_search.add_argument("query", nargs="?", default="")
+    p_search.add_argument("--match-tags", default="", help="required tags, comma list")
+    p_search.add_argument("--creator", default="")
+    p_search.add_argument("--type", default="")
+    p_search.add_argument("--min-smiles", type=int, default=0)
+    p_search.add_argument("--min-comments", type=int, default=0)
+    p_search.add_argument("--after", type=int, default=0)
+    p_search.add_argument("--before", type=int, default=0)
+    p_search.add_argument("--featured", action="store_true")
+    p_search.add_argument("--limit", type=int, default=50)
+    p_search.add_argument("--offset", type=int, default=0)
+    p_search.set_defaults(func=cmd_search)
+
+    p_tag = sub.add_parser("tag", help="tag vocabulary")
+    add_common(p_tag)
+    p_tag.add_argument("--limit", type=int, default=100)
+    p_tag.add_argument("--min-memes", type=int, default=2)
+    p_tag.add_argument("--index", action="store_true", help="read /memepedia's tag list instead of collected memes")
+    p_tag.set_defaults(func=cmd_tag)
+
+    p_creator = sub.add_parser("creator", help="one poster's slice")
+    add_common(p_creator)
+    p_creator.add_argument("nick")
+    p_creator.add_argument("--limit", type=int, default=100)
+    p_creator.set_defaults(func=cmd_creator)
+
+    p_similar = sub.add_parser("similar", help="same media, tags, creator")
+    add_common(p_similar)
+    p_similar.add_argument("meme_id")
+    p_similar.add_argument("--limit", type=int, default=25)
+    p_similar.set_defaults(func=cmd_similar)
+
+    p_for = sub.add_parser("comments-for", help="stored comments and reactions")
+    add_common(p_for)
+    p_for.add_argument("meme_id")
+    p_for.set_defaults(func=cmd_comments_for)
+
+    p_overview = sub.add_parser("overview", help="store summary")
+    add_common(p_overview)
+    p_overview.set_defaults(func=cmd_overview)
+
+    p_export = sub.add_parser("export", help="write JSONL, Parquet, splits")
+    add_common(p_export)
+    p_export.add_argument(
+        "--format", choices=["jsonl", "parquet", "splits", "recall", "vocabulary", "all"], default="all"
+    )
+    p_export.add_argument("--per-creator", type=int, default=0, help="cap memes per poster (0 = no cap)")
+    p_export.add_argument("--per-tag", type=int, default=0, help="cap memes per tag (0 = no cap)")
+    p_export.add_argument("--kind", choices=["memes", "comments", "tagging"], default="memes")
+    p_export.add_argument("--since", type=int, default=0)
+    p_export.add_argument("--out-dir", default=os.path.expanduser("~/projects/ifunny-corpus/export"))
+    p_export.add_argument("--s3-bucket", default="")
+    p_export.add_argument("--s3-prefix", default="ifunny")
+    p_export.add_argument("--s3-dry-run", action="store_true")
+
+    p_export.set_defaults(func=cmd_export)
+
+    p_media = sub.add_parser("media", help="download images/videos")
+    add_common(p_media)
+    add_transport(p_media)
+    p_media.add_argument("--out-dir", default=os.path.expanduser("~/projects/ifunny-corpus/media"))
+    p_media.add_argument("--limit", type=int, default=500)
+    p_media.add_argument("--types", default="picture,gif")
+    p_media.add_argument("--max-bytes", type=int, default=2_000_000_000)
+    p_media.set_defaults(func=cmd_media)
+
+    p_s3 = sub.add_parser("s3-plan", help="object keys and bytes for a copy")
+    add_common(p_s3)
+    p_s3.add_argument("--files", required=True, help="comma list of local files")
+    p_s3.add_argument("--bucket", required=True)
+    p_s3.add_argument("--prefix", default="ifunny")
+    p_s3.set_defaults(func=cmd_s3_plan)
+
+    p_vacuum = sub.add_parser("vacuum", help="compact the database")
+    add_common(p_vacuum)
+    p_vacuum.set_defaults(func=cmd_vacuum)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except Unauthorized as err:
+        _emit({"error": "unauthorized", "detail": str(err), "hint": "the site refused the identity; the run stopped after one request"})
+        return 3
+    except RunStopped as err:
+        _emit({"error": "stopped", "detail": str(err)})
+        return 3
+    except TransportError as err:
+        _emit({"error": type(err).__name__, "detail": str(err)})
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
