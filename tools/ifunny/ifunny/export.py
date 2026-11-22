@@ -321,9 +321,15 @@ def _session(profile: str = "", region: str = ""):
 
     A profile may hold plain keys, which boto3 reads itself. A profile that came
     from `aws login` or `aws sso login` holds only a `login_session`, and boto3
-    1.35 cannot read that. For those the CLI prints short-lived keys, and the
-    session refreshes them through `botocore`'s credential callback, because a
-    login expires in about 15 minutes and a 50,000-object transfer does not.
+    1.35 cannot read that. For those the CLI prints short-lived keys and the
+    session refreshes them.
+
+    The refresh windows are sized to those keys. botocore defaults to refreshing
+    when 15 minutes remain and blocking every thread when 10 remain, but a CLI
+    login holds about 10 to 20 minutes, so with the defaults every request wants
+    a refresh and threads queue on one lock: measured 2.9 objects per second at
+    48 workers against 34.8 at 96. With a 5-minute advisory window and a
+    2-minute mandatory one, signing is lock-free until the keys are nearly dead.
     """
     import boto3
     from botocore.credentials import RefreshableCredentials
@@ -347,6 +353,8 @@ def _session(profile: str = "", region: str = ""):
                 metadata=first,
                 refresh_using=fresh,
                 method="aws configure export-credentials",
+                advisory_timeout=300,
+                mandatory_timeout=120,
             )
             session.set_config_variable("region", region or "us-east-2")
             return boto3.Session(botocore_session=session)
@@ -397,8 +405,8 @@ def _env_expiry(text: str) -> str:
 def upload_s3_parallel(
     plan: S3Plan,
     *,
-    workers: int = 16,
-    thread_chunk: int = 8,
+    workers: int = 48,
+    thread_chunk: int = 2,
     profile: str = "",
     region: str = "",
     dry_run: bool = False,

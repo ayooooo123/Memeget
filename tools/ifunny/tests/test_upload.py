@@ -52,6 +52,29 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(made.call_args.kwargs["method"], "aws configure export-credentials")
         self.assertTrue(callable(made.call_args.kwargs["refresh_using"]))
 
+    def test_the_refresh_windows_fit_a_short_lived_login(self) -> None:
+        # The default 15/10-minute windows make every signer call take the lock
+        # when the keys live about 11 minutes, and the transfer crawls.
+        built = mock.Mock()
+        built.create_from_metadata.return_value = mock.Mock()
+        broken = mock.Mock()
+        broken.client.return_value.get_caller_identity.side_effect = Exception("no keys")
+        done = mock.Mock(
+            returncode=0,
+            stdout="export AWS_ACCESS_KEY_ID=akid\nexport AWS_CREDENTIAL_EXPIRATION=2099-01-01T00:00:00+00:00",
+        )
+        with mock.patch("boto3.Session", return_value=broken), mock.patch(
+            "subprocess.run", return_value=done
+        ), mock.patch(
+            "botocore.credentials.RefreshableCredentials.create_from_metadata",
+            built.create_from_metadata,
+        ):
+            export._session("agents", "us-east-2")
+        kwargs = built.create_from_metadata.call_args.kwargs
+        self.assertEqual(kwargs["advisory_timeout"], 300)
+        self.assertEqual(kwargs["mandatory_timeout"], 120)
+        self.assertLess(kwargs["mandatory_timeout"], kwargs["advisory_timeout"])
+
     def test_the_refresh_callback_asks_the_cli_again(self) -> None:
         printed = "\n".join(
             [
