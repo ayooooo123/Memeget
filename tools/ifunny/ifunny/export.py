@@ -316,11 +316,91 @@ def upload_s3(plan: S3Plan, *, dry_run: bool = False) -> dict:
     }
 
 
+def _session(profile: str = "", region: str = ""):
+    """A boto3 session that works for both static keys and an AWS CLI login.
+
+    A profile may hold plain keys, which boto3 reads itself. A profile that came
+    from `aws login` or `aws sso login` holds only a `login_session`, and boto3
+    1.35 cannot read that. For those the CLI prints short-lived keys, and the
+    session refreshes them through `botocore`'s credential callback, because a
+    login expires in about 15 minutes and a 50,000-object transfer does not.
+    """
+    import boto3
+    from botocore.credentials import RefreshableCredentials
+    from botocore.session import get_session
+
+    if profile:
+        plain = boto3.Session(profile_name=profile, region_name=region or None)
+        try:
+            plain.client("sts").get_caller_identity()
+            return plain
+        except Exception:
+            pass
+
+        def fresh() -> dict:
+            return _cli_credentials(profile)
+
+        first = fresh()
+        if first:
+            session = get_session()
+            session._credentials = RefreshableCredentials.create_from_metadata(
+                metadata=first,
+                refresh_using=fresh,
+                method="aws configure export-credentials",
+            )
+            session.set_config_variable("region", region or "us-east-2")
+            return boto3.Session(botocore_session=session)
+    return boto3.Session(region_name=region or None)
+
+
+def _cli_credentials(profile: str) -> dict | None:
+    """Return the keys the AWS CLI holds for `profile`, in boto3 metadata form."""
+    try:
+        done = subprocess.run(
+            ["aws", "configure", "export-credentials", "--profile", profile, "--format", "env"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    found: dict[str, str] = {}
+    for line in done.stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("export "):
+            continue
+        name, _, value = line[len("export ") :].partition("=")
+        if name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN") and value:
+            found[name] = value
+    if not found.get("AWS_ACCESS_KEY_ID"):
+        return None
+    meta = {
+        "access_key": found["AWS_ACCESS_KEY_ID"],
+        "secret_key": found.get("AWS_SECRET_ACCESS_KEY", ""),
+        "token": found.get("AWS_SESSION_TOKEN", ""),
+    }
+    expiry = _env_expiry(done.stdout)
+    if expiry:
+        meta["expiry_time"] = expiry
+    return meta
+
+
+def _env_expiry(text: str) -> str:
+    for line in text.splitlines():
+        if "AWS_CREDENTIAL_EXPIRATION=" in line:
+            return line.rsplit("=", 1)[-1].strip()
+    return ""
+
+
 def upload_s3_parallel(
     plan: S3Plan,
     *,
     workers: int = 16,
     thread_chunk: int = 8,
+    profile: str = "",
+    region: str = "",
     dry_run: bool = False,
     log=lambda _m: None,
 ) -> dict:
@@ -343,14 +423,13 @@ def upload_s3_parallel(
             "plan": plan.as_dict(),
         }
     try:
-        import boto3
         from boto3.s3.transfer import TransferConfig
         from botocore.config import Config
     except ImportError as err:  # pragma: no cover - depends on the environment
         raise RuntimeError("parallel upload needs boto3: pip install boto3") from err
 
     transfer = TransferConfig(max_concurrency=thread_chunk)
-    client = boto3.client(
+    client = _session(profile, region).client(
         "s3",
         config=Config(
             max_pool_connections=workers * 2,

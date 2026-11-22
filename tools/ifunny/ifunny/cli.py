@@ -375,11 +375,22 @@ def cmd_pull(args) -> int:
         # nothing outside it is written.
         plan = export_mod.plan_s3([args.out_dir], args.s3_bucket, args.s3_prefix, root=args.out_dir)
         if args.s3_parallel:
-            result["s3"] = export_mod.upload_s3_parallel(plan, dry_run=args.s3_dry_run, log=log)
+            result["s3"] = export_mod.upload_s3_parallel(
+                plan,
+                profile=args.profile,
+                region=args.region,
+                dry_run=args.s3_dry_run,
+                log=log,
+            )
         else:
             result["s3"] = export_mod.upload_s3(plan, dry_run=args.s3_dry_run)
     _emit(result)
-    return 0 if report.images_new > 0 or not report.errors else 1
+    if report.errors:
+        return 1
+    s3 = result.get("s3") or {}
+    if s3 and s3.get("reason") not in ("dry run", None) and not s3.get("uploaded"):
+        return 1
+    return 0
 
 
 def cmd_vacuum(args) -> int:
@@ -556,6 +567,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull.add_argument("--s3-prefix", default="memelens")
     p_pull.add_argument("--s3-dry-run", action="store_true")
     p_pull.add_argument("--s3-parallel", action="store_true", help="upload with a bounded boto3 pool")
+    p_pull.add_argument("--profile", default="", help="AWS profile for the upload")
+    p_pull.add_argument("--region", default="", help="AWS region for the upload")
     p_pull.set_defaults(func=cmd_pull)
 
     p_vacuum = sub.add_parser("vacuum", help="compact the database")
