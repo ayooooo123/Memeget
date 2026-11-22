@@ -61,6 +61,35 @@ def _emit(payload: dict) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=False))
 
 
+def _upload(args, local_dir: str, prefix: str, log) -> dict:
+    """Upload every file under `local_dir` to the exact keys of one plan.
+
+    The plan names every object, and nothing outside it is written. `export`
+    and `pull` both call this function, so their uploads cannot drift apart.
+    Progress goes to `log`, which writes to stderr, so stdout holds only the
+    JSON result.
+    """
+    plan = export_mod.plan_s3([local_dir], args.s3_bucket, prefix, root=local_dir)
+    if args.s3_parallel:
+        return export_mod.upload_s3_parallel(
+            plan,
+            profile=args.profile,
+            region=args.region,
+            dry_run=args.s3_dry_run,
+            log=log,
+        )
+    return export_mod.upload_s3(plan, dry_run=args.s3_dry_run)
+
+
+def _upload_failed(s3: dict | None) -> bool:
+    """True when an upload ran and did not finish.
+
+    A dry run did no transfer, so it cannot have failed one. Any other result
+    that reports `uploaded: false` is a failure, whether or not it says why.
+    """
+    return bool(s3) and s3.get("reason") != "dry run" and not s3.get("uploaded")
+
+
 def _rotate_window(raw: str) -> tuple[float, float]:
     """Read LOW or LOW,HIGH from the command line. Empty means the default."""
     if not raw.strip():
@@ -273,6 +302,7 @@ def cmd_overview(args) -> int:
 
 
 def cmd_export(args) -> int:
+    log = _log(args.verbose)
     store = _store(args)
     out_dir = args.out_dir
     os.makedirs(out_dir, exist_ok=True)
@@ -298,24 +328,9 @@ def cmd_export(args) -> int:
     if args.format in ("vocabulary", "all"):
         result["vocabulary"] = dataset_mod.write_vocabulary(store, os.path.join(out_dir, "vocabulary.json"))
     if args.s3_bucket:
-        plan = export_mod.plan_s3([out_dir], args.s3_bucket, args.s3_prefix or "ifunny", root=out_dir)
-        if args.s3_parallel:
-            result["s3"] = export_mod.upload_s3_parallel(
-                plan,
-                profile=args.profile,
-                region=args.region,
-                dry_run=args.s3_dry_run,
-                log=print,
-            )
-        else:
-            result["s3"] = export_mod.upload_s3(plan, dry_run=args.s3_dry_run)
+        result["s3"] = _upload(args, out_dir, args.s3_prefix or "ifunny", log)
     _emit(result)
-    s3 = result.get("s3") or {}
-    # A dry run did no transfer, so it cannot have failed one. Any other result
-    # that reports `uploaded: false` is a failure.
-    if s3 and s3.get("reason") != "dry run" and not s3.get("uploaded"):
-        return 1
-    return 0
+    return 1 if _upload_failed(result.get("s3")) else 0
 
 
 def cmd_media(args) -> int:
@@ -389,28 +404,11 @@ def cmd_pull(args) -> int:
         return 2
     result: dict = {"pull": report.as_dict(), "out_dir": args.out_dir}
     if args.s3_bucket:
-        # Same exact-key rule as `export`: the plan names every object, and
-        # nothing outside it is written.
-        plan = export_mod.plan_s3([args.out_dir], args.s3_bucket, args.s3_prefix, root=args.out_dir)
-        if args.s3_parallel:
-            result["s3"] = export_mod.upload_s3_parallel(
-                plan,
-                profile=args.profile,
-                region=args.region,
-                dry_run=args.s3_dry_run,
-                log=log,
-            )
-        else:
-            result["s3"] = export_mod.upload_s3(plan, dry_run=args.s3_dry_run)
+        result["s3"] = _upload(args, args.out_dir, args.s3_prefix, log)
     _emit(result)
     if report.errors:
         return 1
-    s3 = result.get("s3") or {}
-    # A dry run did no transfer, so it cannot have failed one. Any other result
-    # that reports `uploaded: false` is a failure, whether or not it says why.
-    if s3 and s3.get("reason") != "dry run" and not s3.get("uploaded"):
-        return 1
-    return 0
+    return 1 if _upload_failed(result.get("s3")) else 0
 
 
 def cmd_vacuum(args) -> int:

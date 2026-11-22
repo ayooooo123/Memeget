@@ -174,6 +174,32 @@ class PullExitTest(CliTestCase):
         self.assertEqual(self._run({"uploaded": True}, errors=["shard failed"]), 1)
 
 
+class ExportUploadTest(CliTestCase):
+    """The export command reports an upload the same way as `pull`."""
+
+    def _run(self, s3: dict) -> tuple[int, dict]:
+        from unittest import mock
+
+        def upload(plan, *, log, **_options) -> dict:
+            log("upload: 1/1 objects")
+            return s3
+
+        out = os.path.join(self.tmp, "export")
+        with mock.patch("ifunny.cli.export_mod.upload_s3_parallel", side_effect=upload):
+            return self.run_cli("export", "--format", "jsonl", "--out-dir", out, "--s3-bucket", "b", "--s3-parallel")
+
+    def test_upload_progress_stays_out_of_the_json_result(self) -> None:
+        # `run_cli` parses stdout as one JSON document. A progress line on
+        # stdout, which `log=print` wrote, makes that parse fail.
+        code, payload = self._run({"uploaded": True, "uploaded_count": 1})
+        self.assertEqual(code, 0)
+        self.assertTrue(payload["s3"]["uploaded"])
+
+    def test_a_failed_upload_exits_nonzero(self) -> None:
+        code, _payload = self._run({"uploaded": False, "failure_count": 1})
+        self.assertEqual(code, 1)
+
+
 class QueryCliTest(CliTestCase):
     def setUp(self) -> None:
         super().setUp()
