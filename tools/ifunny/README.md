@@ -148,6 +148,53 @@ lexicon in `reactions.py`. Each hit records the cue that matched, so a label can
 be audited without re-running a model. No cue, no label: `labels: []` means "no
 reaction found", never "neutral by default".
 
+## Getting 50,000 images: use a licensed corpus, not the live site
+
+The live site cannot supply a research set of that size. Measured on the whole
+anonymous surface: 15 categories, 13 channels, four top-memes periods and the
+numeric ladder to `/page100` produced **537 distinct images** from 133 routes.
+`feed.total` claims 1,489,622 posts for one tag, but the server returns the same
+head page every time — `?next=<cursor>` is ignored, `/tags/<tag>/page2` is a 404,
+and a repeat fetch of the same tag returns identical ids. So breadth per tag is
+5–10 items, and the ladder is the only real depth.
+
+`pull` takes a corpus that publishes its licence instead:
+
+```bash
+python3 -m ifunny pull --corpus memelens --license cc-by-nc-4.0 --want 50000
+```
+
+QCRI MemeLens, CC BY-NC 4.0, 46 tasks, 9 languages. Measured: 29 GB across 170
+Parquet shards, about 40 KB per image, so 50,000 images is roughly 2 GB on disk.
+Shards are read smallest first, which reaches a modest goal without downloading a
+400 MB file for a 30-image task.
+
+Three properties matter for a training set:
+
+- **A row is not an image.** The same picture appears in several tasks. Every
+  image is hashed and written once per hash, named by that hash, and a repeat is
+  counted, never copied. A 2,445-row shard held 1 duplicate; a small sample of
+  three shards held none, so the real rate is shard-dependent and only the hash
+  can be trusted.
+- **The run resumes.** `index.json` holds the hashes already collected, so a
+  second run skips them and adds only new images. Same command, no duplicates.
+- **The licence travels.** `corpus.json` and every manifest line carry the
+  licence and `noncommercial: true`. A consumer of the bucket cannot mistake the
+  set for one that may be used in a paid product.
+
+Noncommercial is a real limit: CC BY-NC 4.0 permits research and forbids
+commercial use. If the fine-tune is meant for the shipped app, the corpus choice
+must change, not this flag.
+
+A second limit is narrower and comes from one source inside the corpus. The
+`Hateful_en_FHM` config holds Facebook's Hateful Memes images. That agreement
+takes effect on first access, limits use to detecting manipulated media, caps
+redistribution at 100 images, and in §6 forbids incorporating the set into any
+other dataset. MemeLens publishes those files under its own CC BY-NC 4.0 name,
+so the umbrella licence does not settle the question. `Corpus.exclude` drops
+shard paths before any download, and `corpus.json` records the list, so the run
+cannot take those images and a reader can see that it did not.
+
 ## What a caller can ask
 
 | command        | question                                                            |
@@ -161,6 +208,7 @@ reaction found", never "neutral by default".
 | `export`       | JSONL, Parquet, deterministic splits, recall pairs, vocabulary       |
 | `media`        | download the pixels, off unless asked                                |
 | `s3-plan`      | object keys, byte total and one exact `aws s3 cp` per file           |
+| `pull`         | images from a licensed corpus, hashed, deduped, resumable             |
 
 Filters on `search`: required tags (all of them), creator, media type, minimum
 smiles, minimum comments, created before/after, featured only, limit, offset. A
@@ -227,15 +275,18 @@ cd tools/ifunny
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
-160 tests. No network. The transport tests run a real local HTTP server. The
-fixtures are four real pages with the poster renamed and personal fields removed.
+169 tests. Only the corpus tests touch a socket, and they talk to a local server
+that serves a Parquet shard they build themselves, so the suite runs offline. The
+page fixtures are four real pages with the poster renamed and personal fields
+removed.
 
 The suite covers: the state scanner (nested braces, escapes, `JSON.parse` form,
 malformed input), record mapping and tag hygiene, merge semantics, the store and
 its search, the reaction lexicon, the four comment envelopes, the import paths,
 export shapes and split stability, dataset dedupe/caps, media ceiling enforcement,
 the repair of an older database, the one-statement index write, an S3 upload that
-copies only the files the plan lists, and the CLI end to end, including the denial
+copies only the files the plan lists, corpus pull with hash naming, dedupe,
+resume and licence stamping, and the CLI end to end, including the denial
 contract.
 
 ## Layout
@@ -253,6 +304,7 @@ contract.
 | `export.py`     | JSONL, Parquet, splits, S3 plan                              |
 | `dataset.py`    | dedupe, diversity caps, recall pairs, vocabulary             |
 | `media.py`      | optional image/video download with a byte ceiling            |
+| `corpus.py`     | pull a licensed Hugging Face image corpus, hashed and deduped |
 | `cli.py`        | the command line, one JSON object per call                   |
 
 ## Known limits

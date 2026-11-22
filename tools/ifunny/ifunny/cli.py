@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 from . import (
     __version__,
     comments as comments_mod,
+    corpus as corpus_mod,
     crawl as crawl_mod,
     dataset as dataset_mod,
     export as export_mod,
@@ -337,6 +338,40 @@ def cmd_s3_plan(args) -> int:
     return 0
 
 
+def cmd_pull(args) -> int:
+    """Collect distinct images from a licensed Hugging Face corpus."""
+    log = _log(args.verbose)
+    known = {"memelens": corpus_mod.MEMELENS}
+    if args.corpus not in known:
+        _emit({"error": "unknown corpus", "known": sorted(known)})
+        return 2
+    corpus = known[args.corpus]
+    if args.license and args.license != corpus.license:
+        # The manifest stamps the licence, so a wrong one would travel with the data.
+        _emit({"error": "licence mismatch", "corpus": corpus.name, "license": corpus.license})
+        return 2
+    try:
+        report = corpus_mod.pull(
+            corpus,
+            args.out_dir,
+            want=args.want,
+            max_bytes=args.max_bytes,
+            shard_limit=args.shard_limit,
+            log=log,
+        )
+    except RuntimeError as err:
+        _emit({"error": str(err)})
+        return 2
+    result: dict = {"pull": report.as_dict(), "out_dir": args.out_dir}
+    if args.s3_bucket:
+        # Same exact-copy rule as `export`: one command per file, no recursive
+        # directory copy, so an unlisted neighbour never reaches the bucket.
+        plan = export_mod.plan_s3([args.out_dir], args.s3_bucket, args.s3_prefix, root=args.out_dir)
+        result["s3"] = export_mod.upload_s3(plan, dry_run=args.s3_dry_run)
+    _emit(result)
+    return 0 if report.images_new > 0 or not report.errors else 1
+
+
 def cmd_vacuum(args) -> int:
     store = _store(args)
     before = os.path.getsize(args.db) if os.path.exists(args.db) else 0
@@ -496,6 +531,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_s3.add_argument("--bucket", required=True)
     p_s3.add_argument("--prefix", default="ifunny")
     p_s3.set_defaults(func=cmd_s3_plan)
+
+    p_pull = sub.add_parser("pull", help="collect images from a licensed HF corpus")
+    add_common(p_pull)
+    p_pull.add_argument("--corpus", default="memelens", help="known corpus name")
+    p_pull.add_argument("--license", default="", help="assert the licence you expect; empty skips the check")
+    p_pull.add_argument("--want", type=int, default=50_000, help="distinct images to collect")
+    p_pull.add_argument("--max-bytes", type=int, default=5_000_000_000, help="bytes written to disk")
+    p_pull.add_argument("--shard-limit", type=int, default=0, help="stop after N shards (0 = no limit)")
+    p_pull.add_argument("--out-dir", default=os.path.expanduser("~/projects/ifunny-corpus/memelens"))
+    p_pull.add_argument("--s3-bucket", default="", help="copy the result here after the pull")
+    p_pull.add_argument("--s3-prefix", default="memelens")
+    p_pull.add_argument("--s3-dry-run", action="store_true")
+    p_pull.set_defaults(func=cmd_pull)
 
     p_vacuum = sub.add_parser("vacuum", help="compact the database")
     add_common(p_vacuum)
