@@ -388,7 +388,9 @@ def cmd_pull(args) -> int:
     if report.errors:
         return 1
     s3 = result.get("s3") or {}
-    if s3 and s3.get("reason") not in ("dry run", None) and not s3.get("uploaded"):
+    # A dry run did no transfer, so it cannot have failed one. Any other result
+    # that reports `uploaded: false` is a failure, whether or not it says why.
+    if s3 and s3.get("reason") != "dry run" and not s3.get("uploaded"):
         return 1
     return 0
 

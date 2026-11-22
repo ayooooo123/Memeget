@@ -135,6 +135,45 @@ class CrawlCliTest(CliTestCase):
         self.assertEqual(payload["total_requests"], 3)
 
 
+class PullExitTest(CliTestCase):
+    """The pull command must fail when a transfer failed, and only then."""
+
+    def _run(self, s3: dict, errors: list[str] | None = None) -> int:
+        from unittest import mock
+
+        report = mock.Mock()
+        report.errors = errors or []
+        report.as_dict.return_value = {"images_new": 1}
+
+        class FakeCorpus:
+            name = "test/set"
+            license = "cc0-1.0"
+            exclude = ()
+
+        with mock.patch("ifunny.cli.corpus_mod.pull", return_value=report), mock.patch(
+            "ifunny.cli.export_mod.plan_s3", return_value=mock.Mock()
+        ), mock.patch("ifunny.cli.export_mod.upload_s3_parallel", return_value=s3), mock.patch.dict(
+            "ifunny.cli.corpus_mod.__dict__", {"MEMELENS": FakeCorpus()}
+        ):
+            code, _payload = self.run_cli(
+                "pull", "--corpus", "memelens", "--out-dir", self.tmp,
+                "--s3-bucket", "b", "--s3-parallel",
+            )
+        return code
+
+    def test_a_failed_upload_exits_nonzero_even_without_a_reason(self) -> None:
+        self.assertEqual(self._run({"uploaded": False, "failure_count": 7}), 1)
+
+    def test_a_successful_upload_exits_zero(self) -> None:
+        self.assertEqual(self._run({"uploaded": True, "uploaded_count": 50}), 0)
+
+    def test_a_dry_run_exits_zero(self) -> None:
+        self.assertEqual(self._run({"uploaded": False, "reason": "dry run"}), 0)
+
+    def test_a_pull_error_exits_nonzero(self) -> None:
+        self.assertEqual(self._run({"uploaded": True}, errors=["shard failed"]), 1)
+
+
 class QueryCliTest(CliTestCase):
     def setUp(self) -> None:
         super().setUp()
