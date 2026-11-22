@@ -24,6 +24,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from .client import HttpClient, NotFound, TransportError, Unauthorized
+from .export import split_of
 from .store import Store, attach_tags
 
 _MEDIA_HOST = "img.getfn.io"
@@ -237,8 +238,9 @@ def download_media(
         dest = target_path(out_dir, record.get("media_fingerprint", ""), url, kind)
         with thread_lock:
             # The first row to reach a file owns it for the whole run. Without
-            # the claim, two workers fetched one file at once, and 28 of 40,321
-            # rows failed when the two renames raced.
+            # the claim, two workers fetched one file at once and their renames
+            # raced. The first full image pass failed on 28 rows and listed 20
+            # of the errors: 19 were this race, and 1 was a connection reset.
             if dest in claimed:
                 report.shared += 1
                 return
@@ -311,7 +313,7 @@ def download_media(
 
 
 def media_manifest(store: Store, out_dir: str, path: str) -> int:
-    """Write `<path>` as JSONL of `{id, media_path, ...}` for files on disk."""
+    """Write `<path>` as JSONL of `{id, media_path, media_type, split, ...}` for files on disk."""
     import json
 
     lines = 0
@@ -338,6 +340,9 @@ def media_manifest(store: Store, out_dir: str, path: str) -> int:
                         # A poster is a still, so say so: `video` would imply
                         # an mp4 file, which this is not.
                         "media_type": kind,
+                        # The split key of every export file, so reposts that
+                        # share this file also share its split.
+                        "split": split_of(record),
                         "tags": record["tags"],
                         "title": record["title"],
                         "ocr": record["ocr"],

@@ -28,7 +28,7 @@ import os
 from collections import defaultdict
 from collections.abc import Iterable
 
-from .export import split_for
+from .export import split_of
 from .store import Store, attach_tags
 
 # Three ways a person reaches the same meme: what it says, what it shows, and
@@ -58,7 +58,7 @@ def diversity(records: Iterable[dict], *, per_creator: int = 0, per_tag: int = 0
     Records are visited in a deterministic order (by split, then id) so the
     result does not depend on SQLite's row order.
     """
-    ordered = sorted(records, key=lambda r: (split_for(r["id"]), r["id"]))
+    ordered = sorted(records, key=lambda r: (split_of(r), r["id"]))
     creator_count: dict[str, int] = defaultdict(int)
     tag_count: dict[str, int] = defaultdict(int)
     out: list[dict] = []
@@ -130,7 +130,7 @@ def write_recall_pairs(
             pairs = recall_pairs(record)
             if pairs:
                 memes += 1
-            split = split_for(record["id"])
+            split = split_of(record)
             for pair in pairs:
                 kinds[pair["kind"]] += 1
                 fh.write(

@@ -254,8 +254,10 @@ result set always reports `total`, so "no match" is never confused with "no data
 
 - `memes.jsonl` — one record per meme, with `split` and `text_reactions`.
 - `memes.parquet` — the same, columnar with zstd, for a training job.
-- `splits/{train,validation,test}.jsonl` — a hash of the meme id decides the
-  split, so rebuilding never moves a meme and the eval slice stays disjoint.
+- `splits/{train,validation,test}.jsonl` — a hash of the media hash decides the
+  split (the meme id when a meme has no media). A rebuild never moves a meme,
+  and all posts of one picture land in one split, so no media file is in train
+  and also in an evaluation split.
 - `recall-pairs.jsonl` — one row per query style per meme: `title`, `ocr`, and
   `blind` (the poster's own `description`, or the caption when there is one).
   A pair whose query would repeat its own target is dropped, so the model never
@@ -274,6 +276,7 @@ higher-smile one.
 
 `media` downloads the file behind each of the highest-smile memes into one
 folder, names it by the CDN hash, and writes `manifest.jsonl` next to the files.
+Each manifest row carries the meme's `split`, from the same rule as `export`.
 
 ```bash
 python3 -m ifunny media --types picture,text_pic,meme --limit 42000 --workers 12 --rate 14
@@ -348,7 +351,7 @@ cd tools/ifunny
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
-215 tests. The client, corpus and media tests talk to a local server, so the
+219 tests. The client, corpus and media tests talk to a local server, so the
 suite runs offline. The corpus tests build their own Parquet shard. The
 page fixtures are four real pages with the poster renamed and personal fields
 removed.

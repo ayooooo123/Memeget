@@ -7,7 +7,7 @@ import os
 import tempfile
 import unittest
 
-from ifunny import export, records
+from ifunny import dataset, export, media, records
 from ifunny.store import Store
 
 
@@ -92,6 +92,63 @@ class ExportTest(unittest.TestCase):
     def test_an_unknown_kind_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
             export.write_jsonl(self.store, os.path.join(self.tmp, "x.jsonl"), kind="nope")
+
+
+class RepostSplitTest(unittest.TestCase):
+    """All posts of one picture must land in one split, in every output."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="ifunny-repost-")
+        self.store = Store(os.path.join(self.tmp, "corpus.sqlite3"))
+        # `item` gives every post the same media URL, so these are two posts of
+        # one picture. Their ids alone fall into two different splits, which is
+        # how the same image ended up in train and also in test.
+        first = "R0"
+        second = next(f"R{n}" for n in range(1, 1000) if export.split_for(f"R{n}") != export.split_for(first))
+        self.ids = {first, second}
+        for meme_id in self.ids:
+            self.store.upsert_meme(item(meme_id), source="test")
+
+    def tearDown(self) -> None:
+        self.store.close()
+
+    def assert_one_split(self, output: str, *paths: str) -> None:
+        splits: set[str] = set()
+        for path in paths:
+            with open(path, encoding="utf-8") as fh:
+                splits |= {row["split"] for row in map(json.loads, fh) if row["id"] in self.ids}
+        self.assertEqual(len(splits), 1, f"{output} put one picture into {sorted(splits)}")
+
+    def test_every_output_puts_reposts_in_one_split(self) -> None:
+        memes = os.path.join(self.tmp, "memes.jsonl")
+        export.write_jsonl(self.store, memes)
+        self.assert_one_split("memes.jsonl", memes)
+        tagging = os.path.join(self.tmp, "tagging.jsonl")
+        export.write_jsonl(self.store, tagging, kind="tagging")
+        self.assert_one_split("tagging pairs", tagging)
+        splits = os.path.join(self.tmp, "splits")
+        export.write_splits(self.store, splits)
+        self.assert_one_split("split files", *(os.path.join(splits, f"{name}.jsonl") for name in export.SPLITS))
+        recall = os.path.join(self.tmp, "recall.jsonl")
+        dataset.write_recall_pairs(self.store, recall, dedupe_media=False)
+        self.assert_one_split("recall pairs", recall)
+        media_dir = os.path.join(self.tmp, "media")
+        os.makedirs(media_dir)
+        record = item("R0")
+        open(media.target_path(media_dir, record["media_fingerprint"], record["media_url"], record["media_type"]), "wb").close()
+        manifest = os.path.join(media_dir, "manifest.jsonl")
+        self.assertEqual(media.media_manifest(self.store, media_dir, manifest), 2)
+        self.assert_one_split("media manifest", manifest)
+
+    def test_parquet_puts_reposts_in_one_split(self) -> None:
+        try:
+            import pyarrow.parquet as pq
+        except ImportError:
+            self.skipTest("pyarrow not installed")
+        path = os.path.join(self.tmp, "memes.parquet")
+        export.write_parquet(self.store, path)
+        splits = set(pq.read_table(path).column("split").to_pylist())
+        self.assertEqual(len(splits), 1, splits)
 
 
 class ParquetTest(unittest.TestCase):

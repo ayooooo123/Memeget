@@ -7,8 +7,9 @@ Three output shapes, each matched to a consumer:
 * `parquet` - columnar and compressed, roughly 5-10x smaller than JSONL. This is
   what a fine-tune should read. Needs `pyarrow`, which is optional.
 * `splits` - deterministic train/validation/test assignment by a hash of the
-  meme id, so a rebuild never moves a meme between splits and an evaluation set
-  stays disjoint from training.
+  media hash, or of the meme id when a meme has no media. A rebuild never moves
+  a meme between splits, and all posts of one picture land in one split, so no
+  media file is in both the training set and an evaluation set.
 
 `plan_s3` computes the object keys and the expected transfer size, so a caller
 can check the bill before anything runs. `upload_s3` runs one `aws s3 cp` per
@@ -32,15 +33,15 @@ SPLITS = ("train", "validation", "test")
 DEFAULT_SPLIT_WEIGHTS = {"train": 0.9, "validation": 0.05, "test": 0.05}
 
 
-def split_for(meme_id: str, weights: dict[str, float] | None = None) -> str:
-    """Deterministic split from the meme id.
+def split_for(key: str, weights: dict[str, float] | None = None) -> str:
+    """Deterministic split from a key. For a meme record, call `split_of`.
 
     A hash, not a random draw, and not a modulo of the row number: adding new
     memes later must not reshuffle the old ones, and the evaluation slice must
     stay the same across rebuilds.
     """
     weights = weights or DEFAULT_SPLIT_WEIGHTS
-    digest = hashlib.sha256(("split:" + meme_id).encode("utf-8")).digest()
+    digest = hashlib.sha256(("split:" + key).encode("utf-8")).digest()
     point = int.from_bytes(digest[:8], "big") / float(1 << 64)
     ceiling = 0.0
     for name in SPLITS:
@@ -48,6 +49,17 @@ def split_for(meme_id: str, weights: dict[str, float] | None = None) -> str:
         if point < ceiling:
             return name
     return SPLITS[-1]
+
+
+def split_of(record: dict, weights: dict[str, float] | None = None) -> str:
+    """The split of one meme record. Every writer must call this function.
+
+    The key is the media hash, so all posts of one picture land in one split.
+    With the meme id as the key, the 2026-11-22 crawl had 789 hashes that two
+    or more posts share, and 151 of them had posts in two splits: the same
+    image was in train and also in test. A record without media uses its id.
+    """
+    return split_for(record.get("media_fingerprint") or record["id"], weights)
 
 
 def write_jsonl(store: Store, path: str, *, kind: str = "memes", since: int = 0, with_reactions: bool = True) -> int:
@@ -59,7 +71,7 @@ def write_jsonl(store: Store, path: str, *, kind: str = "memes", since: int = 0,
     with open(path, "w", encoding="utf-8") as fh:
         if kind == "memes":
             for record in attach_tags(store, list(store.iter_records(kind="memes", since=since))):
-                record["split"] = split_for(record["id"])
+                record["split"] = split_of(record)
                 if with_reactions:
                     record["text_reactions"] = reactions.meme_text_reactions(record)
                 fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
@@ -95,7 +107,7 @@ def _write_tagging_pairs(store: Store, fh) -> int:
             json.dumps(
                 {
                     "id": record["id"],
-                    "split": split_for(record["id"]),
+                    "split": split_of(record),
                     "views": views,
                     "targets": record["tags"],
                     "smiles": record["smiles"],
@@ -120,7 +132,7 @@ def write_splits(store: Store, out_dir: str, *, weights: dict[str, float] | None
     counts = {name: 0 for name in SPLITS}
     try:
         for record in attach_tags(store, list(store.iter_records(kind="memes"))):
-            name = split_for(record["id"], weights)
+            name = split_of(record, weights)
             record["split"] = name
             record["text_reactions"] = reactions.meme_text_reactions(record)
             handles[name].write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
@@ -132,7 +144,7 @@ def write_splits(store: Store, out_dir: str, *, weights: dict[str, float] | None
         "records": sum(counts.values()),
         "splits": counts,
         "weights": dict(weights or DEFAULT_SPLIT_WEIGHTS),
-        "rule": "sha256('split:' + meme_id), uniform over [0,1), cumulative weights",
+        "rule": "sha256('split:' + (media_fingerprint or meme_id)), uniform over [0,1), cumulative weights",
     }
     with open(os.path.join(out_dir, "manifest.json"), "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, indent=2)
@@ -190,7 +202,7 @@ def write_parquet(store: Store, path: str, *, batch: int = 20_000) -> int:
             rows.append(
                 {
                     "id": record["id"],
-                    "split": split_for(record["id"]),
+                    "split": split_of(record),
                     "media_type": record.get("media_type", ""),
                     "title": record.get("title", ""),
                     "caption": record.get("caption", ""),

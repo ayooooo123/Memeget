@@ -301,8 +301,8 @@ class SharedFileTest(unittest.TestCase):
         finally:
             store.close()
         # The old code sent one request for each row that found no file yet,
-        # and two of those writers could meet on one temp file: 28 rows of
-        # 40,321 failed that way in the full image pass.
+        # and two of those writers could meet on one temp file. In the full
+        # image pass, 19 of the 20 listed errors were that race.
         self.assertEqual(len(self.cdn.requests), 1)
         self.assertEqual((report.downloaded, report.shared, report.failed), (1, 5, 0), report.errors)
         with open(os.path.join(out, "cd" * 20 + ".jpg"), "rb") as fh:
