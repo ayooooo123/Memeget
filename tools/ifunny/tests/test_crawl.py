@@ -128,5 +128,33 @@ class ParallelCrawlTest(unittest.TestCase):
         crawl.crawl(self.store, self.fake, [crawl.Route("/memes", "feed", "memes", max_pages=4)], resume=True)
         self.assertEqual(len(self.requests), 2, "only the two new pages")
 
+    def test_a_failed_page_counts_once_and_fails_its_route(self) -> None:
+        from ifunny.client import TransportError
+
+        original = self.fake.get
+
+        def flaky(path, *, referer=None, allow_404=False):
+            if path == "/memes/page2":
+                raise TransportError("boom")
+            return original(path, referer=referer, allow_404=allow_404)
+
+        self.fake.get = flaky
+        routes = [crawl.Route("/memes", "feed", "memes", max_pages=4)]
+        report = crawl.crawl(self.store, self.fake, routes)
+        # The first parallel version counted each failed page as a failed
+        # route, so the full crawl, with 169 failed pages, reported 169 failed
+        # routes out of 15.
+        self.assertEqual(report.pages_failed, 1)
+        self.assertEqual(report.routes_failed, 1)
+        self.assertEqual(report.routes_done, 0)
+
+    def test_a_clean_run_reports_every_route_done(self) -> None:
+        routes = [crawl.Route("/memes", "feed", "memes", max_pages=3)]
+        report = crawl.crawl(self.store, self.fake, routes)
+        self.assertEqual(report.routes_done, 1)
+        self.assertEqual(report.routes_failed, 0)
+        self.assertEqual(report.pages_failed, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -101,6 +101,7 @@ class Route:
 class CrawlReport:
     routes_done: int = 0
     routes_failed: int = 0
+    pages_failed: int = 0
     pages: int = 0
     items_seen: int = 0
     memes_new: int = 0
@@ -116,6 +117,7 @@ class CrawlReport:
         return {
             "routes_done": self.routes_done,
             "routes_failed": self.routes_failed,
+            "pages_failed": self.pages_failed,
             "pages": self.pages,
             "items_seen": self.items_seen,
             "memes_new": self.memes_new,
@@ -249,21 +251,27 @@ def crawl(
         except TransportError as err:
             return route, path, None, ("route_failed", f"{path}: {err}")
 
+    failed_routes: set[str] = set()
+
     def write(result) -> None:
         route, path, html, problem = result
         if problem:
             kind, message = problem
-            report.errors.append(message)
+            if len(report.errors) < 20:
+                report.errors.append(message)
             if kind == "route_failed":
-                report.routes_failed += 1
+                report.pages_failed += 1
+                failed_routes.add(route.path)
             elif kind == "stop":
                 report.stop_reason = message
             return
         try:
             _ingest_page(store, html, route, path, report)
         except page_state.StateNotFound as err:
-            report.errors.append(f"{path}: {err}")
-            report.routes_failed += 1
+            if len(report.errors) < 20:
+                report.errors.append(f"{path}: {err}")
+            report.pages_failed += 1
+            failed_routes.add(route.path)
             return
         report.pages += 1
         if on_page:
@@ -291,8 +299,13 @@ def crawl(
                     pending.append(pool.submit(fetch, nxt))
                 if delay > 0:
                     time.sleep(delay)
+            report.routes_failed = len(failed_routes)
             if not client.stopped:
-                report.routes_done = len({r.path for r, _ in plan})
+                # A route counts as done only if no page of it failed. Every
+                # planned route was attempted whether or not a resume left it
+                # with pages to fetch, so the denominator stays stable.
+                touched = {r.path for r in routes}
+                report.routes_done = len(touched - failed_routes)
     finally:
         report.finished_at = utc_now_iso()
         if client.stopped:
