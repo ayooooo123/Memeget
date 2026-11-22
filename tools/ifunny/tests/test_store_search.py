@@ -62,6 +62,17 @@ class WriteTest(StoreTestCase):
         self.put(tags=[], smiles=44)
         self.assertEqual(self.store.meme("M1")["tags"], ["wojak"])
 
+    def test_the_poster_survives_a_write_and_a_read(self) -> None:
+        # The column is added in place on an older database, so this pins both
+        # the write and the read of a value the first schema did not have.
+        poster = "https://imageproxy.getfn.io/resize:640x/images/ab_3.jpg"
+        self.put(type="video", thumb={"m": "small", "xl": poster})
+        self.assertEqual(self.store.meme("M1")["poster"], poster)
+        conn = self.store._conn()
+        stored = conn.execute("SELECT poster FROM memes WHERE id = 'M1'").fetchone()[0]
+        self.assertEqual(stored, poster)
+
+
     def test_sightings_accumulate_per_source(self) -> None:
         self.store.upsert_meme(records.meme_record(item()), source="tag:gaming", seen_at="2026-01-01T00:00:00+00:00")
         self.store.upsert_meme(records.meme_record(item()), source="tag:memes", seen_at="2026-01-02T00:00:00+00:00")

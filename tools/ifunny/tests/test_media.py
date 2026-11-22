@@ -182,6 +182,73 @@ class BlockedCdnTest(unittest.TestCase):
 
 
 
+class PosterTest(unittest.TestCase):
+    """A video's still is downloaded and listed like any other image."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="ifunny-poster-")
+        self.cdn = _Cdn(b"jpegbytes")
+        self.store = Store(os.path.join(self.tmp, "c.sqlite3"))
+        self.store.upsert_meme(
+            {
+                "id": "V1",
+                "media_url": f"{self.cdn.base}/videos/{'ab' * 20}_1.mp4",
+                "media_fingerprint": "ab" * 20,
+                "media_type": "video",
+                "poster": f"{self.cdn.base}/resize:640x/images/{'ab' * 20}_3.jpg",
+                "title": "a video",
+            },
+            source="t",
+        )
+        self.client = HttpClient(self.cdn.base, requests_per_second=1000, cache_dir=None)
+
+    def tearDown(self) -> None:
+        self.client.close()
+        self.store.close()
+        self.cdn.close()
+
+    def test_a_poster_is_saved_as_an_image_and_listed(self) -> None:
+        out = os.path.join(self.tmp, "media")
+        report = media.download_media(
+            self.store, self.client, out, limit=5, max_bytes=1_000_000, media_types=("poster",), workers=1
+        )
+        self.assertEqual(report.downloaded, 1)
+        # It must be a jpg under the video's hash, not the mp4 name.
+        saved = os.path.join(out, "ab" * 20 + ".jpg")
+        self.assertTrue(os.path.exists(saved))
+        rows = media.media_manifest(self.store, out, os.path.join(out, "manifest.jsonl"))
+        self.assertEqual(rows, 1, "a poster on disk must appear in the manifest")
+        with open(os.path.join(out, "manifest.jsonl"), encoding="utf-8") as fh:
+            line = json.loads(fh.readline())
+        self.assertEqual(line["media_type"], "poster")
+        self.assertEqual(line["media_path"], "ab" * 20 + ".jpg")
+
+    def test_a_poster_is_filled_from_a_cached_page(self) -> None:
+        cache = os.path.join(self.tmp, "cache")
+        folder = os.path.join(cache, "pages")
+        os.makedirs(folder)
+        state = {
+            "feed": {
+                "items": [
+                    {
+                        "id": "V1",
+                        "type": "video",
+                        "thumb": {"m": "small", "xl": "https://example.test/640.jpg"},
+                    }
+                ]
+            }
+        }
+        with open(os.path.join(folder, "x.body"), "w", encoding="utf-8") as fh:
+            fh.write('<script>window.__INITIAL_STATE__ = ' + json.dumps(state) + ";</script>")
+        # A row with no poster, as a crawl before the field existed left it.
+        self.store._conn().execute("UPDATE memes SET poster = NULL")
+        self.store._conn().commit()
+        changed = media.backfill_posters(self.store, cache)
+        self.assertEqual(changed, 1)
+        self.assertEqual(self.store.meme("V1")["poster"], "https://example.test/640.jpg")
+
+
+
 class BudgetTest(unittest.TestCase):
     def test_a_file_that_aborts_returns_its_reserved_bytes(self) -> None:
         """A ceiling stop must not hold space that a later file could use.

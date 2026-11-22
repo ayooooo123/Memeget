@@ -58,6 +58,24 @@ class MimeRecordTest(unittest.TestCase):
         self.assertIsNone(records.meme_record({"title": "no id"}))
         self.assertIsNone(records.meme_record(None))
 
+    def test_the_largest_still_is_kept_as_the_poster(self) -> None:
+        # thumb.m is 160 px, too small to train on; thumb.xl is 640 px.
+        small = "https://imageproxy.getfn.io/crop:square,resize:160x/images/a_3.jpg"
+        large = "https://imageproxy.getfn.io/resize:640x/images/a_3.jpg"
+        record = records.meme_record(item(thumb={"m": small, "xl": large}))
+        self.assertEqual(record["thumb"], small)
+        self.assertEqual(record["poster"], large)
+
+    def test_a_missing_xl_falls_back_to_the_larger_names(self) -> None:
+        og = "https://imageproxy.getfn.io/resize:640x/images/b_3.jpg"
+        record = records.meme_record(item(thumb={"m": "small", "og": og}))
+        self.assertEqual(record["poster"], og)
+
+    def test_no_thumb_means_no_poster(self) -> None:
+        record = records.meme_record(item(thumb=None))
+        self.assertEqual(record["poster"], "")
+
+
     def test_an_unlisted_media_type_is_kept_verbatim(self) -> None:
         # The site may add a media type; keeping the raw word is more useful to a
         # caller than flattening it to "unknown", and costs nothing.

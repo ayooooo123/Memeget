@@ -293,7 +293,13 @@ def media_manifest(store: Store, out_dir: str, path: str) -> int:
         for record in attach_tags(store, list(store.iter_records(kind="memes"))):
             if not record.get("media_fingerprint"):
                 continue
-            dest = target_path(out_dir, record["media_fingerprint"], record.get("media_url", ""), record.get("media_type", ""))
+            # A poster is a video's still, saved as an image under the video's
+            # hash. The mp4 name would point at a file that does not exist.
+            kind = record.get("media_type", "")
+            url = record.get("media_url", "")
+            if kind == "video" and record.get("poster"):
+                kind, url = "poster", record["poster"]
+            dest = target_path(out_dir, record["media_fingerprint"], url, kind)
             if not os.path.exists(dest):
                 continue
             fh.write(
@@ -303,7 +309,9 @@ def media_manifest(store: Store, out_dir: str, path: str) -> int:
                         # Relative to `out_dir`, so the manifest still points at
                         # the files after a move or an upload to another host.
                         "media_path": os.path.relpath(dest, out_dir),
-                        "media_type": record["media_type"],
+                        # A poster is a still, so say so: `video` would imply
+                        # an mp4 file, which this is not.
+                        "media_type": kind,
                         "tags": record["tags"],
                         "title": record["title"],
                         "ocr": record["ocr"],
