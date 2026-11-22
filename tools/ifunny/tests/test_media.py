@@ -76,13 +76,15 @@ class ByteCeilingTest(unittest.TestCase):
         client = HttpClient(self.cdn.base, requests_per_second=1000, cache_dir=None)
         out = os.path.join(self.tmp, "media")
         try:
+            # One worker makes the reservation order fixed; with several, which
+            # file meets the ceiling depends on thread timing.
             report = media.download_media(
-                store, client, out, limit=3, max_bytes=250_000, media_types=("picture",)
+                store, client, out, limit=3, max_bytes=250_000, media_types=("picture",), workers=1
             )
         finally:
             client.close()
             store.close()
-        self.assertLessEqual(report.bytes, 250_000)
+        self.assertEqual(report.bytes, 200_000)
         self.assertEqual(report.downloaded, 2)
         self.assertEqual(report.stopped_reason, "byte ceiling reached")
         leftovers = [name for name in os.listdir(out) if name.endswith(".part")]
@@ -94,7 +96,13 @@ class ByteCeilingTest(unittest.TestCase):
         client = HttpClient(self.cdn.base, requests_per_second=1000, cache_dir=None)
         try:
             report = media.download_media(
-                store, client, os.path.join(self.tmp, "media"), limit=1, max_bytes=0, media_types=("picture",)
+                store,
+                client,
+                os.path.join(self.tmp, "media"),
+                limit=1,
+                max_bytes=0,
+                media_types=("picture",),
+                workers=1,
             )
         finally:
             client.close()
@@ -108,7 +116,9 @@ class ByteCeilingTest(unittest.TestCase):
         client = HttpClient(self.cdn.base, requests_per_second=1000, cache_dir=None)
         out = os.path.join(self.tmp, "media")
         try:
-            media.download_media(store, client, out, limit=2, max_bytes=1_000_000, media_types=("picture",))
+            media.download_media(
+                store, client, out, limit=2, max_bytes=1_000_000, media_types=("picture",), workers=1
+            )
         finally:
             client.close()
         manifest = os.path.join(out, "manifest.jsonl")
@@ -120,6 +130,32 @@ class ByteCeilingTest(unittest.TestCase):
         self.assertEqual(len(lines), 2)
         for line in lines:
             self.assertTrue(os.path.exists(json.loads(line)["media_path"]))
+
+
+class BudgetTest(unittest.TestCase):
+    def test_a_file_that_aborts_returns_its_reserved_bytes(self) -> None:
+        """A ceiling stop must not hold space that a later file could use.
+
+        A file reserves as it writes. When a later chunk does not fit, the file
+        gives back everything it reserved, so the budget returns to its start.
+        """
+        budget = media._Budget(150)
+        reserved = 0
+        for size in (100, 40):
+            self.assertTrue(budget.take(size))
+            reserved += size
+        self.assertEqual(budget.remaining, 10)
+        self.assertFalse(budget.take(100))
+        budget.release(reserved)
+        self.assertEqual(budget.remaining, 150)
+        self.assertTrue(budget.take(120))
+        self.assertEqual(budget.remaining, 30)
+
+    def test_a_release_of_nothing_changes_nothing(self) -> None:
+        budget = media._Budget(10)
+        self.assertTrue(budget.take(4))
+        budget.release(0)
+        self.assertEqual(budget.remaining, 6)
 
 
 class TargetPathTest(unittest.TestCase):

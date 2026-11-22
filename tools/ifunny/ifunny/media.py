@@ -51,6 +51,17 @@ class _Budget:
             self.remaining -= size
             return True
 
+    def release(self, size: int) -> None:
+        """Give back what a file reserved but did not keep.
+
+        Without this, a file that aborts halfway holds its allowance forever and
+        the next file is refused space that is really free.
+        """
+        if size <= 0:
+            return
+        with self._lock:
+            self.remaining += size
+
 
 @dataclass
 class MediaReport:
@@ -106,6 +117,7 @@ def _fetch_media(client: HttpClient, url: str, dest: str, budget: _Budget, timeo
     request = urllib.request.Request(url, headers={"user-agent": client.user_agent, "accept": "image/*,video/*,*/*"})
     tmp = dest + ".part"
     written = 0
+    reserved = 0
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             with open(tmp, "wb") as fh:
@@ -115,10 +127,12 @@ def _fetch_media(client: HttpClient, url: str, dest: str, budget: _Budget, timeo
                         break
                     if not budget.take(len(chunk)):
                         raise CeilingReached(f"{url}: next chunk of {len(chunk)} bytes exceeds the ceiling")
+                    reserved += len(chunk)
                     fh.write(chunk)
                     written += len(chunk)
         os.replace(tmp, dest)
     except BaseException:
+        budget.release(reserved)
         if os.path.exists(tmp):
             try:
                 os.remove(tmp)

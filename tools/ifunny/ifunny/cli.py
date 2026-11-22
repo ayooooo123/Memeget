@@ -331,7 +331,9 @@ def cmd_media(args) -> int:
 def cmd_s3_plan(args) -> int:
     files = [p for p in args.files.split(",") if p]
     plan = export_mod.plan_s3(files, args.bucket, args.prefix)
-    _emit({"plan": plan.as_dict(), "command": plan.command()})
+    # `commands` is what runs: one copy per planned file. `command` is the same
+    # work as one shell line, for a person who wants to read or paste it.
+    _emit({"plan": plan.as_dict(), "commands": plan.commands(), "command": plan.command()})
     return 0
 
 

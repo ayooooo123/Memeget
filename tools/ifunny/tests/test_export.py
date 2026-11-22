@@ -118,48 +118,106 @@ class ParquetTest(unittest.TestCase):
 
 
 class S3PlanTest(unittest.TestCase):
-    def test_plan_counts_bytes_and_builds_a_command(self) -> None:
-        tmp = tempfile.mkdtemp(prefix="ifunny-s3-")
-        first = os.path.join(tmp, "memes.jsonl")
-        second = os.path.join(tmp, "comments.jsonl")
-        with open(first, "w", encoding="utf-8") as fh:
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="ifunny-s3-")
+        self.first = os.path.join(self.tmp, "memes.jsonl")
+        self.second = os.path.join(self.tmp, "comments.jsonl")
+        with open(self.first, "w", encoding="utf-8") as fh:
             fh.write("a" * 100)
-        with open(second, "w", encoding="utf-8") as fh:
+        with open(self.second, "w", encoding="utf-8") as fh:
             fh.write("b" * 50)
-        plan = export.plan_s3([first, second, os.path.join(tmp, "missing.jsonl")], "bucket", "ifunny/2026")
+
+    def test_plan_counts_bytes_and_keys_relative_to_the_prefix(self) -> None:
+        plan = export.plan_s3([self.first, self.second, os.path.join(self.tmp, "missing.jsonl")], "bucket", "ifunny/2026")
         self.assertEqual(plan.total_bytes, 150)
-        objects = plan.objects()
         self.assertEqual(
-            [obj["key"] for obj in objects], ["ifunny/2026/comments.jsonl", "ifunny/2026/memes.jsonl"]
+            [obj["key"] for obj in plan.objects()], ["ifunny/2026/comments.jsonl", "ifunny/2026/memes.jsonl"]
         )
-        command = plan.command()
-        self.assertEqual(command[:3], ["aws", "s3", "cp"])
-        self.assertIn("s3://bucket/ifunny/2026/", command)
+
+    def test_one_copy_per_planned_file_and_no_recursive_directory(self) -> None:
+        plan = export.plan_s3([self.first], "bucket", "ifunny")
+        commands = plan.commands()
+        self.assertEqual(len(commands), 1)
+        self.assertEqual(
+            commands[0],
+            ["aws", "s3", "cp", "--only-show-errors", self.first, "s3://bucket/ifunny/memes.jsonl"],
+        )
+        self.assertNotIn("--recursive", commands[0])
+        self.assertNotIn(self.tmp + "/", commands[0])
+
+    def test_a_sibling_file_is_never_uploaded(self) -> None:
+        """The bug: a recursive copy of the parent directory shipped every sibling.
+
+        One planned file and one private neighbour were in the same directory.
+        With `--recursive <dir>/` the neighbour went to the bucket even though
+        the plan never listed it.
+        """
+        private = os.path.join(self.tmp, "private-notes.txt")
+        with open(private, "w", encoding="utf-8") as fh:
+            fh.write("not for a bucket")
+        plan = export.plan_s3([self.first], "bucket", "ifunny")
+        self.assertEqual([obj["local"] for obj in plan.objects()], [self.first])
+        sources = [cmd[4] for cmd in plan.commands()]
+        self.assertNotIn(private, sources)
+        for cmd in plan.commands():
+            self.assertNotEqual(cmd[4], self.tmp)
+            self.assertTrue(os.path.isfile(cmd[4]), "each source must be a planned file")
+
+    def test_the_shell_line_matches_the_per_file_commands(self) -> None:
+        plan = export.plan_s3([self.first, self.second], "bucket", "ifunny")
+        shell = plan.command()
+        self.assertEqual(shell[:2], ["sh", "-c"])
+        self.assertEqual(shell[2].count("aws s3 cp"), 2)
+        self.assertNotIn("--recursive", shell[2])
+        self.assertIn("s3://bucket/ifunny/memes.jsonl", shell[2])
+        self.assertIn("s3://bucket/ifunny/comments.jsonl", shell[2])
 
     def test_a_directory_expands_recursively_with_relative_keys(self) -> None:
-        tmp = tempfile.mkdtemp(prefix="ifunny-s3-dir-")
-        os.makedirs(os.path.join(tmp, "splits"), exist_ok=True)
-        with open(os.path.join(tmp, "memes.jsonl"), "w", encoding="utf-8") as fh:
-            fh.write("a" * 10)
-        with open(os.path.join(tmp, "splits", "train.jsonl"), "w", encoding="utf-8") as fh:
+        os.makedirs(os.path.join(self.tmp, "splits"), exist_ok=True)
+        with open(os.path.join(self.tmp, "splits", "train.jsonl"), "w", encoding="utf-8") as fh:
             fh.write("b" * 20)
-        plan = export.plan_s3([tmp], "bucket", "ifunny", root=tmp)
-        self.assertEqual(plan.total_bytes, 30)
-        self.assertEqual(
-            [obj["key"] for obj in plan.objects()], ["ifunny/memes.jsonl", "ifunny/splits/train.jsonl"]
-        )
+        plan = export.plan_s3([self.tmp], "bucket", "ifunny", root=self.tmp)
+        keys = [obj["key"] for obj in plan.objects()]
+        self.assertIn("ifunny/splits/train.jsonl", keys)
+        self.assertEqual(len(plan.commands()), len(plan.objects()))
+        for cmd in plan.commands():
+            self.assertTrue(os.path.isfile(cmd[4]))
+            self.assertNotIn("--recursive", cmd)
 
     def test_dry_run_starts_nothing(self) -> None:
-        tmp = tempfile.mkdtemp(prefix="ifunny-s3-")
-        path = os.path.join(tmp, "a.jsonl")
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write("x")
-        result = export.upload_s3(export.plan_s3([path], "bucket", "p"), dry_run=True)
+        result = export.upload_s3(export.plan_s3([self.first], "bucket", "p"), dry_run=True)
         self.assertFalse(result["uploaded"])
         self.assertEqual(result["reason"], "dry run")
+        self.assertEqual(len(result["commands"]), 1)
 
     def test_no_files_means_no_command(self) -> None:
         self.assertEqual(export.plan_s3([], "bucket", "p").command(), [])
+        self.assertEqual(export.plan_s3([], "bucket", "p").commands(), [])
+
+    def test_upload_runs_exactly_the_planned_copies(self) -> None:
+        """Run the real upload path against a fake `aws` on PATH."""
+        private = os.path.join(self.tmp, "private-notes.txt")
+        with open(private, "w", encoding="utf-8") as fh:
+            fh.write("not for a bucket")
+        bin_dir = tempfile.mkdtemp(prefix="ifunny-aws-")
+        log = os.path.join(bin_dir, "calls.txt")
+        fake = os.path.join(bin_dir, "aws")
+        with open(fake, "w", encoding="utf-8") as fh:
+            fh.write(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log}\n")
+        os.chmod(fake, 0o755)
+        old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = bin_dir + os.pathsep + old_path
+        try:
+            result = export.upload_s3(export.plan_s3([self.first], "bucket", "ifunny"))
+        finally:
+            os.environ["PATH"] = old_path
+        self.assertTrue(result["uploaded"], result)
+        with open(log, encoding="utf-8") as fh:
+            calls = [line.strip() for line in fh if line.strip()]
+        self.assertEqual(len(calls), 1)
+        self.assertIn("memes.jsonl", calls[0])
+        self.assertNotIn("private-notes.txt", calls[0])
+        self.assertNotIn("--recursive", calls[0])
 
 
 if __name__ == "__main__":

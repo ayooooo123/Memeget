@@ -160,7 +160,7 @@ reaction found", never "neutral by default".
 | `comments-for` | stored comments, their cues, and a per-meme reaction distribution    |
 | `export`       | JSONL, Parquet, deterministic splits, recall pairs, vocabulary       |
 | `media`        | download the pixels, off unless asked                                |
-| `s3-plan`      | object keys, byte total and the exact `aws s3 cp` command           |
+| `s3-plan`      | object keys, byte total and one exact `aws s3 cp` per file           |
 
 Filters on `search`: required tags (all of them), creator, media type, minimum
 smiles, minimum comments, created before/after, featured only, limit, offset. A
@@ -196,15 +196,19 @@ without duplicating rows. The index is written by one statement per meme, and a
 database written by an older release is repaired when it opens: the missing
 source column is added, the search index is rebuilt from `memes` in one
 transaction, and the old rows stay findable. Measured: 100,000 rows migrate in
-0.55 s, a second open costs 0.001 s. A `sightings` table keeps one row per (meme, source,
-time) so popularity over time is recoverable.
+0.55 s, a second open costs 0.001 s. A `sightings` table keeps one row per
+(meme, source, time) so popularity over time is recoverable.
 
-S3 is one `aws s3 cp --recursive` away and `export --s3-bucket … --s3-dry-run`
-prints the plan first: object keys, total bytes, total gigabytes. A text-only
-export of a million memes is a few hundred megabytes of JSONL and far less as
-Parquet, so the storage bill is small; images and video are the part that costs,
-which is why `media` is off by default, counts bytes per chunk against one shared
-ceiling, and never leaves a partial file behind.
+The upload runs one `aws s3 cp` per planned file, naming both the local path and
+its key. It is deliberately not a recursive copy of the directory: a directory
+holding one export and one private file would ship the private one, because a
+recursive copy takes every sibling whether the plan listed it or not.
+`export --s3-bucket … --s3-dry-run` prints the exact commands first, with object
+keys, total bytes, and total gigabytes. A text-only export of a million memes is
+a few hundred megabytes of JSONL and far less as Parquet, so the storage bill is
+small; images and video are the part that costs, which is why `media` is off by
+default, counts bytes per chunk against one shared ceiling, and never leaves a
+partial file behind.
 
 ## Fast without being rude
 
@@ -223,15 +227,16 @@ cd tools/ifunny
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
-154 tests. No network. The transport tests run a real local HTTP server. The
+160 tests. No network. The transport tests run a real local HTTP server. The
 fixtures are four real pages with the poster renamed and personal fields removed.
 
 The suite covers: the state scanner (nested braces, escapes, `JSON.parse` form,
 malformed input), record mapping and tag hygiene, merge semantics, the store and
 its search, the reaction lexicon, the four comment envelopes, the import paths,
 export shapes and split stability, dataset dedupe/caps, media ceiling enforcement,
-the repair of an older database and the one-statement index write, and the CLI end
-to end, including the denial contract.
+the repair of an older database, the one-statement index write, an S3 upload that
+copies only the files the plan lists, and the CLI end to end, including the denial
+contract.
 
 ## Layout
 

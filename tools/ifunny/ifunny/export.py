@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import subprocess
 from dataclasses import dataclass
 
@@ -223,9 +224,9 @@ class S3Plan:
     def objects(self) -> list[dict]:
         """Every file that will land in the bucket, with its key.
 
-        The upload is recursive, so the plan must walk subdirectories too. The
-        key is the path relative to `root`, which keeps `splits/train.jsonl`
-        under `splits/` in the bucket.
+        One entry per planned local file. The key is the path relative to
+        `root`, which keeps `splits/train.jsonl` under `splits/` in the bucket.
+        Nothing outside this list is uploaded.
         """
         out = []
         root = self.root or (os.path.dirname(os.path.abspath(self.local_files[0])) if self.local_files else "")
@@ -249,25 +250,33 @@ class S3Plan:
             "total_gigabytes": round(self.total_bytes / 1_000_000_000, 4),
         }
 
-    def command(self) -> list[str]:
-        if not self.local_files:
-            return []
+    def commands(self) -> list[list[str]]:
+        """One `aws s3 cp` per planned file, naming both ends exactly.
+
+        A single recursive copy of the parent directory uploads every sibling,
+        listed or not, so a directory holding one export and one private file
+        would ship the private one. Naming each source and its key makes the
+        transfer match the plan.
+        """
         return [
-            "aws",
-            "s3",
-            "cp",
-            "--recursive",
-            "--only-show-errors",
-            (self.root or os.path.dirname(os.path.abspath(self.local_files[0]))) + "/",
-            f"s3://{self.bucket}/{self.prefix.strip('/')}/",
+            ["aws", "s3", "cp", "--only-show-errors", obj["local"], f"s3://{self.bucket}/{obj['key']}"]
+            for obj in self.objects()
         ]
+
+    def command(self) -> list[str]:
+        """The plan as one shell-readable line, for a caller who wants to look."""
+        commands = self.commands()
+        if not commands:
+            return []
+        return ["sh", "-c", " && ".join(" ".join(shlex.quote(part) for part in cmd) for cmd in commands)]
 
 
 def plan_s3(local_files: list[str], bucket: str, prefix: str, root: str = "") -> S3Plan:
     """Expand files and directories into the exact object list.
 
-    A directory expands recursively, because the upload command is recursive and
-    a plan that skipped subdirectories would understate the bill.
+    A directory expands recursively, and each file it holds gets its own copy
+    command. An explicitly named file is the whole list, so its siblings are
+    never touched.
     """
     files: list[str] = []
     for entry in local_files:
@@ -282,17 +291,25 @@ def plan_s3(local_files: list[str], bucket: str, prefix: str, root: str = "") ->
 
 
 def upload_s3(plan: S3Plan, *, dry_run: bool = False) -> dict:
-    """Run `aws s3 cp --recursive`. Caller needs the AWS CLI and credentials."""
-    cmd = plan.command()
-    if not cmd:
+    """Copy each planned file. The caller needs the AWS CLI and credentials."""
+    commands = plan.commands()
+    if not commands:
         return {"uploaded": False, "reason": "no files"}
     if dry_run:
-        return {"uploaded": False, "reason": "dry run", "command": cmd, "plan": plan.as_dict()}
-    result = subprocess.run(cmd, capture_output=True, text=True)
+        return {
+            "uploaded": False,
+            "reason": "dry run",
+            "commands": commands,
+            "command": plan.command(),
+            "plan": plan.as_dict(),
+        }
+    results = []
+    for cmd in commands:
+        done = subprocess.run(cmd, capture_output=True, text=True)
+        results.append({"uploaded": done.returncode == 0, "command": cmd, "stderr": done.stderr[-1000:]})
     return {
-        "uploaded": result.returncode == 0,
-        "command": cmd,
-        "stdout": result.stdout[-4000:],
-        "stderr": result.stderr[-4000:],
+        "uploaded": all(r["uploaded"] for r in results),
+        "commands": commands,
+        "results": results,
         "plan": plan.as_dict(),
     }
