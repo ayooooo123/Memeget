@@ -145,6 +145,37 @@ class PullTest(unittest.TestCase):
             with open(os.path.join(self.out, row["image"]), "rb") as fh:
                 self.assertEqual(hashlib.sha256(fh.read()).hexdigest(), row["sha256"])
 
+    def test_each_file_is_named_by_the_format_of_its_bytes(self) -> None:
+        # MemeLens keeps PNG, GIF and WebP files beside its JPEGs. The old pull
+        # named every file `.jpg`, which breaks a decoder that trusts the suffix.
+        heads = {
+            "j1": b"\xff\xd8\xff\xe0",
+            "p1": b"\x89PNG\r\n\x1a\n",
+            "g1": b"GIF89a",
+            "w1": b"RIFF\x00\x04\x00\x00WEBPVP8 ",
+            "t1": b"plain text",
+        }
+        hub = _Hub(
+            {
+                "mixed/train-00000.parquet": _shard(
+                    [(key, head + _payload(key), "funny", key) for key, head in heads.items()]
+                )
+            }
+        )
+        saved = corpus.HUB
+        corpus.HUB = hub.base
+        try:
+            corpus.pull(self.corpus, self.out, want=100)
+        finally:
+            corpus.HUB = saved
+            hub.close()
+        with open(os.path.join(self.out, "manifest.jsonl"), encoding="utf-8") as fh:
+            rows = [json.loads(line) for line in fh if line.strip()]
+        suffixes = {row["source_id"]: os.path.splitext(row["image"])[1] for row in rows}
+        self.assertEqual(suffixes, {"j1": ".jpg", "p1": ".png", "g1": ".gif", "w1": ".webp", "t1": ".bin"})
+        for row in rows:
+            self.assertTrue(os.path.isfile(os.path.join(self.out, row["image"])))
+
     def test_the_licence_travels_with_the_data(self) -> None:
         self._patch()
         try:

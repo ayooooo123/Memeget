@@ -189,10 +189,10 @@ def download_media(
 ) -> MediaReport:
     """Download media for the highest-smile memes that are not on disk yet.
 
-    The type `poster` means the largest still of a video, 640 px wide. It is
-    the only image a video has, and it is big enough to train on. A poster is
-    keyed by the CDN hash of its video, so it dedupes the same way a picture
-    does.
+    The type `poster` means the largest still of a `video` row, `thumb.xl`. It
+    is at most 640 px wide, and a smaller video gives a smaller still. It is the
+    only image a video has. A poster is keyed by the CDN hash of its video, so
+    it dedupes the same way a picture does.
     """
     report = MediaReport()
     os.makedirs(out_dir, exist_ok=True)

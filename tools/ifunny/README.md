@@ -195,7 +195,7 @@ python3 -m ifunny pull --corpus memelens --license cc-by-nc-4.0 --want 50000
 ```
 
 QCRI MemeLens, CC BY-NC 4.0, 46 tasks, 9 languages. Measured: 29 GB across 170
-Parquet shards, about 40 KB per image, so 50,000 images is roughly 2 GB on disk.
+Parquet shards. A pull of 50,000 images took 3.70 GB on disk, about 74 KB each.
 Shards are read smallest first, which reaches a modest goal without downloading a
 400 MB file for a 30-image task.
 
@@ -206,6 +206,10 @@ Three properties matter for a training set:
   counted, never copied. A 2,445-row shard held 1 duplicate; a small sample of
   three shards held none, so the real rate is shard-dependent and only the hash
   can be trusted.
+- **The suffix follows the bytes.** MemeLens keeps PNG, GIF and WebP files
+  beside its JPEGs: 3,593 of the 50,000 pulled images are not JPEG. Each file
+  gets `.jpg`, `.png`, `.gif` or `.webp` from its own signature, and `.bin` if
+  none matches, so a decoder that trusts the suffix reads every file.
 - **The run resumes.** `index.json` holds the hashes already collected, so a
   second run skips them and adds only new images. Same command, no duplicates.
 - **The licence travels.** `corpus.json` and every manifest line carry the
@@ -317,7 +321,9 @@ partial file behind.
 
 `--s3-parallel` sends the same plan through a bounded boto3 thread pool
 instead, with `--profile` and `--region`. Measured: about 42 objects per second
-for 50,003 objects. Either way, a failed upload makes the command exit nonzero.
+for 50,003 objects. Each object gets the Content-Type of its file suffix, from a
+fixed table, so a README is served as Markdown and a manifest as JSON lines.
+Either way, a failed upload makes the command exit nonzero.
 The pool refreshes short-lived credentials 5 minutes before they expire, and 2
 minutes at the latest, not at botocore's 15 and 10: with a login that had 10.9
 minutes left, the defaults made every request ask for new keys.
@@ -342,7 +348,7 @@ cd tools/ifunny
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
-213 tests. The client, corpus and media tests talk to a local server, so the
+215 tests. The client, corpus and media tests talk to a local server, so the
 suite runs offline. The corpus tests build their own Parquet shard. The
 page fixtures are four real pages with the poster renamed and personal fields
 removed.
@@ -352,11 +358,12 @@ malformed input), record mapping and tag hygiene, merge semantics, the store and
 its search, the reaction lexicon, the four comment envelopes, the import paths,
 export shapes and split stability, dataset dedupe/caps, media ceiling enforcement,
 the repair of an older database, the one-statement index write, an S3 upload that
-copies only the files the plan lists, corpus pull with hash naming, dedupe,
-resume and licence stamping, the parallel crawl and its resume, the 404 retry,
-the video still, one writer per media file, the short-body check, the CDN stop,
-the smile order under a byte ceiling, the upload's exit code and its credential
-refresh windows, and the CLI end to end, including the denial contract.
+copies only the files the plan lists, corpus pull with hash naming, file suffixes
+that follow the image format, dedupe, resume and licence stamping, the parallel
+crawl and its resume, the 404 retry, the video still, one writer per media file,
+the short-body check, the CDN stop, the smile order under a byte ceiling, the
+upload's exit code, content types and credential refresh windows, and the CLI
+end to end, including the denial contract.
 
 ## Layout
 

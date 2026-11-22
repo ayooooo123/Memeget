@@ -10,10 +10,10 @@ Three output shapes, each matched to a consumer:
   meme id, so a rebuild never moves a meme between splits and an evaluation set
   stays disjoint from training.
 
-S3 is a plain `aws s3 cp` away; `plan_s3` computes the object keys and the
-expected transfer size so a caller can check the bill before running anything.
-Uploading itself is left to the AWS CLI, which already carries the operator's
-credentials and retries.
+`plan_s3` computes the object keys and the expected transfer size, so a caller
+can check the bill before anything runs. `upload_s3` runs one `aws s3 cp` per
+file. `upload_s3_parallel` sends a large set through a boto3 thread pool and
+sets the Content-Type of each object from its file suffix.
 """
 
 from __future__ import annotations
@@ -402,6 +402,26 @@ def _env_expiry(text: str) -> str:
     return ""
 
 
+# The types of the files that this tool writes. The table is fixed because
+# `mimetypes` reads the host's own tables, so its guess can differ between
+# machines.
+CONTENT_TYPES = {
+    ".jpg": "image/jpeg",
+    ".png": "image/png",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".json": "application/json",
+    ".jsonl": "application/x-ndjson",
+    ".parquet": "application/vnd.apache.parquet",
+    ".md": "text/markdown; charset=utf-8",
+}
+
+
+def content_type(path: str) -> str:
+    """The Content-Type of an uploaded file, from its suffix."""
+    return CONTENT_TYPES.get(os.path.splitext(path)[1].lower(), "application/octet-stream")
+
+
 def upload_s3_parallel(
     plan: S3Plan,
     *,
@@ -450,7 +470,7 @@ def upload_s3_parallel(
             obj["local"],
             plan.bucket,
             obj["key"],
-            ExtraArgs={"ContentType": "image/jpeg"},
+            ExtraArgs={"ContentType": content_type(obj["key"])},
             Config=transfer,
         )
 

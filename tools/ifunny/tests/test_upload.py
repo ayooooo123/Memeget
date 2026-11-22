@@ -124,5 +124,39 @@ class DryRunTest(unittest.TestCase):
         client.assert_not_called()
 
 
+@unittest.skipIf(boto3 is None, "boto3 is needed for the transfer config")
+class ContentTypeTest(unittest.TestCase):
+    def test_each_object_gets_the_type_of_its_own_file(self) -> None:
+        # The old upload sent `image/jpeg` for every object, so the README and
+        # the JSONL files of a corpus were served as pictures.
+        import tempfile
+
+        names = ("a.jpg", "b.png", "memes.jsonl", "memes.parquet", "README.md", "vocabulary.json")
+        with tempfile.TemporaryDirectory(prefix="ifunny-types-") as tmp:
+            for name in names:
+                with open(os.path.join(tmp, name), "wb") as fh:
+                    fh.write(b"x")
+            plan = export.plan_s3([tmp], "bucket", "prefix", root=tmp)
+            session = mock.Mock()
+            with mock.patch.object(export, "_session", return_value=session):
+                out = export.upload_s3_parallel(plan, workers=1)
+        self.assertTrue(out["uploaded"])
+        sent = {
+            call.args[2]: call.kwargs["ExtraArgs"]["ContentType"]
+            for call in session.client.return_value.upload_file.call_args_list
+        }
+        self.assertEqual(
+            sent,
+            {
+                "prefix/a.jpg": "image/jpeg",
+                "prefix/b.png": "image/png",
+                "prefix/memes.jsonl": "application/x-ndjson",
+                "prefix/memes.parquet": "application/vnd.apache.parquet",
+                "prefix/README.md": "text/markdown; charset=utf-8",
+                "prefix/vocabulary.json": "application/json",
+            },
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -37,7 +37,6 @@ import urllib.request
 from dataclasses import dataclass, field
 
 HUB = "https://huggingface.co"
-IMAGE_SUFFIX = ".jpg"
 
 
 @dataclass
@@ -166,6 +165,28 @@ def _image_bytes(cell) -> bytes:
     return b""
 
 
+# Name each file by the format of its bytes, not by the source's own file name:
+# MemeLens keeps PNG, GIF and WebP files beside its JPEGs, and a decoder that
+# trusts a `.jpg` suffix fails on them. Unknown bytes get `.bin`, which claims
+# no format.
+_SIGNATURES = (
+    (b"\xff\xd8\xff", ".jpg"),
+    (b"\x89PNG\r\n\x1a\n", ".png"),
+    (b"GIF87a", ".gif"),
+    (b"GIF89a", ".gif"),
+)
+
+
+def image_suffix(payload: bytes) -> str:
+    """The file suffix that matches the image format of `payload`."""
+    for magic, suffix in _SIGNATURES:
+        if payload.startswith(magic):
+            return suffix
+    if payload[:4] == b"RIFF" and payload[8:12] == b"WEBP":
+        return ".webp"
+    return ".bin"
+
+
 def _text_of(cell) -> str:
     if cell is None:
         return ""
@@ -264,7 +285,8 @@ def pull(
                     report.stopped_reason = "byte ceiling reached"
                     read_all = False
                     break
-                dest = os.path.join(images_dir, digest + IMAGE_SUFFIX)
+                suffix = image_suffix(payload)
+                dest = os.path.join(images_dir, digest + suffix)
                 if not os.path.exists(dest):
                     with open(dest, "wb") as fh:
                         fh.write(payload)
@@ -272,7 +294,7 @@ def pull(
                 report.images_new += 1
                 report.bytes_written += len(payload)
                 record = {
-                    "image": f"images/{digest}{IMAGE_SUFFIX}",
+                    "image": f"images/{digest}{suffix}",
                     "sha256": digest,
                     "label": _text_of(table.column(corpus.label_column)[row].as_py()),
                     "text": _text_of(table.column(corpus.text_column)[row].as_py())[:2000],
