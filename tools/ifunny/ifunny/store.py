@@ -135,7 +135,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS comment_fts USING fts5(
 
 # Columns added after the first release. `CREATE TABLE IF NOT EXISTS` leaves an
 # older file alone, so each one is added in place when it is missing.
-_ADDED_COLUMNS = (("memes", "description", "TEXT"),)
+_ADDED_COLUMNS = (("memes", "description", "TEXT"), ("memes", "poster", "TEXT"))
 
 # Derived tables and the source columns they must mirror. FTS5 cannot gain a
 # column by ALTER, and `CREATE VIRTUAL TABLE IF NOT EXISTS` silently keeps the
@@ -260,9 +260,9 @@ class Store:
             INSERT INTO memes(
               id, url, page_url, media_url, media_fingerprint, media_type, title, caption,
               caption_bottom, description, ocr, smiles, comment_count, created, published, creator_id,
-              creator_nick, width, height, is_featured, republished, risk, thumb,
+              creator_nick, width, height, is_featured, republished, risk, thumb, poster,
               origin_json, collector, collected_at, first_seen, last_seen
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(id) DO UPDATE SET
               url=excluded.url, page_url=excluded.page_url, media_url=excluded.media_url,
               media_fingerprint=excluded.media_fingerprint, media_type=excluded.media_type,
@@ -271,7 +271,8 @@ class Store:
               smiles=excluded.smiles, comment_count=excluded.comment_count, created=excluded.created, published=excluded.published, creator_id=excluded.creator_id,
               creator_nick=excluded.creator_nick, width=excluded.width, height=excluded.height,
               is_featured=excluded.is_featured, republished=excluded.republished, risk=excluded.risk,
-              thumb=excluded.thumb, origin_json=excluded.origin_json, collector=excluded.collector,
+              thumb=excluded.thumb, poster=excluded.poster,
+              origin_json=excluded.origin_json, collector=excluded.collector,
               collected_at=excluded.collected_at, last_seen=excluded.last_seen
             """,
             (
@@ -298,6 +299,7 @@ class Store:
                 int(record.get("republished") or 0),
                 int(record.get("risk") or 0),
                 record.get("thumb", ""),
+                record.get("poster", ""),
                 json.dumps(record.get("origin") or {}, separators=(",", ":")),
                 record.get("collector", ""),
                 record.get("collected_at", ""),
@@ -548,6 +550,7 @@ def _row_to_record(row: sqlite3.Row) -> dict:
         "republished": int(row["republished"] or 0),
         "risk": int(row["risk"] or 0),
         "thumb": row["thumb"] or "",
+        "poster": (row["poster"] if "poster" in row.keys() else "") or "",
         "tags": [],
         "collector": row["collector"] or "",
         "collected_at": row["collected_at"] or "",

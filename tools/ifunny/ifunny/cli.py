@@ -321,6 +321,9 @@ def cmd_export(args) -> int:
 def cmd_media(args) -> int:
     log = _log(args.verbose)
     store = _store(args)
+    filled = 0
+    if args.cache_dir:
+        filled = media_mod.backfill_posters(store, args.cache_dir, log=log)
     client = _client(args, log)
     try:
         report = media_mod.download_media(
@@ -343,6 +346,7 @@ def cmd_media(args) -> int:
     _emit(
         {
             "media": report.as_dict(),
+            "posters_filled": filled,
             "manifest": {"path": manifest_path, "rows": manifest_rows},
             "transport": client.stats_dict(),
         }

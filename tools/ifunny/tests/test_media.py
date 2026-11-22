@@ -16,17 +16,18 @@ from ifunny.store import Store
 
 
 class _Cdn:
-    """A tiny CDN that serves one fixed body to any path."""
+    """A tiny CDN that serves one fixed body, or one fixed status, to any path."""
 
-    def __init__(self, body: bytes) -> None:
+    def __init__(self, body: bytes, status: int = 200) -> None:
         self.body = body
+        self.status = status
         self.requests: list[str] = []
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):  # noqa: N802
                 outer.requests.append(self.path)
-                self.send_response(200)
+                self.send_response(outer.status)
                 self.send_header("content-type", "image/jpeg")
                 self.send_header("content-length", str(len(outer.body)))
                 self.end_headers()
@@ -134,6 +135,51 @@ class ByteCeilingTest(unittest.TestCase):
             rel = json.loads(line)["media_path"]
             self.assertFalse(os.path.isabs(rel), rel)
             self.assertTrue(os.path.exists(os.path.join(out, rel)), rel)
+
+
+class BlockedCdnTest(unittest.TestCase):
+    """A 403 must stop the run, not spend a request on every remaining row."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="ifunny-blocked-")
+        self.cdn = _Cdn(b"denied", status=403)
+        self.store = Store(os.path.join(self.tmp, "c.sqlite3"))
+        for n in range(40):
+            self.store.upsert_meme(
+                meme_record(
+                    {
+                        "id": f"B{n}",
+                        "url": f"{self.cdn.base}/images/{n}.jpg",
+                        "type": "picture",
+                        "media_url": f"{self.cdn.base}/images/{n}.jpg",
+                        "smiles": 40 - n,
+                    }
+                ),
+                source="t",
+            )
+        self.client = HttpClient(self.cdn.base, requests_per_second=1000, cache_dir=None)
+
+    def tearDown(self) -> None:
+        self.client.close()
+        self.store.close()
+        self.cdn.close()
+
+    def test_a_403_ends_the_run_after_a_few_requests(self) -> None:
+        report = media.download_media(
+            self.store,
+            self.client,
+            os.path.join(self.tmp, "media"),
+            limit=40,
+            max_bytes=10_000_000,
+            media_types=("picture",),
+            workers=4,
+        )
+        self.assertEqual(report.stopped_reason, "cdn blocked")
+        self.assertEqual(report.downloaded, 0)
+        # One row may be in flight per worker, so allow the pool size. The old
+        # code sent all 40 requests.
+        self.assertLessEqual(len(self.cdn.requests), 4)
+
 
 
 class BudgetTest(unittest.TestCase):

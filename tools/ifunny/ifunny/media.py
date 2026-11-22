@@ -10,6 +10,7 @@ Cost control, in order of effect:
 * `--limit` caps how many memes are considered at all.
 * Files are content addressed by the iFunny CDN hash, so a repeat run downloads
   nothing, and two posts of the same picture share one file.
+
 * A ranged request is not used: images are small, and a full GET that lands under
   the ceiling is one round trip. When the ceiling is nearly reached the run stops
   instead of overshooting.
@@ -101,6 +102,10 @@ def target_path(out_dir: str, fingerprint: str, url: str, media_type: str) -> st
     return os.path.join(out_dir, f"{key}.{_extension(url, media_type)}")
 
 
+class CdnBlocked(Exception):
+    """The CDN answered 401, 403 or 429. Further requests would repeat it."""
+
+
 def _fetch_media(client: HttpClient, url: str, dest: str, budget: _Budget, timeout: float = 60.0) -> int:
     """Download one media file straight from the CDN, bypassing the HTML client.
 
@@ -110,10 +115,15 @@ def _fetch_media(client: HttpClient, url: str, dest: str, budget: _Budget, timeo
 
     Each chunk reserves bytes from the shared budget before it is written, so a
     file that would cross the ceiling leaves nothing behind and raises
-    `CeilingReached`.
+    `CeilingReached`. A 401, 403 or 429 raises `CdnBlocked`, which ends the run:
+    without it a blocked host still receives every remaining request.
     """
+    import urllib.error
     import urllib.request
 
+    # The page client's token bucket is thread-safe, so the CDN shares the same
+    # global rate as the page fetches instead of running wide open.
+    client.bucket.take()
     request = urllib.request.Request(url, headers={"user-agent": client.user_agent, "accept": "image/*,video/*,*/*"})
     tmp = dest + ".part"
     written = 0
@@ -131,6 +141,16 @@ def _fetch_media(client: HttpClient, url: str, dest: str, budget: _Budget, timeo
                     fh.write(chunk)
                     written += len(chunk)
         os.replace(tmp, dest)
+    except urllib.error.HTTPError as err:
+        budget.release(reserved)
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        if err.code in (401, 403, 429):
+            raise CdnBlocked(f"{url}: HTTP {err.code}") from err
+        raise
     except BaseException:
         budget.release(reserved)
         if os.path.exists(tmp):
@@ -153,16 +173,25 @@ def download_media(
     workers: int = 4,
     log=lambda _m: None,
 ) -> MediaReport:
-    """Download media for the highest-smile memes that are not on disk yet."""
+    """Download media for the highest-smile memes that are not on disk yet.
+
+    The type `poster` means the largest still of a video, 640 px wide. It is
+    the only image a video has, and it is big enough to train on. A poster is
+    keyed by the CDN hash of its video, so it dedupes the same way a picture
+    does.
+    """
     report = MediaReport()
     os.makedirs(out_dir, exist_ok=True)
     wanted = tuple(mt.strip().lower() for mt in media_types if mt.strip())
     conn = store._conn()
-    placeholders = ",".join("?" for _ in wanted) or "''"
+    # `poster` selects video rows and uses their still. Any other name selects
+    # rows of that media type and uses the file itself.
+    sql_types = tuple("video" if mt == "poster" else mt for mt in wanted)
+    placeholders = ",".join("?" for _ in sql_types) or "''"
     rows = conn.execute(
         f"SELECT id FROM memes WHERE media_url <> '' AND media_type IN ({placeholders}) "
         "ORDER BY smiles DESC LIMIT ?",
-        (*wanted, max(1, int(limit))),
+        (*sql_types, max(1, int(limit))),
     ).fetchall()
 
     records = attach_tags(store, [store.meme(row["id"]) for row in rows])
@@ -175,14 +204,22 @@ def download_media(
             if budget.remaining <= 0:
                 report.stopped_reason = "byte ceiling reached"
                 return
-        url = record.get("media_url", "")
+        kind = record.get("media_type", "")
+        if kind == "video" and "poster" in wanted:
+            # A video's file is an mp4, so only its still can be an image. The
+            # `xl` URL is the largest the site serves, and its CDN hash is the
+            # video's, which keeps the file names stable.
+            url = record.get("poster", "")
+            kind = "poster"
+        else:
+            url = record.get("media_url", "")
         if not url:
             return
-        if wanted and record.get("media_type", "") not in wanted:
+        if wanted and kind not in wanted:
             with thread_lock:
                 report.skipped_type += 1
             return
-        dest = target_path(out_dir, record.get("media_fingerprint", ""), url, record.get("media_type", ""))
+        dest = target_path(out_dir, record.get("media_fingerprint", ""), url, kind)
         if os.path.exists(dest) and os.path.getsize(dest) > 0:
             record["media_path"] = dest
             with thread_lock:
@@ -190,6 +227,13 @@ def download_media(
             return
         try:
             size = _fetch_media(client, url, dest, budget)
+        except CdnBlocked as err:
+            with thread_lock:
+                blocked.append(err)
+                report.stopped_reason = report.stopped_reason or "cdn blocked"
+                if len(report.errors) < 20:
+                    report.errors.append(f"{record['id']}: {err}")
+            return
         except CeilingReached as err:
             with thread_lock:
                 report.stopped_reason = report.stopped_reason or "byte ceiling reached"
@@ -209,11 +253,12 @@ def download_media(
 
     pending = [r for r in records if r]
     errors: list[BaseException] = []
+    blocked: list[CdnBlocked] = []
 
     def runner():
         while True:
             with thread_lock:
-                if not pending:
+                if not pending or blocked:
                     return
                 record = pending.pop()
             try:
@@ -222,6 +267,7 @@ def download_media(
                 errors.append(err)
                 with thread_lock:
                     report.failed += 1
+
 
     threads = [threading.Thread(target=runner, daemon=True) for _ in range(max(1, int(workers)))]
     for thread in threads:
@@ -269,3 +315,51 @@ def media_manifest(store: Store, out_dir: str, path: str) -> int:
             )
             lines += 1
     return lines
+
+
+def backfill_posters(store: Store, cache_dir: str, *, log=lambda _m: None) -> int:
+    """Fill `poster` from pages already in the HTTP cache. Returns rows changed.
+
+    A video's largest still is the `thumb.xl` of its feed item, and the crawl
+    stored only the 160 px `thumb.m`. Every page is still on disk, so reading
+    them again costs no requests. This runs before a poster download so the
+    video stills do not need a second crawl.
+    """
+
+    from . import state as page_state
+
+    folder = os.path.join(cache_dir, "pages")
+    if not os.path.isdir(folder):
+        return 0
+    conn = store._conn()
+    missing = {
+        row["id"]
+        for row in conn.execute("SELECT id FROM memes WHERE poster IS NULL OR poster = ''")
+    }
+    if not missing:
+        return 0
+    changed = 0
+    for name in os.listdir(folder):
+        if not name.endswith(".body"):
+            continue
+        try:
+            with open(os.path.join(folder, name), "r", encoding="utf-8") as fh:
+                state = page_state.extract_initial_state(fh.read())
+        except (OSError, ValueError, page_state.StateNotFound):
+            continue
+        for item in page_state.feed_items(state):
+            meme_id = item.get("id")
+            if meme_id not in missing:
+                continue
+            thumb = item.get("thumb") if isinstance(item.get("thumb"), dict) else {}
+            url = thumb.get("xl") or thumb.get("og") or thumb.get("l") or ""
+            if not url:
+                continue
+            conn.execute("UPDATE memes SET poster = ? WHERE id = ?", (url, meme_id))
+            missing.discard(meme_id)
+            changed += 1
+        if not missing:
+            break
+    conn.commit()
+    log(f"posters: filled {changed}, {len(missing)} still missing")
+    return changed

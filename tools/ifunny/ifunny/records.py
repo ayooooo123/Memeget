@@ -143,6 +143,9 @@ def meme_record(item: dict, *, origin: dict | None = None, collected_at: str | N
         "republished": _int(item.get("republished")),
         "risk": _int(item.get("risk")),
         "thumb": _text(thumb.get("m")),
+        # The largest still the site offers for a video, 640 px wide. The `m`
+        # thumb is only 160 px, too small to train on.
+        "poster": _text(thumb.get("xl")) or _text(thumb.get("og")) or _text(thumb.get("l")),
         "origin": dict(origin or {}),
         "collector": COLLECTOR,
         "collected_at": collected_at or utc_now_iso(),
