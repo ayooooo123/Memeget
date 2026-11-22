@@ -137,12 +137,51 @@ CREATE VIRTUAL TABLE IF NOT EXISTS comment_fts USING fts5(
 # older file alone, so each one is added in place when it is missing.
 _ADDED_COLUMNS = (("memes", "description", "TEXT"),)
 
+# Derived tables and the source columns they must mirror. FTS5 cannot gain a
+# column by ALTER, and `CREATE VIRTUAL TABLE IF NOT EXISTS` silently keeps the
+# old shape, so one whose columns drift is dropped and refilled from `memes`.
+_FTS_COLUMNS = ("id", "title", "caption", "description", "ocr")
+
 
 def _add_missing_columns(conn: sqlite3.Connection) -> None:
     for table, column, kind in _ADDED_COLUMNS:
         present = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
         if column not in present:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+
+
+def _rebuild_fts_if_stale(conn: sqlite3.Connection) -> bool:
+    """Make `meme_fts` match the current source shape, and refill it.
+
+    A database written before a source column existed has an index that cannot
+    accept a row for the new shape, and every write then fails after the delete
+    of the old row has already happened. Dropping and refilling is the only
+    repair FTS5 allows, so it runs inside one transaction: either the index is
+    complete and matches `memes`, or the previous index is left untouched.
+    """
+    present = tuple(row["name"] for row in conn.execute("PRAGMA table_info(meme_fts)"))
+    if present == _FTS_COLUMNS + ("tags",):
+        return False
+    conn.execute("SAVEPOINT fts_rebuild")
+    try:
+        conn.execute("DROP TABLE IF EXISTS meme_fts")
+        conn.execute(
+            "CREATE VIRTUAL TABLE meme_fts USING fts5("
+            "id UNINDEXED, title, caption, description, ocr, tags, "
+            "tokenize = 'unicode61 remove_diacritics 2')"
+        )
+        conn.execute(
+            "INSERT INTO meme_fts(id, title, caption, description, ocr, tags) "
+            "SELECT m.id, m.title, m.caption, m.description, m.ocr, "
+            "COALESCE((SELECT group_concat(t.tag, ' ') FROM meme_tags t WHERE t.meme_id = m.id), '') "
+            "FROM memes m"
+        )
+    except BaseException:
+        conn.execute("ROLLBACK TO fts_rebuild")
+        conn.execute("RELEASE fts_rebuild")
+        raise
+    conn.execute("RELEASE fts_rebuild")
+    return True
 
 
 class Store:
@@ -157,6 +196,7 @@ class Store:
         with self._conn() as conn:
             conn.executescript(_SCHEMA)
             _add_missing_columns(conn)
+            _rebuild_fts_if_stale(conn)
             conn.execute(
                 "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -273,10 +313,19 @@ class Store:
             conn.executemany("INSERT OR REPLACE INTO meme_tags(meme_id, tag, position) VALUES(?,?,?)", rows)
 
     def _write_fts(self, conn: sqlite3.Connection, record: dict) -> None:
-        conn.execute("DELETE FROM meme_fts WHERE id = ?", (record["id"],))
+        """Index one meme in a single statement.
+
+        FTS5 has no UPSERT, and a delete followed by an insert leaves the row
+        out of the index whenever the insert fails. One `INSERT OR REPLACE`
+        keyed on the row's own rowid replaces the entry in place, so a failure
+        changes nothing.
+        """
         conn.execute(
-            "INSERT INTO meme_fts(id, title, caption, description, ocr, tags) VALUES(?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO meme_fts(rowid, id, title, caption, description, ocr, tags) "
+            "VALUES(COALESCE((SELECT rowid FROM meme_fts WHERE id = ?), "
+            "(SELECT COALESCE(MAX(rowid), 0) + 1 FROM meme_fts)), ?, ?, ?, ?, ?, ?)",
             (
+                record["id"],
                 record["id"],
                 record.get("title", ""),
                 record.get("caption", ""),

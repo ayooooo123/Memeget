@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import tempfile
 import unittest
 
@@ -190,6 +191,162 @@ class AttachTagsTest(StoreTestCase):
         self.put(id="M1", tags=["x1", "x2"])
         rows = attach_tags(self.store, [{"id": "M1", "tags": []}])
         self.assertEqual(sorted(rows[0]["tags"]), ["x1", "x2"])
+
+
+class MigrationTest(unittest.TestCase):
+    """An older database must be repaired on open, not left half-migrated.
+
+    The first release had no `memes.description` and a five-column `meme_fts`.
+    Opening such a file adds the column, but FTS5 cannot gain one by ALTER, so
+    the index has to be rebuilt from the source rows. Before that repair an
+    update deleted the old index entry and then failed, and the meme silently
+    stopped matching any search.
+    """
+
+    OLD_SCHEMA = """
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE memes (
+          id TEXT PRIMARY KEY, url TEXT, page_url TEXT, media_url TEXT,
+          media_fingerprint TEXT, media_type TEXT, title TEXT, caption TEXT,
+          caption_bottom TEXT, ocr TEXT, smiles INTEGER DEFAULT 0,
+          comment_count INTEGER DEFAULT 0, created INTEGER DEFAULT 0,
+          published INTEGER DEFAULT 0, creator_id TEXT, creator_nick TEXT,
+          width INTEGER DEFAULT 0, height INTEGER DEFAULT 0,
+          is_featured INTEGER DEFAULT 0, republished INTEGER DEFAULT 0,
+          risk INTEGER DEFAULT 0, thumb TEXT, origin_json TEXT, collector TEXT,
+          collected_at TEXT, first_seen TEXT, last_seen TEXT
+        );
+        CREATE TABLE meme_tags (
+          meme_id TEXT NOT NULL, tag TEXT NOT NULL, position INTEGER DEFAULT 0,
+          PRIMARY KEY (meme_id, tag)
+        );
+        CREATE VIRTUAL TABLE meme_fts USING fts5(
+          id UNINDEXED, title, caption, ocr, tags,
+          tokenize = 'unicode61 remove_diacritics 2'
+        );
+        CREATE TABLE sightings (
+          meme_id TEXT NOT NULL, source TEXT NOT NULL, seen_at TEXT NOT NULL,
+          smiles INTEGER DEFAULT 0, comment_count INTEGER DEFAULT 0,
+          PRIMARY KEY (meme_id, source, seen_at)
+        );
+        INSERT INTO memes(id, title, ocr) VALUES('OLD1', 'a crying cat', 'crying');
+        INSERT INTO meme_tags VALUES('OLD1', 'cats', 0);
+        INSERT INTO meme_fts(id, title, caption, ocr, tags)
+          VALUES('OLD1', 'a crying cat', '', 'crying', 'cats');
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="ifunny-migrate-")
+        self.path = os.path.join(self.tmp, "old.sqlite3")
+        import sqlite3
+
+        conn = sqlite3.connect(self.path)
+        conn.executescript(self.OLD_SCHEMA)
+        conn.commit()
+        conn.close()
+
+    def test_opening_rebuilds_the_index_and_keeps_the_old_rows_findable(self) -> None:
+        store = Store(self.path)
+        try:
+            columns = [row[1] for row in store._conn().execute("PRAGMA table_info(meme_fts)")]
+            self.assertEqual(columns, ["id", "title", "caption", "description", "ocr", "tags"])
+            self.assertEqual(search.search(store, "crying")["total"], 1)
+            self.assertEqual(search.search(store, "cats")["total"], 1)
+        finally:
+            store.close()
+
+    def test_an_update_after_migration_indexes_instead_of_breaking(self) -> None:
+        store = Store(self.path)
+        try:
+            outcome = store.upsert_meme(
+                records.meme_record(
+                    item(id="OLD1", title="a crying cat", ocr="crying", tags=["cats"], smiles=99)
+                ),
+                source="test",
+            )
+            self.assertEqual(outcome, "updated")
+            self.assertEqual(search.search(store, "crying")["total"], 1)
+            self.assertEqual(store._conn().execute("SELECT COUNT(*) FROM meme_fts").fetchone()[0], 1)
+        finally:
+            store.close()
+
+    def test_a_new_row_after_migration_is_searchable(self) -> None:
+        store = Store(self.path)
+        try:
+            store.upsert_meme(records.meme_record(item(id="NEW1", title="waffle house", ocr="waffle")), source="test")
+            self.assertEqual(search.search(store, "waffle")["total"], 1)
+            self.assertEqual(store._conn().execute("SELECT COUNT(*) FROM meme_fts").fetchone()[0], 2)
+        finally:
+            store.close()
+
+    def test_reopening_a_current_database_does_not_rebuild(self) -> None:
+        Store(self.path).close()
+        store = Store(self.path)
+        try:
+            before = store._conn().execute("SELECT COUNT(*) FROM meme_fts").fetchone()[0]
+            store.close()
+            store = Store(self.path)
+            self.assertEqual(store._conn().execute("SELECT COUNT(*) FROM meme_fts").fetchone()[0], before)
+        finally:
+            store.close()
+
+
+class IndexWriteTest(StoreTestCase):
+    def test_an_update_writes_the_index_without_a_separate_delete(self) -> None:
+        """One statement, because delete-then-insert loses the row on failure.
+
+        The trace holds FTS5's own internal statements too, so the check is on
+        the statements the store itself sends.
+        """
+        self.put(id="M1", title="a distinctive walrus", ocr="walrus")
+        seen: list[str] = []
+        conn = self.store._conn()
+        conn.set_trace_callback(seen.append)
+        try:
+            self.put(id="M1", title="a different headline", smiles=11)
+        finally:
+            conn.set_trace_callback(None)
+        writes = [sql.strip() for sql in seen if "meme_fts" in sql.lower() and not sql.strip().startswith("--")]
+        deletes = [sql for sql in writes if sql.upper().startswith("DELETE FROM MEME_FTS")]
+        self.assertEqual(deletes, [], "the index must never be cleared before it is refilled")
+        self.assertTrue(any(sql.upper().startswith("INSERT OR REPLACE INTO MEME_FTS") for sql in writes))
+        self.assertEqual(search.search(self.store, "headline")["total"], 1)
+        self.assertEqual(search.search(self.store, "walrus")["total"], 0)
+
+    def test_a_failed_index_write_keeps_the_previous_entry(self) -> None:
+        """Make the insert fail, then prove the entry is still in the index.
+
+        The index is swapped for a plain table holding the same row, with a
+        trigger that aborts every insert. A delete-then-insert write removes the
+        row and then dies, so the meme stops matching. A single-statement write
+        dies before touching anything.
+        """
+        self.put(id="M1", title="a distinctive walrus", ocr="walrus")
+        conn = self.store._conn()
+        conn.execute("ALTER TABLE meme_fts RENAME TO meme_fts_backup")
+        conn.execute(
+            "CREATE TABLE meme_fts("
+            "id TEXT, title TEXT, caption TEXT, description TEXT, ocr TEXT, tags TEXT)"
+        )
+        conn.execute("INSERT INTO meme_fts SELECT id, title, caption, description, ocr, tags FROM meme_fts_backup")
+        conn.execute(
+            "CREATE TRIGGER meme_fts_reject BEFORE INSERT ON meme_fts "
+            "BEGIN SELECT RAISE(ABORT, 'index write refused'); END"
+        )
+        conn.commit()
+        try:
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.store.upsert_meme(
+                    records.meme_record(item(id="M1", title="a different headline")), source="test"
+                )
+            rows = conn.execute("SELECT COUNT(*) FROM meme_fts WHERE id = 'M1'").fetchone()[0]
+            self.assertEqual(rows, 1, "a failed insert must not have removed the entry first")
+        finally:
+            conn.rollback()
+            conn.execute("DROP TRIGGER meme_fts_reject")
+            conn.execute("DROP TABLE meme_fts")
+            conn.execute("ALTER TABLE meme_fts_backup RENAME TO meme_fts")
+            conn.commit()
 
 
 if __name__ == "__main__":

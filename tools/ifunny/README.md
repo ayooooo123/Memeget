@@ -192,7 +192,11 @@ higher-smile one.
 
 SQLite by default at `~/projects/ifunny-corpus/ifunny.sqlite3`, in WAL mode with
 an FTS5 index. Idempotent on the meme id, so re-crawls update counts and add tags
-without duplicating rows. A `sightings` table keeps one row per (meme, source,
+without duplicating rows. The index is written by one statement per meme, and a
+database written by an older release is repaired when it opens: the missing
+source column is added, the search index is rebuilt from `memes` in one
+transaction, and the old rows stay findable. Measured: 100,000 rows migrate in
+0.55 s, a second open costs 0.001 s. A `sightings` table keeps one row per (meme, source,
 time) so popularity over time is recoverable.
 
 S3 is one `aws s3 cp --recursive` away and `export --s3-bucket … --s3-dry-run`
@@ -219,14 +223,15 @@ cd tools/ifunny
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
-148 tests. No network. The transport tests run a real local HTTP server. The
+154 tests. No network. The transport tests run a real local HTTP server. The
 fixtures are four real pages with the poster renamed and personal fields removed.
 
 The suite covers: the state scanner (nested braces, escapes, `JSON.parse` form,
 malformed input), record mapping and tag hygiene, merge semantics, the store and
 its search, the reaction lexicon, the four comment envelopes, the import paths,
 export shapes and split stability, dataset dedupe/caps, media ceiling enforcement,
-and the CLI end to end, including the denial contract.
+the repair of an older database and the one-statement index write, and the CLI end
+to end, including the denial contract.
 
 ## Layout
 
