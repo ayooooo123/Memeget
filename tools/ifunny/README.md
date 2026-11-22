@@ -104,6 +104,11 @@ sixteenth of the base rate (`--rate-min` overrides it). Pages are cached with
 their `ETag`/`Last-Modified`, so a repeat run turns into `304 Not Modified` with no
 body — the cheapest request that still proves nothing changed.
 
+A `404` is not always final on this site: `/girls/page35` answered 404 once and
+then 200 with items. The client asks twice more before it raises `NotFound`. In
+the full crawl, 169 of 14,985 planned pages still answered 404 three times in a
+row.
+
 ### Which route to read if tags are the target
 
 Tags are the supervision signal, and they are not spread evenly. Measured on 27
@@ -165,6 +170,9 @@ agent:
 them carried tags. So the honest source is wide *and* deep through the numeric
 ladder under each route, and a crawl of every category at depth 999 is a real
 corpus, not 537 images.
+
+The full crawl of all 15 categories, page 1 to page 999, read 14,816 pages and
+stored 59,603 memes, and 57,484 of them carry at least one tag.
 
 Two measured facts bound it. `?next=<cursor>` does nothing anonymously: a tag
 page returns the same ids on every fetch, and `/tags/<tag>/page2` is a 404. And
@@ -258,6 +266,33 @@ viral format may contribute. Media dedupe is on by default: iFunny's CDN path
 carries a content hash, so two posts of the same picture collapse to the
 higher-smile one.
 
+## Media
+
+`media` downloads the file behind each of the highest-smile memes into one
+folder, names it by the CDN hash, and writes `manifest.jsonl` next to the files.
+
+```bash
+python3 -m ifunny media --types picture,text_pic,meme --limit 42000 --workers 12 --rate 14
+python3 -m ifunny media --types poster --limit 11799 --workers 12 --rate 14
+```
+
+- `gif` and `text_gif` items are MP4 files on this site: all 959 such rows in
+  the full crawl point at an `.mp4`. For a still-image set, use `picture`,
+  `text_pic` and `meme`, plus `poster`.
+- `poster` is the largest still of a video, `thumb.xl`. It is at most 640 px
+  wide, and a smaller video gives a smaller still. Before it downloads, `media`
+  fills a missing `poster` from the pages in the HTTP cache, with no request.
+- The workers take the rows highest smiles first, so a byte ceiling or a CDN
+  stop keeps the best files.
+- Reposts carry one CDN hash, so several rows can point at one file. The first
+  row in a run gets the file, and the report counts the other rows as `shared`.
+- The download compares the bytes that it wrote with `Content-Length`. Python's
+  `read(n)` returns an empty chunk when the server closes early, so without the
+  check a cut-off file would pass for a whole one, and every later run would
+  skip it.
+- CDN requests wait for the same token bucket as page requests. A `401`, `403`
+  or `429` from the CDN stops the run with `stopped_reason: "cdn blocked"`.
+
 ## Storage and cost
 
 SQLite by default at `~/projects/ifunny-corpus/ifunny.sqlite3`, in WAL mode with
@@ -280,13 +315,23 @@ small; images and video are the part that costs, which is why `media` is off by
 default, counts bytes per chunk against one shared ceiling, and never leaves a
 partial file behind.
 
+`--s3-parallel` sends the same plan through a bounded boto3 thread pool
+instead, with `--profile` and `--region`. Measured: about 42 objects per second
+for 50,003 objects. Either way, a failed upload makes the command exit nonzero.
+The pool refreshes short-lived credentials 5 minutes before they expire, and 2
+minutes at the latest, not at botocore's 15 and 10: with a login that had 10.9
+minutes left, the defaults made every request ask for new keys.
+
 ## Fast without being rude
 
 - One connection per worker, kept alive; a broken connection is dropped and not
   reused.
 - The page scan is linear in the page size and allocates one string per page.
-- Concurrent workers (`--workers`) serve the media download, which is I/O bound;
-  page reads stay paced by the shared bucket.
+- Concurrent workers (`--workers`) fetch pages and media, and one writer stores
+  the pages. Every request still waits for the shared bucket. Measured: 246
+  pages per minute with workers, against 58 with one.
+- `crawl --resume` skips the pages that the store already holds, so a stopped
+  crawl continues where it ended.
 - Conditional requests make a re-crawl of unchanged pages nearly free.
 - A single bad row is counted and skipped; it never ends a crawl.
 
@@ -297,8 +342,8 @@ cd tools/ifunny
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
-185 tests. Only the corpus tests touch a socket, and they talk to a local server
-that serves a Parquet shard they build themselves, so the suite runs offline. The
+213 tests. The client, corpus and media tests talk to a local server, so the
+suite runs offline. The corpus tests build their own Parquet shard. The
 page fixtures are four real pages with the poster renamed and personal fields
 removed.
 
@@ -308,8 +353,10 @@ its search, the reaction lexicon, the four comment envelopes, the import paths,
 export shapes and split stability, dataset dedupe/caps, media ceiling enforcement,
 the repair of an older database, the one-statement index write, an S3 upload that
 copies only the files the plan lists, corpus pull with hash naming, dedupe,
-resume and licence stamping, and the CLI end to end, including the denial
-contract.
+resume and licence stamping, the parallel crawl and its resume, the 404 retry,
+the video still, one writer per media file, the short-body check, the CDN stop,
+the smile order under a byte ceiling, the upload's exit code and its credential
+refresh windows, and the CLI end to end, including the denial contract.
 
 ## Layout
 
@@ -325,7 +372,7 @@ contract.
 | `comments.py`   | token fetch and saved-export import                          |
 | `export.py`     | JSONL, Parquet, splits, S3 plan                              |
 | `dataset.py`    | dedupe, diversity caps, recall pairs, vocabulary             |
-| `media.py`      | optional image/video download with a byte ceiling            |
+| `media.py`      | image and still download: byte ceiling, one writer per file, length check |
 | `corpus.py`     | pull a licensed Hugging Face image corpus, hashed and deduped |
 | `cli.py`        | the command line, one JSON object per call                   |
 
