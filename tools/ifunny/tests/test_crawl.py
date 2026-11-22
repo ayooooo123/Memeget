@@ -7,6 +7,7 @@ that mistake is invisible in a route count, so it is pinned here.
 
 from __future__ import annotations
 
+import time
 import unittest
 
 from ifunny import crawl
@@ -47,6 +48,85 @@ class PlanRoutesTest(unittest.TestCase):
         self.assertIn("/gaming/page3", paths)
         self.assertNotIn("/page3", paths)
 
+
+
+class ParallelCrawlTest(unittest.TestCase):
+    """Fetching must use several threads, and a resume must skip stored pages."""
+
+    def setUp(self) -> None:
+        import json
+        import os
+        import tempfile
+        import threading
+
+        from ifunny.store import Store
+
+        self.tmp = tempfile.mkdtemp(prefix="ifunny-crawl-")
+        self.store = Store(os.path.join(self.tmp, "c.db"))
+        self.threading = threading
+        state = {
+            "feed": {
+                "items": [{"id": "abc123", "url": "https://img.getfn.io/a_1.jpg", "type": "picture"}],
+                "pagination": {"next": ""},
+            }
+        }
+        self.html = (
+            "<html><body><script>window.__INITIAL_STATE__ = "
+            + json.dumps(state)
+            + ";</script></body></html>"
+        )
+        self.requests: list[str] = []
+        outer = self
+
+        class FakeClient:
+            base = "https://ifunny.co"
+            workers = 4
+            stopped = False
+            stopped_reason = ""
+
+            class _Resp:
+                def __init__(self, text: str) -> None:
+                    self.text = text
+
+            def get(self, path: str, *, referer=None, allow_404=False):
+                # A real fetch takes time. Without a pause the first worker can
+                # drain the whole plan and the thread assertion becomes a coin
+                # flip, which is how it failed once in three full-suite runs.
+                time.sleep(0.05)
+                outer.requests.append(path)
+                return FakeClient._Resp(outer.html)
+
+        self.fake = FakeClient()
+
+    def test_pages_are_fetched_on_several_threads(self) -> None:
+        threads_seen: set[int] = set()
+        lock = self.threading.Lock()
+        original = self.fake.get
+
+        def counting(path, *, referer=None, allow_404=False):
+            with lock:
+                threads_seen.add(self.threading.get_ident())
+            return original(path, referer=referer, allow_404=allow_404)
+
+        self.fake.get = counting
+        routes = [crawl.Route("/memes", "feed", "memes", max_pages=8)]
+        report = crawl.crawl(self.store, self.fake, routes)
+        self.assertEqual(report.pages, 8)
+        self.assertGreater(len(threads_seen), 1, "the crawl must use more than one thread")
+
+    def test_a_resume_skips_pages_already_read(self) -> None:
+        routes = [crawl.Route("/memes", "feed", "memes", max_pages=6)]
+        crawl.crawl(self.store, self.fake, routes)
+        self.assertEqual(len(self.requests), 6)
+        self.requests.clear()
+        crawl.crawl(self.store, self.fake, routes, resume=True)
+        self.assertEqual(len(self.requests), 0, "a resume must not refetch a stored page")
+
+    def test_a_new_page_is_still_fetched_on_a_resume(self) -> None:
+        crawl.crawl(self.store, self.fake, [crawl.Route("/memes", "feed", "memes", max_pages=2)])
+        self.requests.clear()
+        crawl.crawl(self.store, self.fake, [crawl.Route("/memes", "feed", "memes", max_pages=4)], resume=True)
+        self.assertEqual(len(self.requests), 2, "only the two new pages")
 
 if __name__ == "__main__":
     unittest.main()

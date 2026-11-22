@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from . import state as page_state
@@ -213,49 +214,85 @@ def crawl(
     delay: float = 0.0,
     log: Callable[[str], None] = lambda _m: None,
     on_page: Callable[[CrawlReport], None] | None = None,
+    resume: bool = False,
 ) -> CrawlReport:
-    """Read every planned route once. Stops the whole run on 401/403."""
+    """Read every planned route once. Stops the whole run on 401/403.
+
+    Pages are fetched by `client.workers` threads and written by one thread, so
+    SQLite sees a single writer and the rate limit stays global. `resume` skips
+    any page already in `sources`, which is what makes a long crawl restartable
+    without spending the same requests twice.
+    """
     report = CrawlReport()
+    plan: list[tuple[Route, str]] = []
+    for route in routes:
+        for path in route.page_paths():
+            plan.append((route, path))
+    if resume:
+        seen = store.fetched_paths()
+        before = len(plan)
+        plan = [(r, p) for r, p in plan if p not in seen]
+        log(f"crawl: {before - len(plan)} pages already read, {len(plan)} to go")
+
+
+    def fetch(item: tuple[Route, str]):
+        route, path = item
+        try:
+            resp = client.get(path, referer=client.base + "/")
+            return route, path, resp.text, None
+        except RobotsDisallowed as err:
+            return route, path, None, ("skip", f"{path}: {err}")
+        except NotFound:
+            return route, path, None, ("route_failed", f"{path}: 404")
+        except (Unauthorized, RunStopped) as err:
+            return route, path, None, ("stop", f"{path}: {err}")
+        except TransportError as err:
+            return route, path, None, ("route_failed", f"{path}: {err}")
+
+    def write(result) -> None:
+        route, path, html, problem = result
+        if problem:
+            kind, message = problem
+            report.errors.append(message)
+            if kind == "route_failed":
+                report.routes_failed += 1
+            elif kind == "stop":
+                report.stop_reason = message
+            return
+        try:
+            _ingest_page(store, html, route, path, report)
+        except page_state.StateNotFound as err:
+            report.errors.append(f"{path}: {err}")
+            report.routes_failed += 1
+            return
+        report.pages += 1
+        if on_page:
+            on_page(report)
+
     try:
-        for route in routes:
-            if client.stopped:
-                break
-            for path in route.page_paths():
+        with ThreadPoolExecutor(max_workers=max(1, client.workers)) as pool:
+            # A bounded window keeps memory flat and lets a stop take effect
+            # within a few pages instead of after the whole plan is queued.
+            window = max(2, client.workers * 2)
+            pending = []
+            it = iter(plan)
+            for item in it:
+                pending.append(pool.submit(fetch, item))
+                if len(pending) >= window:
+                    break
+            while pending:
+                done = pending.pop(0)
+                write(done.result())
                 if client.stopped:
+                    report.stop_reason = report.stop_reason or client.stopped_reason or "stopped"
                     break
-                try:
-                    resp = client.get(path, referer=client.base + "/")
-                except RobotsDisallowed as err:
-                    report.errors.append(f"{path}: {err}")
-                    continue
-                except NotFound:
-                    report.errors.append(f"{path}: 404")
-                    report.routes_failed += 1
-                    break
-                except (Unauthorized, RunStopped) as err:
-                    report.stop_reason = f"{path}: {err}"
-                    report.errors.append(report.stop_reason)
-                    break
-                except TransportError as err:
-                    report.errors.append(f"{path}: {err}")
-                    report.routes_failed += 1
-                    break
-                try:
-                    _ingest_page(store, resp.text, route, path, report)
-                except page_state.StateNotFound as err:
-                    report.errors.append(f"{path}: {err}")
-                    report.routes_failed += 1
-                    break
-                report.pages += 1
-                if on_page:
-                    on_page(report)
+                nxt = next(it, None)
+                if nxt is not None:
+                    pending.append(pool.submit(fetch, nxt))
                 if delay > 0:
                     time.sleep(delay)
-            else:
-                report.routes_done += 1
-                continue
-            if client.stopped:
-                break
+            if not client.stopped:
+                report.routes_done = len({r.path for r, _ in plan})
     finally:
         report.finished_at = utc_now_iso()
         if client.stopped:

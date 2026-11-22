@@ -401,6 +401,11 @@ class Store:
         )
         conn.commit()
 
+    def fetched_paths(self) -> set[str]:
+        """Every page already read, so a restarted crawl can skip it."""
+        rows = self._conn().execute("SELECT path FROM sources").fetchall()
+        return {row["path"] for row in rows}
+
     def cursor_for(self, path: str) -> str:
         row = self._conn().execute("SELECT next_cursor FROM sources WHERE path = ?", (path,)).fetchone()
         return (row["next_cursor"] or "") if row else ""

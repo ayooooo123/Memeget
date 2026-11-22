@@ -254,7 +254,9 @@ def media_manifest(store: Store, out_dir: str, path: str) -> int:
                 json.dumps(
                     {
                         "id": record["id"],
-                        "media_path": dest,
+                        # Relative to `out_dir`, so the manifest still points at
+                        # the files after a move or an upload to another host.
+                        "media_path": os.path.relpath(dest, out_dir),
                         "media_type": record["media_type"],
                         "tags": record["tags"],
                         "title": record["title"],

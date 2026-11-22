@@ -144,7 +144,7 @@ def cmd_crawl(args) -> int:
     )
     log(f"crawl: {len(routes)} routes, {sum(len(r.page_paths()) for r in routes)} requests planned")
     try:
-        report = crawl_mod.crawl(store, client, routes, delay=args.delay, log=log)
+        report = crawl_mod.crawl(store, client, routes, delay=args.delay, log=log, resume=args.resume)
     finally:
         client.close()
     payload = {
@@ -456,6 +456,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_routes(p_crawl)
     add_transport(p_crawl)
     p_crawl.add_argument("--delay", type=float, default=0.0, help="extra sleep between pages")
+    p_crawl.add_argument("--resume", action="store_true", help="skip pages already in the store")
     p_crawl.set_defaults(func=cmd_crawl)
 
     p_pages = sub.add_parser("import-pages", help="read saved HTML pages into the store")

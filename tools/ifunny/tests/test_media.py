@@ -129,7 +129,11 @@ class ByteCeilingTest(unittest.TestCase):
             lines = [line for line in fh if line.strip()]
         self.assertEqual(len(lines), 2)
         for line in lines:
-            self.assertTrue(os.path.exists(json.loads(line)["media_path"]))
+            # A relative path survives a move or an upload. An absolute one
+            # names a folder that only this machine has.
+            rel = json.loads(line)["media_path"]
+            self.assertFalse(os.path.isabs(rel), rel)
+            self.assertTrue(os.path.exists(os.path.join(out, rel)), rel)
 
 
 class BudgetTest(unittest.TestCase):

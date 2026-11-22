@@ -204,6 +204,36 @@ class RetryTest(_ServerTestCase):
             client.get("/page500")
 
 
+    def test_a_first_404_is_asked_again_before_it_is_believed(self) -> None:
+        # The live site dropped /girls/page35 once, then served it with items.
+        counts = {"n": 0}
+
+        def behaviour(handler):
+            counts["n"] += 1
+            if counts["n"] == 1:
+                _reply(handler, 404, "text/html", "sorry")
+            else:
+                _reply(handler, 200, "text/html", "<html/>")
+
+        self.server.behaviour = behaviour
+        client = self.make(requests_per_second=1000.0)
+        self.assertEqual(client.get("/girls/page35").status, 200)
+        self.assertEqual(counts["n"], 2)
+
+    def test_a_404_that_persists_still_raises(self) -> None:
+        counts = {"n": 0}
+
+        def behaviour(handler):
+            counts["n"] += 1
+            _reply(handler, 404, "text/html", "gone")
+
+        self.server.behaviour = behaviour
+        client = self.make(requests_per_second=1000.0)
+        with self.assertRaises(transport.NotFound):
+            client.get("/girls/page35")
+        self.assertEqual(counts["n"], 3, "three attempts, then believe it")
+
+
 class CacheTest(_ServerTestCase):
     def test_conditional_request_returns_the_cached_body_on_304(self) -> None:
         page = '<script>window.__INITIAL_STATE__={"feed":{"items":[{"id":"A1"}]}}</script>'

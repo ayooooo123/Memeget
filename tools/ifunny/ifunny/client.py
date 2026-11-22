@@ -485,8 +485,17 @@ class HttpClient:
                 continue
 
             if status == 404:
+                # A 404 here is not proof that the route ended. Measured on
+                # 2026-11-22: /girls/page35 answered 404 once, then 200 with
+                # items, and /girls/page999 answered 200 as well. The site drops
+                # the odd request under load, so ask again before believing it.
                 if allow_404:
                     return resp
+                if attempt < 2:
+                    attempt += 1
+                    self.stats.retries += 1
+                    time.sleep(0.6 * attempt * (0.75 + 0.5 * random.random()))
+                    continue
                 raise NotFound(f"404 {target}")
 
             if status in (429, 503) or status >= 500:
