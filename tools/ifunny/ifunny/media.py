@@ -72,6 +72,9 @@ class MediaReport:
     skipped_type: int = 0
     failed: int = 0
     bytes: int = 0
+    # Rows whose file another row in the same run already covers: reposts of
+    # one picture share its CDN hash, so they share one file and one request.
+    shared: int = 0
     stopped_reason: str = ""
     errors: list[str] = field(default_factory=list)
 
@@ -83,6 +86,7 @@ class MediaReport:
             "skipped_type": self.skipped_type,
             "failed": self.failed,
             "bytes": self.bytes,
+            "shared": self.shared,
             "megabytes": round(self.bytes / 1_000_000, 2),
             "stopped_reason": self.stopped_reason,
             "errors": self.errors[:20],
@@ -125,11 +129,19 @@ def _fetch_media(client: HttpClient, url: str, dest: str, budget: _Budget, timeo
     # global rate as the page fetches instead of running wide open.
     client.bucket.take()
     request = urllib.request.Request(url, headers={"user-agent": client.user_agent, "accept": "image/*,video/*,*/*"})
-    tmp = dest + ".part"
+    # The temp name is unique per process and thread. With one fixed `.part`
+    # name, a second run that writes into the same folder truncates this file
+    # in the middle, and then one of the two renames fails.
+    tmp = f"{dest}.{os.getpid()}.{threading.get_ident()}.part"
     written = 0
     reserved = 0
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
+            # `read(n)` returns b"" when the server closes early; it does not
+            # raise. Without this check a cut-off body passes for a whole file,
+            # and every later run skips it: one image of 38,604 was kept at
+            # 65,536 of 165,362 bytes.
+            expected = response.headers.get("content-length", "")
             with open(tmp, "wb") as fh:
                 while True:
                     chunk = response.read(1 << 16)
@@ -140,6 +152,8 @@ def _fetch_media(client: HttpClient, url: str, dest: str, budget: _Budget, timeo
                     reserved += len(chunk)
                     fh.write(chunk)
                     written += len(chunk)
+            if expected.isdigit() and written != int(expected):
+                raise TransportError(f"{url}: {written} of {expected} bytes before the connection closed")
         os.replace(tmp, dest)
     except urllib.error.HTTPError as err:
         budget.release(reserved)
@@ -197,6 +211,7 @@ def download_media(
     records = attach_tags(store, [store.meme(row["id"]) for row in rows])
     thread_lock = threading.Lock()
     budget = _Budget(max_bytes)
+    claimed: set[str] = set()
 
     def work(record: dict) -> None:
         with thread_lock:
@@ -220,6 +235,14 @@ def download_media(
                 report.skipped_type += 1
             return
         dest = target_path(out_dir, record.get("media_fingerprint", ""), url, kind)
+        with thread_lock:
+            # The first row to reach a file owns it for the whole run. Without
+            # the claim, two workers fetched one file at once, and 28 of 40,321
+            # rows failed when the two renames raced.
+            if dest in claimed:
+                report.shared += 1
+                return
+            claimed.add(dest)
         if os.path.exists(dest) and os.path.getsize(dest) > 0:
             record["media_path"] = dest
             with thread_lock:

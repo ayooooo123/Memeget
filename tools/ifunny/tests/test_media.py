@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 
 from ifunny import media
@@ -16,11 +17,18 @@ from ifunny.store import Store
 
 
 class _Cdn:
-    """A tiny CDN that serves one fixed body, or one fixed status, to any path."""
+    """A tiny CDN that serves one fixed body, or one fixed status, to any path.
 
-    def __init__(self, body: bytes, status: int = 200) -> None:
+    `delay` holds the body back after the headers, so a test can keep two
+    downloads open at the same time. `length` sets the declared content
+    length, so a test can promise more bytes than the server sends.
+    """
+
+    def __init__(self, body: bytes, status: int = 200, delay: float = 0.0, length: int | None = None) -> None:
         self.body = body
         self.status = status
+        self.delay = delay
+        self.length = length
         self.requests: list[str] = []
         outer = self
 
@@ -29,8 +37,10 @@ class _Cdn:
                 outer.requests.append(self.path)
                 self.send_response(outer.status)
                 self.send_header("content-type", "image/jpeg")
-                self.send_header("content-length", str(len(outer.body)))
+                self.send_header("content-length", str(len(outer.body) if outer.length is None else outer.length))
                 self.end_headers()
+                if outer.delay:
+                    time.sleep(outer.delay)
                 self.wfile.write(outer.body)
 
             def log_message(self, *_args):
@@ -247,6 +257,106 @@ class PosterTest(unittest.TestCase):
         self.assertEqual(changed, 1)
         self.assertEqual(self.store.meme("V1")["poster"], "https://example.test/640.jpg")
 
+
+class SharedFileTest(unittest.TestCase):
+    """Reposts share one CDN hash, so they share one file on disk."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.mkdtemp(prefix="ifunny-shared-")
+        self.body = bytes(range(256)) * 200
+        # The delay keeps each download open while the others start, which is
+        # when the old code let two writers meet on one temp file.
+        self.cdn = _Cdn(self.body, delay=0.3)
+        self.client = HttpClient(self.cdn.base, requests_per_second=1000, cache_dir=None)
+
+    def tearDown(self) -> None:
+        self.client.close()
+        self.cdn.close()
+
+    def test_rows_that_share_a_hash_cost_one_request(self) -> None:
+        store = Store(os.path.join(self.tmp, "c.sqlite3"))
+        out = os.path.join(self.tmp, "media")
+        try:
+            for n in range(6):
+                store.upsert_meme(
+                    {
+                        "id": f"S{n}",
+                        "media_url": f"{self.cdn.base}/images/{'cd' * 20}_1.jpg",
+                        "media_fingerprint": "cd" * 20,
+                        "media_type": "picture",
+                        "smiles": 10 - n,
+                    },
+                    source="t",
+                )
+            report = media.download_media(
+                store, self.client, out, limit=6, max_bytes=100_000_000, media_types=("picture",), workers=4
+            )
+        finally:
+            store.close()
+        # The old code sent one request for each row that found no file yet,
+        # and two of those writers could meet on one temp file: 28 rows of
+        # 40,321 failed that way in the full image pass.
+        self.assertEqual(len(self.cdn.requests), 1)
+        self.assertEqual((report.downloaded, report.shared, report.failed), (1, 5, 0), report.errors)
+        with open(os.path.join(out, "cd" * 20 + ".jpg"), "rb") as fh:
+            self.assertEqual(fh.read(), self.body)
+
+    def test_two_writers_of_one_file_both_finish_with_the_whole_file(self) -> None:
+        # Two runs that write into one folder at once, as an image pass and a
+        # poster pass could, must each keep their own temp file.
+        dest = os.path.join(self.tmp, "one.jpg")
+        url = f"{self.cdn.base}/images/one.jpg"
+        budget = media._Budget(10_000_000)
+        results: list[object] = []
+
+        def fetch() -> None:
+            try:
+                results.append(media._fetch_media(self.client, url, dest, budget))
+            except OSError as err:
+                results.append(err)
+
+        threads = [threading.Thread(target=fetch) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(results, [len(self.body)] * 2)
+        with open(dest, "rb") as fh:
+            self.assertEqual(fh.read(), self.body)
+        self.assertEqual([name for name in os.listdir(self.tmp) if name.endswith(".part")], [])
+
+
+class ShortBodyTest(unittest.TestCase):
+    """A body that the server cuts short must not be kept as a whole file."""
+
+    def test_a_body_shorter_than_its_content_length_is_not_kept(self) -> None:
+        tmp = tempfile.mkdtemp(prefix="ifunny-short-")
+        # The same shape as the one cut-off image in the full image pass: the
+        # server promised 165,362 bytes and closed after 65,536.
+        cdn = _Cdn(b"x" * 65_536, length=165_362)
+        store = Store(os.path.join(tmp, "c.sqlite3"))
+        client = HttpClient(cdn.base, requests_per_second=1000, cache_dir=None)
+        out = os.path.join(tmp, "media")
+        try:
+            store.upsert_meme(
+                {
+                    "id": "C1",
+                    "media_url": f"{cdn.base}/images/{'ef' * 20}_1.jpg",
+                    "media_fingerprint": "ef" * 20,
+                    "media_type": "picture",
+                },
+                source="t",
+            )
+            report = media.download_media(
+                store, client, out, limit=1, max_bytes=10_000_000, media_types=("picture",), workers=1
+            )
+        finally:
+            client.close()
+            store.close()
+            cdn.close()
+        # The old code renamed the 65,536 bytes into place and counted a download.
+        self.assertEqual((report.downloaded, report.failed), (0, 1), report.errors)
+        self.assertEqual(os.listdir(out), [])
 
 
 class BudgetTest(unittest.TestCase):
