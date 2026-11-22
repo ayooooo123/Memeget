@@ -25,13 +25,14 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
 
 from . import reactions
 from .client import TransportError
-from .records import comment_record
+from .records import _int, comment_record
 from .store import Store
 
 DEFAULT_API_BASE = "https://api.ifunny.mobi"
@@ -90,6 +91,9 @@ def fetch_comments(
     api_base: str = DEFAULT_API_BASE,
     limit: int = 50,
     timeout: float = 25.0,
+    top: int = 20,
+    sample: int = 20,
+    seed: int = 0,
     log=lambda _m: None,
 ) -> Iterator[tuple[str, list[dict], str]]:
     """Yield `(meme_id, comments, error)` for each id. Never raises per id.
@@ -124,7 +128,8 @@ def fetch_comments(
             yield meme_id, [], f"{type(err).__name__}: {err}"
             continue
         try:
-            yield meme_id, squeeze_comments(body, content_id=meme_id), ""
+            found = squeeze_comments(body, content_id=meme_id)
+            yield meme_id, select_comments(found, top=top, sample=sample, seed=seed), ""
         except CommentsUnavailable as err:
             yield meme_id, [], str(err)
 
@@ -132,6 +137,34 @@ def fetch_comments(
 def store_comments(store: Store, meme_id: str, comments: list[dict]) -> int:
     """Persist comments for one meme and return how many were new."""
     return store.upsert_comments(comments, labels_for=_labels_for)
+
+
+def select_comments(
+    comments: list[dict],
+    *,
+    top: int = 20,
+    sample: int = 20,
+    seed: int = 0,
+) -> list[dict]:
+    """Keep the most-smiled comments plus a repeatable random sample of the rest.
+
+    A meme can carry hundreds of comments, and a training set does not need all
+    of them. The rule is fixed so a rebuild of the same export gives the same
+    slice: the `top` comments by smile count, then `sample` of the remainder
+    drawn from a seeded generator. A comment never appears twice.
+    """
+
+    if top <= 0 and sample <= 0:
+        return list(comments)
+    ranked = sorted(
+        enumerate(comments),
+        key=lambda pair: (-_int(pair[1].get("smiles")), pair[0]),
+    )
+    chosen = [item for _, item in ranked[: max(0, top)]]
+    rest = [item for _, item in ranked[max(0, top) :]]
+    if sample > 0 and rest:
+        chosen.extend(random.Random(seed).sample(rest, min(sample, len(rest))))
+    return chosen
 
 
 def import_export(store: Store, path: str) -> dict:

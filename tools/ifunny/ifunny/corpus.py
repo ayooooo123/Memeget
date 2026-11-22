@@ -225,7 +225,9 @@ def pull(
 
     with open(manifest_path, "a", encoding="utf-8") as manifest:
         for shard in shards:
-            if report.images_new >= want:
+            # The goal is the size of the store, not the size of this run, so a
+            # resumed run stops at the same total as a single fresh run.
+            if len(seen) >= want:
                 report.stopped_reason = "image goal reached"
                 break
             if report.bytes_written >= max_bytes:
@@ -282,7 +284,7 @@ def pull(
                 if has_id:
                     record["source_id"] = _text_of(table.column("id")[row].as_py())
                 manifest.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
-                if report.images_new >= want:
+                if len(seen) >= want:
                     # The goal stopped the shard early, so its remaining rows
                     # must be read on a later run with a larger goal.
                     report.stopped_reason = "image goal reached"

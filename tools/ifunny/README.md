@@ -148,17 +148,39 @@ lexicon in `reactions.py`. Each hit records the cue that matched, so a label can
 be audited without re-running a model. No cue, no label: `labels: []` means "no
 reaction found", never "neutral by default".
 
-## Getting 50,000 images: use a licensed corpus, not the live site
+## Depth: use the page ladder under each route, not `/pageN` at the root
 
-The live site cannot supply a research set of that size. Measured on the whole
-anonymous surface: 15 categories, 13 channels, four top-memes periods and the
-numeric ladder to `/page100` produced **537 distinct images** from 133 routes.
-`feed.total` claims 1,489,622 posts for one tag, but the server returns the same
-head page every time — `?next=<cursor>` is ignored, `/tags/<tag>/page2` is a 404,
-and a repeat fetch of the same tag returns identical ids. So breadth per tag is
-5–10 items, and the ladder is the only real depth.
+The route count is not the ceiling. Measured on 2026-11-22 with a browser user
+agent:
 
-`pull` takes a corpus that publishes its licence instead:
+| route                     | depth                          | items per page |
+|---------------------------|--------------------------------|----------------|
+| `/memes/page1..page999`   | 999 pages, `/page1000` is 404   | about 6        |
+| `/<category>/pageN`       | same ladder, for every category | 3 to 9         |
+| `/pageN` (origin)         | 404 past `/page100`            | 1 to 10        |
+| `/tags/<tag>`             | head page only                 | 5 to 10        |
+| `/channels/<name>`        | head page only                 | 5 to 10        |
+
+`/memes` alone returned **1,666 distinct images** from 300 pages, and 98% of
+them carried tags. So the honest source is wide *and* deep through the numeric
+ladder under each route, and a crawl of every category at depth 999 is a real
+corpus, not 537 images.
+
+Two measured facts bound it. `?next=<cursor>` does nothing anonymously: a tag
+page returns the same ids on every fetch, and `/tags/<tag>/page2` is a 404. And
+`feed.total` is a page counter, not an inventory — `/memes` says 153,734,057
+while serving nine items.
+
+Comments are not in an anonymous page either. `comments.items` is empty even
+when the meme's own counter shows 3 or 540, `api.ifunny.co` no longer resolves,
+and `sitemap.xml.gz` answers 504. A comment set comes from a token or a saved
+export, and `--top 20 --sample 20` keeps the most-smiled comments plus a
+repeatable random slice of the rest.
+
+## A licensed corpus, as a second source
+
+`pull` takes a corpus that publishes its licence, for the cases where the live
+site is not wanted:
 
 ```bash
 python3 -m ifunny pull --corpus memelens --license cc-by-nc-4.0 --want 50000
@@ -275,7 +297,7 @@ cd tools/ifunny
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
-169 tests. Only the corpus tests touch a socket, and they talk to a local server
+185 tests. Only the corpus tests touch a socket, and they talk to a local server
 that serves a Parquet shard they build themselves, so the suite runs offline. The
 page fixtures are four real pages with the poster renamed and personal fields
 removed.

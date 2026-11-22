@@ -208,7 +208,14 @@ def cmd_comments(args) -> int:
     stored = 0
     errors: list[str] = []
     for meme_id, items, error in comments_mod.fetch_comments(
-        ids, token=args.api_token, api_base=args.api_base, limit=args.page_size, timeout=args.timeout
+        ids,
+        token=args.api_token,
+        api_base=args.api_base,
+        limit=args.page_size,
+        timeout=args.timeout,
+        top=args.top,
+        sample=args.sample,
+        seed=args.seed,
     ):
         if error:
             errors.append(f"{meme_id}: {error}")
@@ -364,10 +371,13 @@ def cmd_pull(args) -> int:
         return 2
     result: dict = {"pull": report.as_dict(), "out_dir": args.out_dir}
     if args.s3_bucket:
-        # Same exact-copy rule as `export`: one command per file, no recursive
-        # directory copy, so an unlisted neighbour never reaches the bucket.
+        # Same exact-key rule as `export`: the plan names every object, and
+        # nothing outside it is written.
         plan = export_mod.plan_s3([args.out_dir], args.s3_bucket, args.s3_prefix, root=args.out_dir)
-        result["s3"] = export_mod.upload_s3(plan, dry_run=args.s3_dry_run)
+        if args.s3_parallel:
+            result["s3"] = export_mod.upload_s3_parallel(plan, dry_run=args.s3_dry_run, log=log)
+        else:
+            result["s3"] = export_mod.upload_s3(plan, dry_run=args.s3_dry_run)
     _emit(result)
     return 0 if report.images_new > 0 or not report.errors else 1
 
@@ -453,6 +463,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_comments.add_argument("--ids", default="", help="comma list; empty selects the most-commented memes")
     p_comments.add_argument("--limit", type=int, default=200, help="how many memes to select")
     p_comments.add_argument("--page-size", type=int, default=50)
+    p_comments.add_argument("--top", type=int, default=20, help="keep this many most-smiled comments")
+    p_comments.add_argument("--sample", type=int, default=20, help="plus this many random others")
     p_comments.add_argument("--api-token", default="")
     p_comments.add_argument("--api-base", default=comments_mod.DEFAULT_API_BASE)
     p_comments.set_defaults(func=cmd_comments)
@@ -543,6 +555,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull.add_argument("--s3-bucket", default="", help="copy the result here after the pull")
     p_pull.add_argument("--s3-prefix", default="memelens")
     p_pull.add_argument("--s3-dry-run", action="store_true")
+    p_pull.add_argument("--s3-parallel", action="store_true", help="upload with a bounded boto3 pool")
     p_pull.set_defaults(func=cmd_pull)
 
     p_vacuum = sub.add_parser("vacuum", help="compact the database")

@@ -187,6 +187,19 @@ class PullTest(unittest.TestCase):
         self.assertEqual(rest.images_duplicate, 3)
         self.assertEqual(len(os.listdir(os.path.join(self.out, "images"))), 4)
 
+    def test_a_resume_stops_at_the_same_total_as_a_fresh_run(self) -> None:
+        # The goal is the store size. With 2 already held and the same goal of
+        # 3, the resumed run must add exactly 1, not 3 more.
+        self._patch()
+        try:
+            corpus.pull(self.corpus, self.out, want=2, shard_limit=1)
+            rest = corpus.pull(self.corpus, self.out, want=3)
+        finally:
+            self._unpatch()
+        self.assertEqual(rest.images_new, 1)
+        self.assertEqual(rest.stopped_reason, "image goal reached")
+        self.assertEqual(len(os.listdir(os.path.join(self.out, "images"))), 3)
+
     def test_the_goal_stops_the_run_early(self) -> None:
         self._patch()
         try:

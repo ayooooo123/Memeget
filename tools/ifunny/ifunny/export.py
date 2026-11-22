@@ -23,6 +23,7 @@ import json
 import os
 import shlex
 import subprocess
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 
 from .store import Store, attach_tags
@@ -312,4 +313,78 @@ def upload_s3(plan: S3Plan, *, dry_run: bool = False) -> dict:
         "commands": commands,
         "results": results,
         "plan": plan.as_dict(),
+    }
+
+
+def upload_s3_parallel(
+    plan: S3Plan,
+    *,
+    workers: int = 16,
+    thread_chunk: int = 8,
+    dry_run: bool = False,
+    log=lambda _m: None,
+) -> dict:
+    """Upload every planned object with a bounded pool, keyed exactly as planned.
+
+    `upload_s3` runs one `aws s3 cp` process per file, which is the right shape
+    for a handful of exports but starts 50,000 processes for an image corpus.
+    This path uses boto3 directly and keeps the same contract: the plan names
+    every key, and nothing outside it is written.
+    """
+    objects = plan.objects()
+    if not objects:
+        return {"uploaded": False, "reason": "no files"}
+    if dry_run:
+        return {
+            "uploaded": False,
+            "reason": "dry run",
+            "count": len(objects),
+            "total_bytes": plan.total_bytes,
+            "plan": plan.as_dict(),
+        }
+    try:
+        import boto3
+        from boto3.s3.transfer import TransferConfig
+        from botocore.config import Config
+    except ImportError as err:  # pragma: no cover - depends on the environment
+        raise RuntimeError("parallel upload needs boto3: pip install boto3") from err
+
+    transfer = TransferConfig(max_concurrency=thread_chunk)
+    client = boto3.client(
+        "s3",
+        config=Config(
+            max_pool_connections=workers * 2,
+            retries={"max_attempts": 5, "mode": "adaptive"},
+        ),
+    )
+
+    def put(obj: dict) -> None:
+        client.upload_file(
+            obj["local"],
+            plan.bucket,
+            obj["key"],
+            ExtraArgs={"ContentType": "image/jpeg"},
+            Config=transfer,
+        )
+
+    done = 0
+    failed: list[dict] = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(put, obj): obj for obj in objects}
+        for future in as_completed(futures):
+            obj = futures[future]
+            try:
+                future.result()
+                done += 1
+                if done % 5000 == 0:
+                    log(f"upload: {done}/{len(objects)}")
+            except Exception as err:  # one bad object must not stop the run
+                failed.append({"key": obj["key"], "error": str(err)[:500]})
+    return {
+        "uploaded": not failed,
+        "count": len(objects),
+        "uploaded_count": done,
+        "total_bytes": plan.total_bytes,
+        "failures": failed[:50],
+        "failure_count": len(failed),
     }

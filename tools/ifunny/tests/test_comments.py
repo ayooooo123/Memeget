@@ -195,5 +195,42 @@ class TokenGateTest(unittest.TestCase):
         self.assertEqual(out[0][1][0]["id"], "c1")
 
 
+
+class SelectionTest(unittest.TestCase):
+    @staticmethod
+    def _many(n: int) -> list[dict]:
+        return [{"id": f"c{i}", "smiles": i} for i in range(n)]
+
+    def test_a_small_set_is_kept_whole(self) -> None:
+        items = self._many(5)
+        self.assertEqual(len(comments_mod.select_comments(items)), 5)
+
+    def test_the_top_comments_by_smiles_come_first(self) -> None:
+        items = self._many(100)
+        chosen = comments_mod.select_comments(items, top=20, sample=0)
+        self.assertEqual([c["smiles"] for c in chosen], list(range(99, 79, -1)))
+
+    def test_top_and_sample_never_overlap(self) -> None:
+        items = self._many(100)
+        chosen = comments_mod.select_comments(items, top=20, sample=30, seed=7)
+        ids = [c["id"] for c in chosen]
+        self.assertEqual(len(ids), 50)
+        self.assertEqual(len(set(ids)), 50, "a comment must not appear twice")
+        top_ids = {c["id"] for c in items[80:]}
+        self.assertTrue(top_ids.issubset(set(ids)))
+
+    def test_the_sample_repeats_for_the_same_seed(self) -> None:
+        items = self._many(100)
+        first = [c["id"] for c in comments_mod.select_comments(items, top=20, sample=20, seed=3)]
+        second = [c["id"] for c in comments_mod.select_comments(items, top=20, sample=20, seed=3)]
+        self.assertEqual(first, second)
+        other = [c["id"] for c in comments_mod.select_comments(items, top=20, sample=20, seed=4)]
+        self.assertNotEqual(first, other)
+
+    def test_a_missing_smile_count_does_not_break_the_order(self) -> None:
+        items = [{"id": "a"}, {"id": "b", "smiles": None}, {"id": "c", "smiles": 3}]
+        chosen = comments_mod.select_comments(items, top=2, sample=0)
+        self.assertEqual([c["id"] for c in chosen], ["c", "a"])
+
 if __name__ == "__main__":
     unittest.main()
