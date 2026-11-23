@@ -433,6 +433,7 @@ class QueryCliTest(CliTestCase):
         code, payload = self.run_cli("comments", "--ids", "AAA111", "--api-base", self.server.base, "--ignore-robots")
         self.assertEqual(code, 0, payload)
         self.assertEqual((payload["tried"], payload["failed"]), (1, 0))
+        self.assertEqual(payload["settled"], 1, "an empty page is a settled id")
         mark = len(self.server.requests)
         code, payload = self.run_cli(
             "comments", "--ids", "AAA111,BBB222", "--api-base", self.server.base, "--ignore-robots", "--skip-done"
@@ -445,6 +446,7 @@ class QueryCliTest(CliTestCase):
         code, payload = self.run_cli("comments", "--ids", "AAA111", "--api-base", self.server.base, "--ignore-robots")
         self.assertEqual(code, 1, payload)
         self.assertEqual((payload["tried"], payload["failed"]), (1, 1))
+        self.assertEqual(payload["settled"], 1, "a gone content is a settled id")
         self.assertIn("NotFound", payload["errors"][0])
         mark = len(self.server.requests)
         code, payload = self.run_cli(

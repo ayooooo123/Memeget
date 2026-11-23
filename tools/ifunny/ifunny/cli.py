@@ -264,6 +264,7 @@ def cmd_comments(args) -> int:
     fetched = 0
     stored = 0
     tried = 0
+    settled = 0
     errors: list[str] = []
 
     def result(robots: str, *more_errors: str, **extra) -> dict:
@@ -274,6 +275,7 @@ def cmd_comments(args) -> int:
             "failed": len(errors),
             "comments_fetched": fetched,
             "comments_new": stored,
+            "settled": settled,
             "errors": errors[:20] + list(more_errors),
             "source": args.source,
             "robots": robots,
@@ -302,12 +304,14 @@ def cmd_comments(args) -> int:
                 if error.startswith("NotFound:"):
                     # The content is gone; no retry can bring it back.
                     store.mark_comment_check(meme_id, "missing")
+                    settled += 1
                 continue
             fetched += len(items)
             if not items:
                 # The route served the page and it held no comments. A retry
                 # would read the same empty page, so the id is settled.
                 store.mark_comment_check(meme_id, "empty")
+                settled += 1
                 continue
             stored += comments_mod.store_comments(store, meme_id, items)
     except RobotsDisallowed as err:
