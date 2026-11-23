@@ -289,7 +289,7 @@ class AppSourceTest(unittest.TestCase):
         client = StubClient(*(EmptyBody("200 with an empty body") for _ in range(limit + 3)))
         with self.assertRaises(RunStopped):
             list(comments_mod.fetch_comments([f"m{n}" for n in range(limit + 3)], client))
-        self.assertEqual(len(client.paths), limit, "a throttled run stops instead of failing the rest of its list")
+        self.assertEqual(len(client.paths), limit, "the run stops instead of failing the rest of its list")
 
     def test_a_good_body_between_empty_ones_keeps_the_run_going(self) -> None:
         from ifunny.client import EmptyBody

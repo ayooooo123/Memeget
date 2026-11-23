@@ -58,8 +58,9 @@ APP_ROBOTS = "api.ifunny.mobi/robots.txt says 'User-agent: *' / 'Disallow: /'"
 # Measured 2026-11-23: after about 1,700 memes in 8 minutes from four
 # processes, the app API answered every comment request with 200 and no body,
 # also for a meme that had returned comments 13 minutes before and also with a
-# fresh nonce. It served again about 5 minutes later. One empty body blames one
-# meme; this many in a row means the route is throttled and the run must stop.
+# fresh nonce. It served again about 5 minutes later, so a throttle is the
+# likely cause; it is not proven. One empty body blames one meme; this many in
+# a row means the route is not serving, and the run must stop.
 EMPTY_BODIES_BEFORE_STOP = 5
 
 
@@ -208,7 +209,8 @@ def fetch_comments(
                 if empty_in_a_row >= EMPTY_BODIES_BEFORE_STOP:
                     raise RunStopped(
                         f"{empty_in_a_row} requests in a row answered with an empty body: the comment route "
-                        "is throttled. Stored rows are kept; resume later with --skip-done"
+                        "is not serving, most likely a throttle. Stored rows are kept; resume later with "
+                        "--skip-done"
                     ) from err
                 error = f"{type(err).__name__}: {err}"
                 break

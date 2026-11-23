@@ -386,9 +386,9 @@ class QueryCliTest(CliTestCase):
             self.paths_since(mark), ["/v4/content/AAA111/comments?limit=50"], "robots.txt must not be read"
         )
 
-    def test_a_throttled_route_stops_the_run_and_reports_progress(self) -> None:
-        # While it throttles, the live app API answers 200 with no body. Four
-        # runs once marked about 20,000 memes as failed in a few minutes.
+    def test_a_run_of_empty_bodies_stops_the_run_and_reports_progress(self) -> None:
+        # When it stops serving, the live app API answers 200 with no body.
+        # Four runs once marked about 20,000 memes as failed in a few minutes.
         self.server.behaviour = lambda handler: _reply(handler, 200, "application/octet-stream", "")
         ids = ",".join(f"ID{n:03d}" for n in range(12))
         mark = len(self.server.requests)
