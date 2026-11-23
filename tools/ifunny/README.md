@@ -163,10 +163,11 @@ Two facts come with that host, and the command handles both:
   builds the same `HttpClient` that the rest of the collector uses, with
   `respect_robots=True`, so the client reads that file and raises
   `RobotsDisallowed` for the comment path. The run ends with exit code 1, the
-  JSON says `"robots": "blocked"`, and no comment page is read. `--ignore-robots`
-  builds the client with `respect_robots=False`; the result then says
-  `"robots": "not read"`, because the file is never fetched. The route exists,
-  and the rule is enforced rather than described.
+  JSON says `"robots": "blocked"` and a `hint` names `--ignore-robots`, and no
+  comment page is read. `--ignore-robots` builds the client with
+  `respect_robots=False`; the result then says `"robots": "not read"`, because
+  the file is never fetched. The route exists, and the rule is enforced rather
+  than described.
 - The identity is the app's published credential pair, not a key of ours. Set
   `IFUNNY_APP_CLIENT_ID` and `IFUNNY_APP_CLIENT_SECRET` to replace it.
 

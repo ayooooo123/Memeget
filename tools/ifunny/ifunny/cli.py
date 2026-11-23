@@ -270,7 +270,8 @@ def cmd_comments(args) -> int:
             stored += comments_mod.store_comments(store, meme_id, items)
     except RobotsDisallowed as err:
         _emit({"memes": len(ids), "comments_fetched": fetched, "comments_new": stored,
-               "errors": errors[:20] + [f"robots: {err}"], "source": args.source, "robots": "blocked"})
+               "errors": errors[:20] + [f"robots: {err}"], "source": args.source, "robots": "blocked",
+               "hint": "pass --ignore-robots to override the rule, or --api-base to change host"})
         return 1
     except comments_mod.CommentsUnavailable as err:
         _emit({"memes": len(ids), "comments_fetched": fetched, "comments_new": stored,

@@ -80,6 +80,10 @@ class CliTestCase(unittest.TestCase):
         text = buffer.getvalue().strip()
         return code, json.loads(text) if text else {}
 
+    def paths_since(self, mark: int) -> list[str]:
+        """Paths the server saw after `mark`, so a test can ignore its own setup."""
+        return [r["path"] for r in self.server.requests[mark:]]
+
     def crawl(self) -> dict:
         self.server.behaviour = lambda handler: _reply(handler, 200, "text/html", state_page(FEED_ITEMS))
         code, payload = self.run_cli(
@@ -293,12 +297,14 @@ class QueryCliTest(CliTestCase):
             return _reply(handler, 200, "application/json", "{}")
 
         self.server.behaviour = behaviour
+        mark = len(self.server.requests)
         code, payload = self.run_cli("comments", "--ids", "AAA111", "--api-base", self.server.base)
         self.assertEqual(code, 1, payload)
         self.assertEqual(payload["robots"], "blocked")
         self.assertIn("forbids /v4/content/AAA111/comments", payload["errors"][0])
+        self.assertIn("--ignore-robots", payload["hint"])
         self.assertEqual(payload["comments_new"], 0)
-        self.assertNotIn("/v4/content/AAA111/comments?limit=50", self.server.requests)
+        self.assertEqual(self.paths_since(mark), ["/robots.txt"], "only robots.txt may be read")
 
     def test_comments_reads_the_app_route_when_robots_allows_it(self) -> None:
         body = {
@@ -332,13 +338,16 @@ class QueryCliTest(CliTestCase):
             return _reply(handler, 200, "application/json", json.dumps(body))
 
         self.server.behaviour = behaviour
+        mark = len(self.server.requests)
         code, payload = self.run_cli(
             "comments", "--ids", "AAA111", "--api-base", self.server.base, "--ignore-robots"
         )
         self.assertEqual(code, 0, payload)
         self.assertEqual(payload["robots"], "not read")
         self.assertEqual(payload["comments_new"], 1)
-        self.assertNotIn("/robots.txt", self.server.requests)
+        self.assertEqual(
+            self.paths_since(mark), ["/v4/content/AAA111/comments?limit=50"], "robots.txt must not be read"
+        )
 
     def test_import_pages_from_saved_html(self) -> None:
         path = os.path.join(self.tmp, "page.html")
