@@ -89,6 +89,24 @@ class ExportTest(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(out, "manifest.json")))
         self.assertEqual(sum(manifest["splits"].values()), 12)
 
+    def test_a_comment_carries_the_split_of_its_meme(self) -> None:
+        self.store.upsert_comments(
+            [
+                {"id": "C0", "content_id": "M0", "text": "lmao"},
+                {"id": "C1", "content_id": "M11", "text": "cope"},
+            ]
+        )
+        path = os.path.join(self.tmp, "comments.jsonl")
+        self.assertEqual(export.write_jsonl(self.store, path, kind="comments"), 2)
+        with open(path, encoding="utf-8") as fh:
+            rows = [json.loads(line) for line in fh if line.strip()]
+        expected = {record["id"]: export.split_of(record) for record in self.store.iter_records(kind="memes")}
+        self.assertEqual(
+            {row["content_id"]: row["split"] for row in rows},
+            {"M0": expected["M0"], "M11": expected["M11"]},
+            "a comment must answer with the same split as its meme",
+        )
+
     def test_an_unknown_kind_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
             export.write_jsonl(self.store, os.path.join(self.tmp, "x.jsonl"), kind="nope")

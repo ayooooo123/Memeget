@@ -62,6 +62,16 @@ def split_of(record: dict, weights: dict[str, float] | None = None) -> str:
     return split_for(record.get("media_fingerprint") or record["id"], weights)
 
 
+def meme_splits(store: Store) -> dict[str, str]:
+    """The split of every meme, keyed by id.
+
+    Small: one string per meme, about 60,000 entries for the full corpus. A
+    comment and its meme must answer with the same split, and both call this
+    function or `split_of`, so they cannot drift.
+    """
+    return {record["id"]: split_of(record) for record in store.iter_records(kind="memes")}
+
+
 def write_jsonl(store: Store, path: str, *, kind: str = "memes", since: int = 0, with_reactions: bool = True) -> int:
     """Stream records to JSONL. Returns the number of lines written."""
     from . import reactions
@@ -77,7 +87,12 @@ def write_jsonl(store: Store, path: str, *, kind: str = "memes", since: int = 0,
                 fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
                 count += 1
         elif kind == "comments":
+            # A comment inherits the split of the meme it belongs to. Without
+            # that, a comment on a test image is usable in training, and the
+            # evaluation then sees text the model already read.
+            splits = meme_splits(store)
             for record in store.iter_records(kind="comments"):
+                record["split"] = splits.get(record["content_id"], "")
                 fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
                 count += 1
         elif kind == "tagging":
