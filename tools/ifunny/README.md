@@ -147,8 +147,9 @@ python3 -m ifunny comments --ignore-robots --limit 200 --pages 3 --top 20 --samp
 #    leaves out every meme that already has rows, also from an id list, so the
 #    same command resumes after an interruption or a stop. Use one process at
 #    `--rate 2`: with four processes at `--rate 10`, the host stopped serving
-#    comments after 8 minutes.
-python3 -m ifunny comments --ignore-robots --skip-done --ids-file todo.txt --rate 2
+#    comments after 8 minutes. `--pages 1` (the default) reads one page of 50,
+#    so the 20 sampled comments come from comments 21 to 50.
+python3 -m ifunny comments --ignore-robots --skip-done --ids-file todo.txt --rate 2 --pages 1
 
 # 4. A saved export: JSON array, JSON object, or JSONL.
 python3 -m ifunny import ~/exports/ifunny-comments.json
