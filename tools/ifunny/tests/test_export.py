@@ -107,6 +107,20 @@ class ExportTest(unittest.TestCase):
             "a comment must answer with the same split as its meme",
         )
 
+    def test_settled_ids_are_exported_with_their_status(self) -> None:
+        self.store.mark_comment_check("M2", "empty")
+        self.store.mark_comment_check("M0", "missing")
+        path = os.path.join(self.tmp, "comment-checks.jsonl")
+        self.assertEqual(export.write_jsonl(self.store, path, kind="comment-checks"), 2)
+        with open(path, encoding="utf-8") as fh:
+            rows = [json.loads(line) for line in fh if line.strip()]
+        self.assertEqual(
+            [(row["content_id"], row["status"]) for row in rows],
+            [("M0", "missing"), ("M2", "empty")],
+            "the file names each settled id and its status, sorted by id",
+        )
+        self.assertTrue(all(row["checked_at"] for row in rows))
+
     def test_an_unknown_kind_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
             export.write_jsonl(self.store, os.path.join(self.tmp, "x.jsonl"), kind="nope")

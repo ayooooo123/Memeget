@@ -97,6 +97,20 @@ def write_jsonl(store: Store, path: str, *, kind: str = "memes", since: int = 0,
                 count += 1
         elif kind == "tagging":
             count = _write_tagging_pairs(store, fh)
+        elif kind == "comment-checks":
+            # A meme with `comment_count > 0` but no rows needs an explanation:
+            # this file names every id that was fetched and settled with none,
+            # so a reader can tell a failed fetch from an empty page.
+            for row in store.iter_comment_checks():
+                fh.write(
+                    json.dumps(
+                        {"content_id": row["content_id"], "status": row["status"], "checked_at": row["checked_at"]},
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                    + "\n"
+                )
+                count += 1
         else:
             raise ValueError(f"unknown export kind {kind!r}")
     return count

@@ -420,6 +420,12 @@ class Store:
         rows = self._conn().execute("SELECT content_id FROM comment_checks").fetchall()
         return {row["content_id"] for row in rows}
 
+    def iter_comment_checks(self) -> list[sqlite3.Row]:
+        """Every meme whose comment fetch ended with no rows, by id."""
+        return self._conn().execute(
+            "SELECT content_id, status, checked_at FROM comment_checks ORDER BY content_id"
+        ).fetchall()
+
     def record_source(self, path: str, route: str, items: int, next_cursor: str, etag: str = "") -> None:
         conn = self._conn()
         conn.execute(

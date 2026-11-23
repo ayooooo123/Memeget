@@ -383,6 +383,10 @@ def cmd_export(args) -> int:
     if args.format in ("jsonl", "all"):
         path = os.path.join(out_dir, f"{args.kind}.jsonl")
         result["jsonl"] = {"path": path, "records": export_mod.write_jsonl(store, path, kind=args.kind, since=args.since)}
+    if args.format == "all":
+        # The settled ids explain every meme that has comments but no rows.
+        path = os.path.join(out_dir, "comment-checks.jsonl")
+        result["comment_checks"] = {"path": path, "records": export_mod.write_jsonl(store, path, kind="comment-checks")}
     if args.format in ("parquet", "all"):
         path = os.path.join(out_dir, "memes.parquet")
         try:
@@ -630,7 +634,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_export.add_argument("--per-creator", type=int, default=0, help="cap memes per poster (0 = no cap)")
     p_export.add_argument("--per-tag", type=int, default=0, help="cap memes per tag (0 = no cap)")
-    p_export.add_argument("--kind", choices=["memes", "comments", "tagging"], default="memes")
+    p_export.add_argument("--kind", choices=["memes", "comments", "tagging", "comment-checks"], default="memes")
     p_export.add_argument("--since", type=int, default=0)
     p_export.add_argument("--out-dir", default=os.path.expanduser("~/projects/ifunny-corpus/export"))
     p_export.add_argument("--s3-bucket", default="")
