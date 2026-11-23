@@ -143,11 +143,12 @@ python3 -m ifunny comments --limit 200 --pages 3
 # 2. The same route with the rule overridden. This is the run that fetches.
 python3 -m ifunny comments --ignore-robots --limit 200 --pages 3 --top 20 --sample 20
 
-# 3. A corpus-wide run. `--skip-done` leaves out a memo that already has rows,
-#    so the same command resumes after an interruption. `--ids-file` takes one
-#    id per line, which lets four processes share the work; they share the
-#    SQLite file, which is in WAL mode.
-python3 -m ifunny comments --ignore-robots --skip-done --ids-file shard-00.txt
+# 3. A corpus-wide run. `--ids-file` takes one id per line, and `--skip-done`
+#    leaves out every meme that already has rows, also from an id list, so the
+#    same command resumes after an interruption or a throttle stop. Use one
+#    process at `--rate 2`: four processes at `--rate 10` made the host
+#    throttle after 8 minutes.
+python3 -m ifunny comments --ignore-robots --skip-done --ids-file todo.txt --rate 2
 
 # 4. A saved export: JSON array, JSON object, or JSONL.
 python3 -m ifunny import ~/exports/ifunny-comments.json
@@ -163,7 +164,7 @@ Measured on 2026-11-22: `/v4/content/<id>/comments?limit=50&next=<offset>` on
 between 50 and 100: `limit=100` returned 94. `--pages 3` and `top 20 --sample 20`
 therefore keep the 20 most-smiled comments plus 20 sampled from the next 130.
 
-Two facts come with that host, and the command handles both:
+Three facts come with that host, and the command handles all of them:
 
 - `api.ifunny.mobi/robots.txt` is `User-agent: *` / `Disallow: /`. `comments`
   builds the same `HttpClient` that the rest of the collector uses, with
@@ -176,6 +177,18 @@ Two facts come with that host, and the command handles both:
   than described.
 - The identity is the app's published credential pair, not a key of ours. Set
   `IFUNNY_APP_CLIENT_ID` and `IFUNNY_APP_CLIENT_SECRET` to replace it.
+- The host throttles by answering 200 with an empty body. Measured on
+  2026-11-23: after about 1,700 memes in 8 minutes from four processes, every
+  comment request got 200 and no body, also for a meme that had returned
+  comments 13 minutes before and also with a fresh nonce. The client raises
+  `EmptyBody`. One empty body blames one meme; 5 in a row
+  (`EMPTY_BODIES_BEFORE_STOP`) stop the run, the result carries `stopped`, and
+  the exit code is 3. The rows already stored are kept.
+
+The result counts the run: `memes` selected, `tried`, `failed` (every failed
+meme; `errors` lists only the first 20), `comments_fetched` and `comments_new`.
+Exit code 0 means no failed meme, 1 some failed memes or a robots refusal, 2 no
+usable comment source, and 3 a stop (a throttle, 401 or 403).
 
 `squeeze_comments` accepts the four plausible envelopes (`[…]`, `{data:[…]}`,
 `{comments:[…]}`, `{data:{comments:[…]}}`), and the app route also reads
@@ -396,7 +409,8 @@ The suite covers: the state scanner (nested braces, escapes, `JSON.parse` form,
 malformed input), record mapping and tag hygiene, merge semantics, the store and
 its search, the reaction lexicon, the comment envelopes and the import paths, the
 app route with its paging cursor and its empty page, the robots gate with and
-without the override, the resume and shard selection of a comment run, the
+without the override, the resume and shard selection of a comment run, its stop
+on a throttle and its count of every failure, the
 export shapes and split stability, dataset dedupe/caps, media ceiling
 enforcement, the repair of an older database, the one-statement index write, an
 S3 upload that copies only the files the plan lists, corpus pull with hash
