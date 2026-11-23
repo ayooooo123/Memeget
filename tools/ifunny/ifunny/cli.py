@@ -224,13 +224,21 @@ def cmd_import(args) -> int:
 def cmd_comments(args) -> int:
     log = _log(args.verbose)
     store = _store(args)
-    if args.ids:
-        ids = [i for i in args.ids.split(",") if i]
+    if args.ids or args.ids_file:
+        raw = args.ids
+        if args.ids_file:
+            with open(args.ids_file, encoding="utf-8") as fh:
+                raw = ",".join(raw_items for raw_items in (line.strip() for line in fh) if raw_items)
+        ids = [i for i in raw.split(",") if i]
     else:
-        rows = store._conn().execute(
-            "SELECT id FROM memes WHERE comment_count > 0 ORDER BY comment_count DESC LIMIT ?",
-            (max(1, int(args.limit)),),
-        ).fetchall()
+        # `--skip-done` makes a long run resumable: a memo that already has
+        # comment rows is left out, so a restart continues where it stopped
+        # instead of spending its first hours on the same top memes.
+        query = "SELECT id FROM memes WHERE comment_count > 0"
+        if args.skip_done:
+            query += " AND NOT EXISTS (SELECT 1 FROM comments c WHERE c.content_id = memes.id)"
+        query += " ORDER BY comment_count DESC LIMIT ?"
+        rows = store._conn().execute(query, (max(1, int(args.limit)),)).fetchall()
         ids = [row["id"] for row in rows]
     client = HttpClient(
         base=args.api_base,
@@ -526,7 +534,10 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(p_comments)
     add_transport(p_comments)
     p_comments.add_argument("--ids", default="", help="comma list; empty selects the most-commented memes")
+    p_comments.add_argument("--ids-file", default="", help="one id per line; shards a run across processes")
     p_comments.add_argument("--limit", type=int, default=200, help="how many memes to select")
+    p_comments.add_argument("--skip-done", action="store_true",
+                            help="leave out memes that already have comment rows, so a run resumes")
     p_comments.add_argument("--page-size", type=int, default=50, help="10 to 50; 94 was the most one page returned")
     p_comments.add_argument("--pages", type=int, default=1, help="pages per meme, highest smiles first")
     p_comments.add_argument("--source", choices=["app", "token"], default="app",

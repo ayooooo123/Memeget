@@ -328,6 +328,42 @@ class QueryCliTest(CliTestCase):
         self.assertEqual(payload["robots"], "allowed")
         self.assertEqual(payload["source"], "app")
 
+
+    def test_skip_done_leaves_a_memo_that_already_has_comments(self) -> None:
+        body = {"data": {"comments": {"items": [{"id": "c1", "text": "lmao", "num": {"smiles": 5}}],
+                                      "paging": {"cursors": {"next": ""}, "hasNext": False}}}}
+        self.server.behaviour = lambda handler: _reply(handler, 200, "application/json", json.dumps(body))
+        first, _ = self.run_cli("comments", "--ids", "AAA111", "--api-base", self.server.base, "--ignore-robots")
+        self.assertEqual(first, 0)
+
+        self.server.behaviour = lambda handler: _reply(handler, 200, "application/json", json.dumps(body))
+        mark = len(self.server.requests)
+        code, payload = self.run_cli(
+            "comments", "--api-base", self.server.base, "--ignore-robots", "--skip-done", "--limit", "200"
+        )
+        paths = self.paths_since(mark)
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(payload["memes"], len(paths), "one request per memo still to do")
+        self.assertNotIn("/v4/content/AAA111/comments?limit=50", paths, "a finished memo is left out")
+
+    def test_an_id_file_is_read_one_id_per_line(self) -> None:
+        body = {"data": {"comments": {"items": [{"id": "c1", "text": "lmao", "num": {"smiles": 5}}],
+                                      "paging": {"cursors": {"next": ""}, "hasNext": False}}}}
+        self.server.behaviour = lambda handler: _reply(handler, 200, "application/json", json.dumps(body))
+        path = os.path.join(self.tmp, "ids.txt")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("AAA111\n\nBBB222\n")
+        mark = len(self.server.requests)
+        code, payload = self.run_cli(
+            "comments", "--ids-file", path, "--api-base", self.server.base, "--ignore-robots"
+        )
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(
+            self.paths_since(mark),
+            ["/v4/content/AAA111/comments?limit=50", "/v4/content/BBB222/comments?limit=50"],
+            "one request per id, in file order, with the blank line dropped",
+        )
+
     def test_the_override_is_recorded_in_the_result(self) -> None:
         body = {"data": {"comments": {"items": [{"id": "c2", "text": "ok", "num": {"smiles": 1}}],
                                       "paging": {"cursors": {"next": ""}, "hasNext": False}}}}

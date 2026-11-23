@@ -143,10 +143,16 @@ python3 -m ifunny comments --limit 200 --pages 3
 # 2. The same route with the rule overridden. This is the run that fetches.
 python3 -m ifunny comments --ignore-robots --limit 200 --pages 3 --top 20 --sample 20
 
-# 3. A saved export: JSON array, JSON object, or JSONL.
+# 3. A corpus-wide run. `--skip-done` leaves out a memo that already has rows,
+#    so the same command resumes after an interruption. `--ids-file` takes one
+#    id per line, which lets four processes share the work; they share the
+#    SQLite file, which is in WAL mode.
+python3 -m ifunny comments --ignore-robots --skip-done --ids-file shard-00.txt
+
+# 4. A saved export: JSON array, JSON object, or JSONL.
 python3 -m ifunny import ~/exports/ifunny-comments.json
 
-# 4. A Bearer token, for an operator who holds one.
+# 5. A Bearer token, for an operator who holds one.
 IFUNNY_API_TOKEN=… python3 -m ifunny comments --source token
 ```
 
@@ -381,7 +387,7 @@ cd tools/ifunny
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
-230 tests. The client, corpus and media tests talk to a local server, so the
+232 tests. The client, corpus and media tests talk to a local server, so the
 suite runs offline. The corpus tests build their own Parquet shard. The
 page fixtures are four real pages with the poster renamed and personal fields
 removed.
@@ -390,11 +396,12 @@ The suite covers: the state scanner (nested braces, escapes, `JSON.parse` form,
 malformed input), record mapping and tag hygiene, merge semantics, the store and
 its search, the reaction lexicon, the comment envelopes and the import paths, the
 app route with its paging cursor and its empty page, the robots gate with and
-without the override, the export shapes and split stability, dataset
-dedupe/caps, media ceiling enforcement, the repair of an older database, the
-one-statement index write, an S3 upload that copies only the files the plan
-lists, corpus pull with hash naming, file suffixes that follow the image format,
-dedupe, resume and licence stamping, the parallel crawl and its resume, the 404
+without the override, the resume and shard selection of a comment run, the
+export shapes and split stability, dataset dedupe/caps, media ceiling
+enforcement, the repair of an older database, the one-statement index write, an
+S3 upload that copies only the files the plan lists, corpus pull with hash
+naming, file suffixes that follow the image format, dedupe, resume and licence
+stamping, the parallel crawl and its resume, the 404
 retry, the video still, one writer per media file, the short-body check, the CDN
 stop, the smile order under a byte ceiling, the upload's exit code, content types
 and credential refresh windows, and the CLI end to end, including the denial
