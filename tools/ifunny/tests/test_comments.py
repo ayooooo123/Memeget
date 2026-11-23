@@ -287,9 +287,13 @@ class AppSourceTest(unittest.TestCase):
 
         limit = comments_mod.EMPTY_BODIES_BEFORE_STOP
         client = StubClient(*(EmptyBody("200 with an empty body") for _ in range(limit + 3)))
+        rows = []
         with self.assertRaises(RunStopped):
-            list(comments_mod.fetch_comments([f"m{n}" for n in range(limit + 3)], client))
+            for row in comments_mod.fetch_comments([f"m{n}" for n in range(limit + 3)], client):
+                rows.append(row)
         self.assertEqual(len(client.paths), limit, "the run stops instead of failing the rest of its list")
+        self.assertEqual(len(rows), limit, "every failed request is yielded before the stop")
+        self.assertTrue(all(err for _id, _c, err in rows), "each yielded row names its failure")
 
     def test_a_good_body_between_empty_ones_keeps_the_run_going(self) -> None:
         from ifunny.client import EmptyBody

@@ -398,7 +398,11 @@ class QueryCliTest(CliTestCase):
         self.assertEqual(code, 3, payload)
         self.assertIn("empty body", payload["stopped"])
         self.assertEqual(len(self.paths_since(mark)), EMPTY_BODIES_BEFORE_STOP)
-        self.assertEqual(payload["failed"], payload["tried"], payload)
+        self.assertEqual(
+            (payload["tried"], payload["failed"]),
+            (EMPTY_BODIES_BEFORE_STOP, EMPTY_BODIES_BEFORE_STOP),
+            "the request that stopped the run is a failure and must be counted",
+        )
 
     def test_the_result_counts_every_failure_not_only_the_listed_ones(self) -> None:
         self.server.behaviour = lambda handler: _reply(handler, 200, "text/html", "<html>busy</html>")

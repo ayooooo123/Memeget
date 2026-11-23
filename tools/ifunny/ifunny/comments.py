@@ -189,6 +189,8 @@ def fetch_comments(
     for meme_id in meme_ids:
         found: list[dict] = []
         error = ""
+        stop: RunStopped | None = None
+        stop_from: Exception | None = None
         cursor = ""
         for page_no in range(max(1, int(pages))):
             version = "v4" if source == "app" else "v1"
@@ -206,13 +208,16 @@ def fetch_comments(
                 raise
             except EmptyBody as err:
                 empty_in_a_row += 1
+                error = f"{type(err).__name__}: {err}"
                 if empty_in_a_row >= EMPTY_BODIES_BEFORE_STOP:
-                    raise RunStopped(
+                    # The failure of this request is yielded to the caller
+                    # before the run stops: a count that leaves out the request
+                    # that stopped the run is one short.
+                    stop, stop_from = RunStopped(
                         f"{empty_in_a_row} requests in a row answered with an empty body: the comment route "
                         "is not serving, most likely a throttle. Stored rows are kept; resume later with "
                         "--skip-done"
-                    ) from err
-                error = f"{type(err).__name__}: {err}"
+                    ), err
                 break
             except TransportError as err:
                 error = f"{type(err).__name__}: {err}"
@@ -237,6 +242,8 @@ def fetch_comments(
             yield meme_id, [], error
         else:
             yield meme_id, select_comments(found, top=top, sample=sample, seed=seed), ""
+        if stop is not None:
+            raise stop from stop_from
 
 
 def store_comments(store: Store, meme_id: str, comments: list[dict]) -> int:
