@@ -191,7 +191,7 @@ class TokenGateTest(unittest.TestCase):
         out = list(comments_mod.fetch_comments(["m1", "m2"], client, token="t", source="token"))
         self.assertEqual(
             [(m, err.split()[:2]) for m, _c, err in out],
-            [("m1", ["404", "/v1/content/m1/comments"]), ("m2", ["TransportError:", "boom"])],
+            [("m1", ["NotFound:", "404"]), ("m2", ["TransportError:", "boom"])],
         )
 
     def test_the_bearer_header_is_sent(self) -> None:

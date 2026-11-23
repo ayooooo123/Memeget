@@ -427,6 +427,33 @@ class QueryCliTest(CliTestCase):
         self.assertEqual(code, 0, payload)
         self.assertEqual(self.paths_since(mark), ["/v4/content/BBB222/comments?limit=50"])
 
+    def test_an_empty_comment_page_is_settled_and_not_retried(self) -> None:
+        body = {"data": {"comments": {"items": [], "paging": {"cursors": {"next": ""}, "hasNext": False}}}}
+        self.server.behaviour = lambda handler: _reply(handler, 200, "application/json", json.dumps(body))
+        code, payload = self.run_cli("comments", "--ids", "AAA111", "--api-base", self.server.base, "--ignore-robots")
+        self.assertEqual(code, 0, payload)
+        self.assertEqual((payload["tried"], payload["failed"]), (1, 0))
+        mark = len(self.server.requests)
+        code, payload = self.run_cli(
+            "comments", "--ids", "AAA111,BBB222", "--api-base", self.server.base, "--ignore-robots", "--skip-done"
+        )
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(self.paths_since(mark), ["/v4/content/BBB222/comments?limit=50"])
+
+    def test_a_missing_meme_is_settled_and_not_retried(self) -> None:
+        self.server.behaviour = lambda handler: _reply(handler, 404, "text/plain", "gone")
+        code, payload = self.run_cli("comments", "--ids", "AAA111", "--api-base", self.server.base, "--ignore-robots")
+        self.assertEqual(code, 1, payload)
+        self.assertEqual((payload["tried"], payload["failed"]), (1, 1))
+        self.assertIn("NotFound", payload["errors"][0])
+        mark = len(self.server.requests)
+        code, payload = self.run_cli(
+            "comments", "--ids", "AAA111,BBB222", "--api-base", self.server.base, "--ignore-robots", "--skip-done"
+        )
+        seen = self.paths_since(mark)
+        self.assertEqual(set(seen), {"/v4/content/BBB222/comments?limit=50"}, seen)
+        self.assertEqual(payload["tried"], 1, "the settled id is not tried again")
+
     def test_import_pages_from_saved_html(self) -> None:
         path = os.path.join(self.tmp, "page.html")
         with open(path, "w", encoding="utf-8") as fh:

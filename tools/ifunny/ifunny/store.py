@@ -98,6 +98,15 @@ CREATE TABLE IF NOT EXISTS comments (
 CREATE INDEX IF NOT EXISTS comments_content ON comments(content_id);
 CREATE INDEX IF NOT EXISTS comments_nick ON comments(nick);
 
+-- A comment fetch that ended with no rows: "empty" (the route served a page
+-- with no comments) or "missing" (the content is gone). Neither is retried by
+-- `comments --skip-done`, and the resume count leaves them out.
+CREATE TABLE IF NOT EXISTS comment_checks (
+  content_id TEXT PRIMARY KEY,
+  status TEXT NOT NULL,
+  checked_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS sightings (
   meme_id TEXT NOT NULL,
   source TEXT NOT NULL,
@@ -388,6 +397,28 @@ class Store:
             )
         conn.commit()
         return new
+
+    def mark_comment_check(self, content_id: str, status: str) -> None:
+        """Record that a comment fetch for this meme ended with no rows.
+
+        `status` is "empty" (the route served a page with no comments) or
+        "missing" (the content is gone). A plain failure is not recorded: it
+        may clear later.
+        """
+        if status not in {"empty", "missing"}:
+            raise ValueError(f"unknown comment check {status!r}")
+        conn = self._conn()
+        conn.execute(
+            "INSERT INTO comment_checks(content_id, status, checked_at) VALUES(?,?,?) "
+            "ON CONFLICT(content_id) DO UPDATE SET status = excluded.status, checked_at = excluded.checked_at",
+            (content_id, status, utc_now_iso()),
+        )
+        conn.commit()
+
+    def comment_checked_ids(self) -> set[str]:
+        """Ids whose comment fetch ended with no rows, so nothing is left to try."""
+        rows = self._conn().execute("SELECT content_id FROM comment_checks").fetchall()
+        return {row["content_id"] for row in rows}
 
     def record_source(self, path: str, route: str, items: int, next_cursor: str, etag: str = "") -> None:
         conn = self._conn()

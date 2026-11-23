@@ -201,7 +201,7 @@ def fetch_comments(
             try:
                 body = client.get_json(path, extra_headers=extra)
             except NotFound as err:
-                error = str(err)
+                error = f"{type(err).__name__}: {err}"
                 break
             except (RobotsDisallowed, Unauthorized, RunStopped):
                 # Policy and identity faults end the run; only one id is at stake.

@@ -232,14 +232,19 @@ def cmd_comments(args) -> int:
         ids = [i for i in raw.split(",") if i]
         if args.skip_done:
             done = {row[0] for row in store._conn().execute("SELECT DISTINCT content_id FROM comments")}
+            done |= store.comment_checked_ids()
             ids = [i for i in ids if i not in done]
     else:
         # `--skip-done` makes a long run resumable: a memo that already has
-        # comment rows is left out, so a restart continues where it stopped
-        # instead of spending its first hours on the same top memes.
+        # comment rows, or one whose fetch ended with no rows, is left out, so
+        # a restart continues where it stopped instead of spending its first
+        # hours on the same top memes.
         query = "SELECT id FROM memes WHERE comment_count > 0"
         if args.skip_done:
-            query += " AND NOT EXISTS (SELECT 1 FROM comments c WHERE c.content_id = memes.id)"
+            query += (
+                " AND NOT EXISTS (SELECT 1 FROM comments c WHERE c.content_id = memes.id)"
+                " AND NOT EXISTS (SELECT 1 FROM comment_checks k WHERE k.content_id = memes.id)"
+            )
         query += " ORDER BY comment_count DESC LIMIT ?"
         rows = store._conn().execute(query, (max(1, int(args.limit)),)).fetchall()
         ids = [row["id"] for row in rows]
@@ -294,8 +299,16 @@ def cmd_comments(args) -> int:
             tried += 1
             if error:
                 errors.append(f"{meme_id}: {error}")
+                if error.startswith("NotFound:"):
+                    # The content is gone; no retry can bring it back.
+                    store.mark_comment_check(meme_id, "missing")
                 continue
             fetched += len(items)
+            if not items:
+                # The route served the page and it held no comments. A retry
+                # would read the same empty page, so the id is settled.
+                store.mark_comment_check(meme_id, "empty")
+                continue
             stored += comments_mod.store_comments(store, meme_id, items)
     except RobotsDisallowed as err:
         _emit(result("blocked", f"robots: {err}",

@@ -144,11 +144,12 @@ python3 -m ifunny comments --limit 200 --pages 3
 python3 -m ifunny comments --ignore-robots --limit 200 --pages 3 --top 20 --sample 20
 
 # 3. A corpus-wide run. `--ids-file` takes one id per line, and `--skip-done`
-#    leaves out every meme that already has rows, also from an id list, so the
-#    same command resumes after an interruption or a stop. Use one process at
-#    `--rate 2`: with four processes at `--rate 10`, the host stopped serving
-#    comments after 8 minutes. `--pages 1` (the default) reads one page of 50,
-#    so the 20 sampled comments come from comments 21 to 50.
+#    leaves out every meme that already has rows or is settled with none
+#    (`comment_checks`), also from an id list, so the same command resumes after
+#    an interruption or a stop. Use one process at `--rate 2`: with four
+#    processes at `--rate 10`, the host stopped serving comments after 8
+#    minutes. `--pages 1` (the default) reads one page of 50, so the 20 sampled
+#    comments come from comments 21 to 50.
 python3 -m ifunny comments --ignore-robots --skip-done --ids-file todo.txt --rate 2 --pages 1
 
 # 4. A saved export: JSON array, JSON object, or JSONL.
@@ -186,6 +187,12 @@ Three facts come with that host, and the command handles all of them:
   cause; it is not proven. The client raises `EmptyBody`. One empty body blames
   one meme; 5 in a row (`EMPTY_BODIES_BEFORE_STOP`) stop the run, the result
   carries `stopped`, and the exit code is 3. The rows already stored are kept.
+
+- A meme whose fetch ends with no rows is settled, not left in the queue: an
+  empty page (200 with no comments) and a 404 after the client's retries are
+  recorded in `comment_checks` as `empty` or `missing`. `--skip-done` leaves
+  those ids out too, so a resume reaches zero instead of retrying them for
+  ever. The error of a missing meme reads `NotFound: 404 …`.
 
 The result counts the run: `memes` selected, `tried`, `failed` (every failed
 meme; `errors` lists only the first 20), `comments_fetched` and `comments_new`.

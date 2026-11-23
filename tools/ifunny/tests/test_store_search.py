@@ -89,6 +89,17 @@ class WriteTest(StoreTestCase):
         self.assertEqual(self.store.upsert_comments(first), 0)
         self.assertEqual(self.store.count("comments"), 2)
 
+    def test_a_comment_check_survives_and_updates_in_place(self) -> None:
+        self.store.mark_comment_check("M1", "empty")
+        self.assertEqual(self.store.comment_checked_ids(), {"M1"})
+        self.store.mark_comment_check("M1", "missing")
+        self.store.mark_comment_check("M2", "empty")
+        self.assertEqual(self.store.comment_checked_ids(), {"M1", "M2"})
+        row = self.store._conn().execute("SELECT status FROM comment_checks WHERE content_id = 'M1'").fetchone()
+        self.assertEqual(row["status"], "missing")
+        with self.assertRaises(ValueError):
+            self.store.mark_comment_check("M3", "maybe")
+
     def test_unknown_table_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
             self.store.count("memes; DROP TABLE memes")
