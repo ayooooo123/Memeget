@@ -16,6 +16,7 @@ import threading
 import unittest
 
 from ifunny import cli
+from ifunny.comments import EMPTY_BODIES_BEFORE_STOP
 from tests.test_client import _Server, _reply
 
 
@@ -384,6 +385,43 @@ class QueryCliTest(CliTestCase):
         self.assertEqual(
             self.paths_since(mark), ["/v4/content/AAA111/comments?limit=50"], "robots.txt must not be read"
         )
+
+    def test_a_throttled_route_stops_the_run_and_reports_progress(self) -> None:
+        # While it throttles, the live app API answers 200 with no body. Four
+        # runs once marked about 20,000 memes as failed in a few minutes.
+        self.server.behaviour = lambda handler: _reply(handler, 200, "application/octet-stream", "")
+        ids = ",".join(f"ID{n:03d}" for n in range(12))
+        mark = len(self.server.requests)
+        code, payload = self.run_cli(
+            "comments", "--ids", ids, "--api-base", self.server.base, "--ignore-robots", "--rate", "50"
+        )
+        self.assertEqual(code, 3, payload)
+        self.assertIn("empty body", payload["stopped"])
+        self.assertEqual(len(self.paths_since(mark)), EMPTY_BODIES_BEFORE_STOP)
+        self.assertEqual(payload["failed"], payload["tried"], payload)
+
+    def test_the_result_counts_every_failure_not_only_the_listed_ones(self) -> None:
+        self.server.behaviour = lambda handler: _reply(handler, 200, "text/html", "<html>busy</html>")
+        ids = ",".join(f"ID{n:03d}" for n in range(25))
+        code, payload = self.run_cli(
+            "comments", "--ids", ids, "--api-base", self.server.base, "--ignore-robots", "--rate", "50"
+        )
+        self.assertEqual(code, 1, payload)
+        self.assertEqual((payload["tried"], payload["failed"]), (25, 25))
+        self.assertEqual(len(payload["errors"]), 20, "the list stays short; the count does not")
+
+    def test_skip_done_also_filters_an_id_list(self) -> None:
+        body = {"data": {"comments": {"items": [{"id": "c1", "text": "lmao", "num": {"smiles": 5}}],
+                                      "paging": {"cursors": {"next": ""}, "hasNext": False}}}}
+        self.server.behaviour = lambda handler: _reply(handler, 200, "application/json", json.dumps(body))
+        first, _ = self.run_cli("comments", "--ids", "AAA111", "--api-base", self.server.base, "--ignore-robots")
+        self.assertEqual(first, 0)
+        mark = len(self.server.requests)
+        code, payload = self.run_cli(
+            "comments", "--ids", "AAA111,BBB222", "--api-base", self.server.base, "--ignore-robots", "--skip-done"
+        )
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(self.paths_since(mark), ["/v4/content/BBB222/comments?limit=50"])
 
     def test_import_pages_from_saved_html(self) -> None:
         path = os.path.join(self.tmp, "page.html")

@@ -43,7 +43,7 @@ import urllib.parse
 from collections.abc import Iterator
 
 from . import reactions
-from .client import HttpClient, NotFound, RobotsDisallowed, RunStopped, TransportError, Unauthorized
+from .client import EmptyBody, HttpClient, NotFound, RobotsDisallowed, RunStopped, TransportError, Unauthorized
 from .records import _int, comment_record
 from .store import Store
 
@@ -55,6 +55,12 @@ APP_USER_AGENT = "okhttp/4.9.0"
 APP_CLIENT_ID = "MsOIJ39Q28"
 APP_CLIENT_SECRET = "PTDc3H8a)Vi=UYap"
 APP_ROBOTS = "api.ifunny.mobi/robots.txt says 'User-agent: *' / 'Disallow: /'"
+# Measured 2026-11-23: after about 1,700 memes in 8 minutes from four
+# processes, the app API answered every comment request with 200 and no body,
+# also for a meme that had returned comments 13 minutes before and also with a
+# fresh nonce. It served again about 5 minutes later. One empty body blames one
+# meme; this many in a row means the route is throttled and the run must stop.
+EMPTY_BODIES_BEFORE_STOP = 5
 
 
 class CommentsUnavailable(TransportError):
@@ -178,6 +184,7 @@ def fetch_comments(
             "no authorized comment source: pass --api-token or set IFUNNY_API_TOKEN, "
             "or use --source app, or `ifunny import` with a saved export"
         )
+    empty_in_a_row = 0
     for meme_id in meme_ids:
         found: list[dict] = []
         error = ""
@@ -196,9 +203,19 @@ def fetch_comments(
             except (RobotsDisallowed, Unauthorized, RunStopped):
                 # Policy and identity faults end the run; only one id is at stake.
                 raise
+            except EmptyBody as err:
+                empty_in_a_row += 1
+                if empty_in_a_row >= EMPTY_BODIES_BEFORE_STOP:
+                    raise RunStopped(
+                        f"{empty_in_a_row} requests in a row answered with an empty body: the comment route "
+                        "is throttled. Stored rows are kept; resume later with --skip-done"
+                    ) from err
+                error = f"{type(err).__name__}: {err}"
+                break
             except TransportError as err:
                 error = f"{type(err).__name__}: {err}"
                 break
+            empty_in_a_row = 0
             if source == "token":
                 try:
                     found.extend(squeeze_comments(body, content_id=meme_id))

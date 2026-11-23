@@ -51,7 +51,7 @@ class Unauthorized(TransportError):
 
 
 class RunStopped(TransportError):
-    """A request was attempted after the run had already stopped."""
+    """The run has ended: an operator stop, or a fault that no retry can clear."""
 
 
 class RobotsDisallowed(TransportError):
@@ -60,6 +60,10 @@ class RobotsDisallowed(TransportError):
 
 class NotFound(TransportError):
     """The site answered 404."""
+
+
+class EmptyBody(TransportError):
+    """The server answered a success status with no body at all."""
 
 
 def parse_robots(text: str) -> list[tuple[bool, str]]:
@@ -527,6 +531,8 @@ class HttpClient:
 
     def get_json(self, path: str, **kwargs) -> dict:
         resp = self.get(path, **kwargs)
+        if not resp.text.strip():
+            raise EmptyBody(f"{path}: {resp.status} with an empty body")
         try:
             parsed = json.loads(resp.text)
         except ValueError as err:

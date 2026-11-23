@@ -230,6 +230,9 @@ def cmd_comments(args) -> int:
             with open(args.ids_file, encoding="utf-8") as fh:
                 raw = ",".join(raw_items for raw_items in (line.strip() for line in fh) if raw_items)
         ids = [i for i in raw.split(",") if i]
+        if args.skip_done:
+            done = {row[0] for row in store._conn().execute("SELECT DISTINCT content_id FROM comments")}
+            ids = [i for i in ids if i not in done]
     else:
         # `--skip-done` makes a long run resumable: a memo that already has
         # comment rows is left out, so a restart continues where it stopped
@@ -255,7 +258,24 @@ def cmd_comments(args) -> int:
     log(f"comments: {len(ids)} memes")
     fetched = 0
     stored = 0
+    tried = 0
     errors: list[str] = []
+
+    def result(robots: str, *more_errors: str, **extra) -> dict:
+        # `failed` counts every meme that failed; `errors` lists only the first 20.
+        return {
+            "memes": len(ids),
+            "tried": tried,
+            "failed": len(errors),
+            "comments_fetched": fetched,
+            "comments_new": stored,
+            "errors": errors[:20] + list(more_errors),
+            "source": args.source,
+            "robots": robots,
+            **extra,
+        }
+
+    robots = "not read" if args.ignore_robots else "allowed"
     try:
         # One generator, streamed: a memo is stored as soon as it arrives, so an
         # interrupted run keeps everything that it already fetched.
@@ -271,30 +291,23 @@ def cmd_comments(args) -> int:
             seed=args.seed,
             log=log,
         ):
+            tried += 1
             if error:
                 errors.append(f"{meme_id}: {error}")
                 continue
             fetched += len(items)
             stored += comments_mod.store_comments(store, meme_id, items)
     except RobotsDisallowed as err:
-        _emit({"memes": len(ids), "comments_fetched": fetched, "comments_new": stored,
-               "errors": errors[:20] + [f"robots: {err}"], "source": args.source, "robots": "blocked",
-               "hint": "pass --ignore-robots to override the rule, or --api-base to change host"})
+        _emit(result("blocked", f"robots: {err}",
+                     hint="pass --ignore-robots to override the rule, or --api-base to change host"))
         return 1
     except comments_mod.CommentsUnavailable as err:
-        _emit({"memes": len(ids), "comments_fetched": fetched, "comments_new": stored,
-               "errors": errors[:20] + [str(err)], "source": args.source, "robots": "unknown"})
+        _emit(result("unknown", str(err)))
         return 2
-    _emit(
-        {
-            "memes": len(ids),
-            "comments_fetched": fetched,
-            "comments_new": stored,
-            "errors": errors[:20],
-            "source": args.source,
-            "robots": "not read" if args.ignore_robots else "allowed",
-        }
-    )
+    except RunStopped as err:
+        _emit(result(robots, stopped=str(err)))
+        return 3
+    _emit(result(robots))
     return 0 if not errors else 1
 
 

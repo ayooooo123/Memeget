@@ -282,6 +282,26 @@ class AppSourceTest(unittest.TestCase):
         with self.assertRaises(Unauthorized):
             list(comments_mod.fetch_comments(["m1"], client))
 
+    def test_a_row_of_empty_bodies_stops_the_run(self) -> None:
+        from ifunny.client import EmptyBody, RunStopped
+
+        limit = comments_mod.EMPTY_BODIES_BEFORE_STOP
+        client = StubClient(*(EmptyBody("200 with an empty body") for _ in range(limit + 3)))
+        with self.assertRaises(RunStopped):
+            list(comments_mod.fetch_comments([f"m{n}" for n in range(limit + 3)], client))
+        self.assertEqual(len(client.paths), limit, "a throttled run stops instead of failing the rest of its list")
+
+    def test_a_good_body_between_empty_ones_keeps_the_run_going(self) -> None:
+        from ifunny.client import EmptyBody
+
+        limit = comments_mod.EMPTY_BODIES_BEFORE_STOP
+        empties = [EmptyBody("200 with an empty body") for _ in range(limit - 1)]
+        more = [EmptyBody("200 with an empty body") for _ in range(limit - 1)]
+        client = StubClient(*empties, app_body([{"id": "c1", "text": "lmao"}]), *more, app_body([]))
+        out = list(comments_mod.fetch_comments([f"m{n}" for n in range(2 * limit)], client))
+        self.assertEqual(len(out), 2 * limit, "scattered empty bodies blame single memes")
+        self.assertEqual(sum(1 for _m, _c, err in out if err), 2 * (limit - 1))
+
 
 class SelectionTest(unittest.TestCase):
     @staticmethod
