@@ -131,16 +131,17 @@ The 524-tag index answers which tags to crawl next; each tag costs one request.
 
 ## Comments and reactions
 
-Comments come from two routes.
+Comments have three sources: the app's route, a `Bearer` token, and a saved
+export. Only the app route needs no key.
 
 ```bash
 # 1. The app's route. No key and no account: it sends the identity that the
-#    Android app ships in its own binary, and a fresh nonce for each run.
-python3 -m ifunny comments --limit 200 --pages 3 --top 20 --sample 20
+#    Android app ships in its own binary, and a fresh nonce for each run. The
+#    default host says `Disallow: /`, so this plain run refuses and reads no page.
+python3 -m ifunny comments --limit 200 --pages 3
 
-# 2. The same route, for a host whose robots.txt says Disallow: /. The command
-#    reads robots.txt first and refuses the path; this flag is the override.
-python3 -m ifunny comments --ignore-robots
+# 2. The same route with the rule overridden. This is the run that fetches.
+python3 -m ifunny comments --ignore-robots --limit 200 --pages 3 --top 20 --sample 20
 
 # 3. A saved export: JSON array, JSON object, or JSONL.
 python3 -m ifunny import ~/exports/ifunny-comments.json
@@ -159,12 +160,13 @@ therefore keep the 20 most-smiled comments plus 20 sampled from the next 130.
 Two facts come with that host, and the command handles both:
 
 - `api.ifunny.mobi/robots.txt` is `User-agent: *` / `Disallow: /`. `comments`
-  reads that file first, through the same parser the rest of the collector uses,
-  and refuses the run with a JSON error and exit code 1. It reads no comment
-  page in that case. `--ignore-robots` is the only way past the rule; the result
-  then says `"robots": "ignored"` and repeats the rule in `notice`. This is why
-  the crontab-free, robots-keeping user of this tool sees a refusal, not a crawl:
-  the route exists, and the rule is enforced rather than described.
+  builds the same `HttpClient` that the rest of the collector uses, with
+  `respect_robots=True`, so the client reads that file and raises
+  `RobotsDisallowed` for the comment path. The run ends with exit code 1, the
+  JSON says `"robots": "blocked"`, and no comment page is read. `--ignore-robots`
+  builds the client with `respect_robots=False`; the result then says
+  `"robots": "not read"`, because the file is never fetched. The route exists,
+  and the rule is enforced rather than described.
 - The identity is the app's published credential pair, not a key of ours. Set
   `IFUNNY_APP_CLIENT_ID` and `IFUNNY_APP_CLIENT_SECRET` to replace it.
 
@@ -378,22 +380,24 @@ cd tools/ifunny
 python3 -m unittest discover -s tests -p 'test_*.py'
 ```
 
-228 tests. The client, corpus and media tests talk to a local server, so the
+230 tests. The client, corpus and media tests talk to a local server, so the
 suite runs offline. The corpus tests build their own Parquet shard. The
 page fixtures are four real pages with the poster renamed and personal fields
 removed.
 
 The suite covers: the state scanner (nested braces, escapes, `JSON.parse` form,
 malformed input), record mapping and tag hygiene, merge semantics, the store and
-its search, the reaction lexicon, the comment envelopes, the app route and the
-export shapes and split stability, dataset dedupe/caps, media ceiling enforcement,
-the repair of an older database, the one-statement index write, an S3 upload that
-copies only the files the plan lists, corpus pull with hash naming, file suffixes
-that follow the image format, dedupe, resume and licence stamping, the parallel
-crawl and its resume, the 404 retry, the video still, one writer per media file,
-the short-body check, the CDN stop, the smile order under a byte ceiling, the
-upload's exit code, content types and credential refresh windows, and the CLI
-end to end, including the denial contract.
+its search, the reaction lexicon, the comment envelopes and the import paths, the
+app route with its paging cursor and its empty page, the robots gate with and
+without the override, the export shapes and split stability, dataset
+dedupe/caps, media ceiling enforcement, the repair of an older database, the
+one-statement index write, an S3 upload that copies only the files the plan
+lists, corpus pull with hash naming, file suffixes that follow the image format,
+dedupe, resume and licence stamping, the parallel crawl and its resume, the 404
+retry, the video still, one writer per media file, the short-body check, the CDN
+stop, the smile order under a byte ceiling, the upload's exit code, content types
+and credential refresh windows, and the CLI end to end, including the denial
+contract.
 
 ## Layout
 
@@ -406,7 +410,7 @@ end to end, including the denial contract.
 | `crawl.py`      | route plan and the crawl loop                                |
 | `search.py`     | the query surface other agents call                          |
 | `reactions.py`  | the 14 reaction labels and their cues                        |
-| `comments.py`   | token fetch and saved-export import                          |
+| `comments.py`   | app, token and saved-export comments; selection and scoring  |
 | `export.py`     | JSONL, Parquet, splits, S3 plan                              |
 | `dataset.py`    | dedupe, diversity caps, recall pairs, vocabulary             |
 | `media.py`      | image and still download: byte ceiling, one writer per file, length check |
@@ -415,11 +419,12 @@ end to end, including the denial contract.
 
 ## Known limits
 
-- Comment text is on a host whose robots.txt says `Disallow: /`. The website
-  itself gives no comment text to any agent. `comments` reads that robots file
-  first and refuses the run unless `--ignore-robots` is given; the JSON result
-  says which of the two happened (`"robots": "blocked"`, `"allowed"` or
-  `"ignored"`).
+- Comment text is on a host whose robots.txt says `Disallow: /`, and the website
+  itself gives no comment text to any agent. `comments` builds its client with
+  `respect_robots=True`, so the run refuses with exit code 1 and
+  `"robots": "blocked"` unless `--ignore-robots` is given; that override never
+  fetches robots.txt, so the result says `"robots": "not read"`. A run against a
+  host whose robots.txt allows the path says `"robots": "allowed"`.
 - `--source app` and `--source token` differ only in the header they send, not in
   the host they reach. `--api-base` changes the host.
 - The app route sends the Android app's published client identity. That pair is

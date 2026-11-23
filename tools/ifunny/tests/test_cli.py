@@ -296,8 +296,9 @@ class QueryCliTest(CliTestCase):
         code, payload = self.run_cli("comments", "--ids", "AAA111", "--api-base", self.server.base)
         self.assertEqual(code, 1, payload)
         self.assertEqual(payload["robots"], "blocked")
-        self.assertIn("--ignore-robots", payload["errors"][0])
+        self.assertIn("forbids /v4/content/AAA111/comments", payload["errors"][0])
         self.assertEqual(payload["comments_new"], 0)
+        self.assertNotIn("/v4/content/AAA111/comments?limit=50", self.server.requests)
 
     def test_comments_reads_the_app_route_when_robots_allows_it(self) -> None:
         body = {
@@ -335,9 +336,9 @@ class QueryCliTest(CliTestCase):
             "comments", "--ids", "AAA111", "--api-base", self.server.base, "--ignore-robots"
         )
         self.assertEqual(code, 0, payload)
-        self.assertEqual(payload["robots"], "ignored")
-        self.assertIn("ignored by request", payload["notice"])
+        self.assertEqual(payload["robots"], "not read")
         self.assertEqual(payload["comments_new"], 1)
+        self.assertNotIn("/robots.txt", self.server.requests)
 
     def test_import_pages_from_saved_html(self) -> None:
         path = os.path.join(self.tmp, "page.html")

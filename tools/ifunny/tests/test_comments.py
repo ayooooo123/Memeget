@@ -156,61 +156,66 @@ class ImportTest(unittest.TestCase):
         self.assertEqual(summary["counts"]["laughing"], 1)
 
 
+class StubClient:
+    """Stands in for `HttpClient`: scripted bodies, recorded paths and headers."""
+
+    base = "https://api.example"
+
+    def __init__(self, *bodies) -> None:
+        self.bodies = list(bodies)
+        self.paths: list[str] = []
+        self.headers: list[dict | None] = []
+
+    def get_json(self, path: str, **kwargs):
+        self.paths.append(path)
+        self.headers.append(kwargs.get("extra_headers"))
+        body = self.bodies.pop(0) if self.bodies else {}
+        if isinstance(body, BaseException):
+            raise body
+        return body
+
+
 class TokenGateTest(unittest.TestCase):
     def test_no_token_means_no_request(self) -> None:
+        client = StubClient()
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("IFUNNY_API_TOKEN", None)
             with self.assertRaises(comments_mod.CommentsUnavailable):
-                list(comments_mod.fetch_comments(["m1"], source="token"))
+                list(comments_mod.fetch_comments(["m1"], client, source="token"))
+        self.assertEqual(client.paths, [])
 
-    def test_an_http_error_is_reported_per_meme_and_the_run_continues(self) -> None:
-        import urllib.error
+    def test_a_fault_on_one_meme_is_reported_and_the_run_continues(self) -> None:
+        from ifunny.client import NotFound, TransportError
 
-        calls = []
-
-        def fake_urlopen(request, timeout=0):
-            calls.append(request)
-            if len(calls) == 1:
-                raise urllib.error.HTTPError(request.full_url, 401, "denied", {}, None)
-            raise urllib.error.URLError("boom")
-
-        with mock.patch("urllib.request.urlopen", fake_urlopen):
-            out = list(comments_mod.fetch_comments(["m1", "m2"], token="t", source="token", ignore_robots=True))
-        self.assertEqual([(m, err.split(":")[0]) for m, _c, err in out], [("m1", "HTTP 401"), ("m2", "URLError")])
+        client = StubClient(NotFound("404 /v1/content/m1/comments"), TransportError("boom"))
+        out = list(comments_mod.fetch_comments(["m1", "m2"], client, token="t", source="token"))
+        self.assertEqual(
+            [(m, err.split()[:2]) for m, _c, err in out],
+            [("m1", ["404", "/v1/content/m1/comments"]), ("m2", ["TransportError:", "boom"])],
+        )
 
     def test_the_bearer_header_is_sent(self) -> None:
-        import io
-
-        captured = {}
-
-        def fake_urlopen(request, timeout=0):
-            captured["auth"] = request.get_header("Authorization")
-            captured["url"] = request.full_url
-            return io.BytesIO(json.dumps({"data": [{"id": "c1", "text": "lmao"}]}).encode())
-
-        with mock.patch("urllib.request.urlopen", fake_urlopen):
-            out = list(comments_mod.fetch_comments(["m1"], token="secret", source="token", ignore_robots=True))
-        self.assertEqual(captured["auth"], "Bearer secret")
-        self.assertIn("/v1/content/m1/comments", captured["url"])
+        client = StubClient({"data": [{"id": "c1", "text": "lmao"}]})
+        out = list(comments_mod.fetch_comments(["m1"], client, token="secret", source="token"))
+        self.assertEqual(client.headers, [{"authorization": "Bearer secret"}])
+        self.assertEqual(client.paths, ["/v1/content/m1/comments?limit=50"])
         self.assertEqual(out[0][1][0]["id"], "c1")
 
 
-def app_body(items: list[dict], next_cursor: str = "", has_next: bool = False) -> bytes:
+def app_body(items: list[dict], next_cursor: str = "", has_next: bool = False) -> dict:
     """A body in the shape that `api.ifunny.mobi/v4/.../comments` returns."""
-    return json.dumps(
-        {
-            "data": {
-                "comments": {
-                    "items": items,
-                    "paging": {"cursors": {"prev": "1", "next": next_cursor}, "hasNext": has_next},
-                }
+    return {
+        "data": {
+            "comments": {
+                "items": items,
+                "paging": {"cursors": {"prev": "1", "next": next_cursor}, "hasNext": has_next},
             }
         }
-    ).encode()
+    }
 
 
 class AppSourceTest(unittest.TestCase):
-    """The app route needs no key: a Basic identity, the project header, paging."""
+    """The app route needs no key: it goes through the caller's client."""
 
     def test_a_fresh_basic_token_from_the_published_pair(self) -> None:
         import base64
@@ -225,72 +230,58 @@ class AppSourceTest(unittest.TestCase):
         expected = hashlib.sha1(f"{nonce}:{client_id}:{comments_mod.APP_CLIENT_SECRET}".encode()).hexdigest()
         self.assertEqual(digest, expected)
 
-    def test_the_project_header_is_sent_with_the_app_route(self) -> None:
-        import io
-
-        captured = {}
-
-        def fake_urlopen(request, timeout=0):
-            captured["project"] = request.get_header("Ifunny-project-id")
-            captured["url"] = request.full_url
-            return io.BytesIO(app_body([{"id": "c1", "text": "lmao", "num": {"smiles": 4}}]))
-
-        with mock.patch("urllib.request.urlopen", fake_urlopen):
-            out = list(comments_mod.fetch_comments(["m1"], ignore_robots=True))
-        self.assertEqual(captured["project"], "iFunny")
-        self.assertIn("/v4/content/m1/comments", captured["url"])
+    def test_the_app_route_carries_no_bearer_and_reads_v4(self) -> None:
+        client = StubClient(app_body([{"id": "c1", "text": "lmao", "num": {"smiles": 4}}]))
+        out = list(comments_mod.fetch_comments(["m1"], client))
+        self.assertEqual(client.headers, [None])
+        self.assertEqual(client.paths, ["/v4/content/m1/comments?limit=50"])
         self.assertEqual((out[0][1][0]["id"], out[0][1][0]["smiles"]), ("c1", 4))
 
     def test_the_page_counter_follows_the_cursor(self) -> None:
-        import io
-
-        urls = []
-
-        def fake_urlopen(request, timeout=0):
-            urls.append(request.full_url)
-            if len(urls) == 1:
-                return io.BytesIO(app_body([{"id": "c1", "num": {"smiles": 9}}], next_cursor="50", has_next=True))
-            return io.BytesIO(app_body([{"id": "c2", "num": {"smiles": 2}}]))
-
-        with mock.patch("urllib.request.urlopen", fake_urlopen):
-            out = list(comments_mod.fetch_comments(["m1"], pages=3, top=5, sample=0, ignore_robots=True))
-        self.assertEqual(len(urls), 2, "hasNext false must stop the paging")
-        self.assertIn("next=50", urls[1])
+        client = StubClient(
+            app_body([{"id": "c1", "num": {"smiles": 9}}], next_cursor="50", has_next=True),
+            app_body([{"id": "c2", "num": {"smiles": 2}}]),
+            app_body([{"id": "c3", "num": {"smiles": 1}}]),
+        )
+        out = list(comments_mod.fetch_comments(["m1"], client, pages=3, top=5, sample=0))
+        self.assertEqual(len(client.paths), 2, "hasNext false must stop the paging")
+        self.assertIn("next=50", client.paths[1])
         self.assertEqual([c["id"] for c in out[0][1]], ["c1", "c2"], "highest smiles first")
 
-    def test_a_body_that_is_not_the_app_shape_is_an_error(self) -> None:
-        import io
+    def test_a_cursor_with_reserved_characters_is_percent_encoded(self) -> None:
+        client = StubClient(
+            app_body([{"id": "c1", "num": {"smiles": 1}}], next_cursor="a b&c=d", has_next=True),
+            app_body([{"id": "c2", "num": {"smiles": 0}}]),
+        )
+        list(comments_mod.fetch_comments(["m1"], client, pages=2, top=5, sample=0))
+        self.assertTrue(client.paths[1].endswith("&next=a%20b%26c%3Dd"), client.paths[1])
 
-        with mock.patch("urllib.request.urlopen", lambda request, timeout=0: io.BytesIO(b'{"items": []}')):
-            out = list(comments_mod.fetch_comments(["m1"], ignore_robots=True))
+    def test_a_body_that_is_not_the_app_shape_is_an_error(self) -> None:
+        client = StubClient({"items": []})
+        out = list(comments_mod.fetch_comments(["m1"], client))
         self.assertEqual(out[0][1], [])
         self.assertIn("not the app shape", out[0][2])
 
-    def test_the_robots_rule_of_the_host_is_enforced_before_any_comment_request(self) -> None:
-        import io
+    def test_a_present_empty_page_is_a_post_with_no_comments(self) -> None:
+        client = StubClient(app_body([]))
+        out = list(comments_mod.fetch_comments(["m1"], client))
+        self.assertEqual((out[0][1], out[0][2]), ([], ""), "an empty items list is not an error")
 
-        urls = []
+    def test_a_robots_refusal_ends_the_run_instead_of_blaming_one_meme(self) -> None:
+        from ifunny.client import RobotsDisallowed
 
-        def fake_urlopen(request, timeout=0):
-            urls.append(request.full_url)
-            return io.BytesIO(b"User-agent: *\nDisallow: /\n")
+        client = StubClient(RobotsDisallowed("robots.txt for User-agent: * forbids /v4/content/m1/comments"))
+        stream = comments_mod.fetch_comments(["m1", "m2"], client)
+        with self.assertRaises(RobotsDisallowed):
+            list(stream)
 
-        with mock.patch("urllib.request.urlopen", fake_urlopen):
-            with self.assertRaises(comments_mod.RobotsBlocked) as caught:
-                list(comments_mod.fetch_comments(["m1"]))
-        self.assertEqual(len(urls), 1, "only robots.txt may be read")
-        self.assertTrue(urls[0].endswith("/robots.txt"))
-        self.assertIn("--ignore-robots", str(caught.exception))
+    def test_a_denied_identity_ends_the_run(self) -> None:
+        from ifunny.client import Unauthorized
 
-    def test_an_allow_rule_lets_the_request_through(self) -> None:
-        import io
+        client = StubClient(Unauthorized("401 invalid_client"))
+        with self.assertRaises(Unauthorized):
+            list(comments_mod.fetch_comments(["m1"], client))
 
-        bodies = [b"User-agent: *\nAllow: /\n", app_body([{"id": "c1", "num": {"smiles": 3}}])]
-
-        with mock.patch("urllib.request.urlopen", lambda request, timeout=0: io.BytesIO(bodies.pop(0))):
-            out = list(comments_mod.fetch_comments(["m1"]))
-        self.assertEqual(out[0][2], "")
-        self.assertEqual(out[0][1][0]["id"], "c1")
 
 class SelectionTest(unittest.TestCase):
     @staticmethod

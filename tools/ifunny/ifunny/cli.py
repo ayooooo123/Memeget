@@ -41,7 +41,7 @@ from . import (
     media as media_mod,
     search as search_mod,
 )
-from .client import HttpClient, RunStopped, TransportError, Unauthorized
+from .client import HttpClient, RobotsDisallowed, RunStopped, TransportError, Unauthorized
 from .store import Store
 
 DEFAULT_DB = os.path.expanduser("~/projects/ifunny-corpus/ifunny.sqlite3")
@@ -232,41 +232,50 @@ def cmd_comments(args) -> int:
             (max(1, int(args.limit)),),
         ).fetchall()
         ids = [row["id"] for row in rows]
-    _robots_notice = f"{args.api_base} says 'User-agent: *' / 'Disallow: /'"
+    client = HttpClient(
+        base=args.api_base,
+        user_agent=comments_mod.APP_USER_AGENT,
+        requests_per_second=args.rate,
+        rate_min=getattr(args, "rate_min", 0.0),
+        workers=1,
+        timeout=args.timeout,
+        retries=args.retries,
+        respect_robots=not args.ignore_robots,
+        extra_headers=comments_mod.app_headers(),
+        logger=log,
+    )
     log(f"comments: {len(ids)} memes")
     fetched = 0
     stored = 0
     errors: list[str] = []
     try:
-        stream = comments_mod.fetch_comments(
+        # One generator, streamed: a memo is stored as soon as it arrives, so an
+        # interrupted run keeps everything that it already fetched.
+        for meme_id, items, error in comments_mod.fetch_comments(
             ids,
+            client,
             token=args.api_token,
             source=args.source,
-            api_base=args.api_base,
             limit=args.page_size,
             pages=args.pages,
-            timeout=args.timeout,
             top=args.top,
             sample=args.sample,
             seed=args.seed,
-            ignore_robots=args.ignore_robots,
             log=log,
-        )
-        first = next(stream, None)
-    except comments_mod.RobotsBlocked as err:
-        _emit({"memes": len(ids), "comments_fetched": 0, "comments_new": 0, "errors": [str(err)],
-               "source": args.source, "robots": "blocked", "notice": _robots_notice})
+        ):
+            if error:
+                errors.append(f"{meme_id}: {error}")
+                continue
+            fetched += len(items)
+            stored += comments_mod.store_comments(store, meme_id, items)
+    except RobotsDisallowed as err:
+        _emit({"memes": len(ids), "comments_fetched": fetched, "comments_new": stored,
+               "errors": errors[:20] + [f"robots: {err}"], "source": args.source, "robots": "blocked"})
         return 1
     except comments_mod.CommentsUnavailable as err:
-        _emit({"memes": len(ids), "comments_fetched": 0, "comments_new": 0, "errors": [str(err)],
-               "source": args.source, "robots": "unknown", "notice": _robots_notice})
+        _emit({"memes": len(ids), "comments_fetched": fetched, "comments_new": stored,
+               "errors": errors[:20] + [str(err)], "source": args.source, "robots": "unknown"})
         return 2
-    for meme_id, items, error in ([first] if first is not None else []) + list(stream):
-        if error:
-            errors.append(f"{meme_id}: {error}")
-            continue
-        fetched += len(items)
-        stored += comments_mod.store_comments(store, meme_id, items)
     _emit(
         {
             "memes": len(ids),
@@ -274,8 +283,7 @@ def cmd_comments(args) -> int:
             "comments_new": stored,
             "errors": errors[:20],
             "source": args.source,
-            "robots": "ignored" if args.ignore_robots else "allowed",
-            "notice": f"robots.txt ignored by request: {_robots_notice}" if args.ignore_robots else "",
+            "robots": "not read" if args.ignore_robots else "allowed",
         }
     )
     return 0 if not errors else 1

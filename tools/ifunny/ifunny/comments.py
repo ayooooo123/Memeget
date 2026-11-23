@@ -12,9 +12,10 @@ Measured on 2026-11-22 against the live site:
   `/v4/content/<id>/comments?limit=50&next=<offset>`, 10 by default, 50 with
   `limit`, highest smiles first, and `data.comments.paging.cursors.next` holds
   the offset of the next page.
-* That host's robots.txt is `User-agent: *` / `Disallow: /`, so a crawler that
-  obeys robots must not use it. This module therefore keeps the route behind an
-  explicit `--source app`, and the CLI prints that rule on every run.
+* That host's robots.txt is `User-agent: *` / `Disallow: /`, so the route runs
+  only when the caller's `HttpClient` allows it. `comments` builds that client
+  with the collector's usual policy, so the default run refuses the host, and
+  `--ignore-robots` is the explicit override.
 
 `APP_CLIENT_ID` and `APP_CLIENT_SECRET` are the identity that the iFunny
 Android app ships inside its own binary. They are not a user account and not an
@@ -38,13 +39,11 @@ import hashlib
 import json
 import os
 import random
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections.abc import Iterator
 
 from . import reactions
-from .client import TransportError, parse_robots, robots_allows
+from .client import HttpClient, NotFound, RobotsDisallowed, RunStopped, TransportError, Unauthorized
 from .records import _int, comment_record
 from .store import Store
 
@@ -59,37 +58,7 @@ APP_ROBOTS = "api.ifunny.mobi/robots.txt says 'User-agent: *' / 'Disallow: /'"
 
 
 class CommentsUnavailable(TransportError):
-    """No authorized source was configured, or the source refused the token."""
-
-
-class RobotsBlocked(CommentsUnavailable):
-    """The comment host's robots.txt forbids the path, and no override was given."""
-
-
-def robots_rules(api_base: str, *, timeout: float = 25.0) -> list[tuple[bool, str]]:
-    """The `User-agent: *` rules of the comment host. A missing file allows all."""
-    url = f"{api_base.rstrip('/')}/robots.txt"
-    request = urllib.request.Request(url, headers={"user-agent": APP_USER_AGENT})
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            if getattr(response, "status", 200) != 200:
-                return []
-            return parse_robots(response.read().decode("utf-8", errors="replace"))
-    except urllib.error.HTTPError as err:
-        if err.code in (401, 403):
-            raise CommentsUnavailable(f"the comment host refused {url} with HTTP {err.code}") from err
-        return []
-    except (urllib.error.URLError, OSError) as err:
-        raise CommentsUnavailable(f"cannot read {url}: {type(err).__name__}: {err}") from err
-
-
-def check_robots(api_base: str, target: str, *, timeout: float = 25.0) -> None:
-    """Raise `RobotsBlocked` when the host's robots.txt forbids `target`."""
-    if not robots_allows(robots_rules(api_base, timeout=timeout), target):
-        raise RobotsBlocked(
-            f"{api_base.rstrip('/')}{target} is Disallowed for User-agent: * ({APP_ROBOTS}); "
-            "pass --ignore-robots to override, or --api-base to change host"
-        )
+    """No comment source was configured, or the source refused the request."""
 
 
 def app_auth_token(client_id: str = "", client_secret: str = "") -> str:
@@ -146,7 +115,7 @@ def squeeze_comments(body, *, content_id: str, parent_id: str = "") -> list[dict
     `{comments: [...]}`, and `{data: {comments: [...]}}`. Anything else is an
     error, not an empty result.
     """
-    candidates = []
+    candidates = None
     if isinstance(body, list):
         candidates = body
     elif isinstance(body, dict):
@@ -160,9 +129,9 @@ def squeeze_comments(body, *, content_id: str, parent_id: str = "") -> list[dict
                     if isinstance(value.get(inner), list):
                         candidates = value[inner]
                         break
-                if candidates:
+                if candidates is not None:
                     break
-    if not candidates and isinstance(body, dict):
+    if candidates is None:
         raise CommentsUnavailable(
             f"comment body for {content_id} has no known envelope: keys {sorted(body)[:8]}"
         )
@@ -179,29 +148,27 @@ def squeeze_comments(body, *, content_id: str, parent_id: str = "") -> list[dict
 
 def fetch_comments(
     meme_ids: list[str],
+    client: HttpClient,
     *,
     token: str | None = None,
     source: str = "app",
-    api_base: str = DEFAULT_API_BASE,
     limit: int = 50,
     pages: int = 1,
-    timeout: float = 25.0,
     top: int = 20,
     sample: int = 20,
     seed: int = 0,
-    ignore_robots: bool = False,
     log=lambda _m: None,
 ) -> Iterator[tuple[str, list[dict], str]]:
     """Yield `(meme_id, comments, error)` for each id. Never raises per id.
 
     `source="app"` needs no key: it reads `pages` pages of `limit` comments,
     highest smiles first, then keeps `top` of them plus `sample` from the rest.
-    `source="token"` keeps the older `Bearer` route, one page. Any other source
-    is an error.
+    `source="token"` keeps the `Bearer` route, one page. Any other source is an
+    error.
 
-    The host's robots.txt is read once and enforced for the comment path, as
-    `client.py` promises for the rest of the collector. `ignore_robots=True` is
-    the only way past a `Disallow`, and the caller must report that it did so.
+    Every request goes through the caller's `HttpClient`, so the route gets the
+    same robots gate, token bucket, 429/503 backoff and 401 stop as the rest of
+    the collector. The client decides whether robots is obeyed.
     """
     if source not in ("app", "token"):
         raise CommentsUnavailable(f"unknown comment source {source!r}: use 'app' or 'token'")
@@ -211,33 +178,25 @@ def fetch_comments(
             "no authorized comment source: pass --api-token or set IFUNNY_API_TOKEN, "
             "or use --source app, or `ifunny import` with a saved export"
         )
-    base = api_base.rstrip("/")
-    if not ignore_robots:
-        check_robots(base, f"/{'v4' if source == 'app' else 'v1'}/content/x/comments", timeout=timeout)
     for meme_id in meme_ids:
         found: list[dict] = []
         error = ""
         cursor = ""
         for page_no in range(max(1, int(pages))):
-            if source == "app":
-                url = f"{base}/v4/content/{meme_id}/comments?limit={int(limit)}"
-                if cursor:
-                    url += f"&next={urllib.parse.quote(cursor)}"
-                headers = app_headers()
-            else:
-                url = f"{base}/v1/content/{meme_id}/comments?limit={int(limit)}"
-                headers = {
-                    "authorization": f"Bearer {token}",
-                    "accept": "application/json",
-                    "user-agent": "memeget-ifunny-collector/1.0",
-                }
+            version = "v4" if source == "app" else "v1"
+            path = f"/{version}/content/{meme_id}/comments?limit={int(limit)}"
+            if cursor:
+                path += f"&next={urllib.parse.quote(cursor, safe='')}"
+            extra = {"authorization": f"Bearer {token}"} if source == "token" else None
             try:
-                with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as response:
-                    body = json.loads(response.read().decode("utf-8", errors="replace"))
-            except urllib.error.HTTPError as err:
-                error = f"HTTP {err.code}: {err.read().decode('utf-8', errors='replace')[:200]}"
+                body = client.get_json(path, extra_headers=extra)
+            except NotFound as err:
+                error = str(err)
                 break
-            except (urllib.error.URLError, OSError, ValueError) as err:
+            except (RobotsDisallowed, Unauthorized, RunStopped):
+                # Policy and identity faults end the run; only one id is at stake.
+                raise
+            except TransportError as err:
                 error = f"{type(err).__name__}: {err}"
                 break
             if source == "token":
