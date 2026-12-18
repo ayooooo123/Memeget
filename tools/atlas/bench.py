@@ -628,10 +628,9 @@ def main(argv: Sequence[str] | None = None) -> None:
                          "gallery_n": int(g_rows.size), "knn3": rank_metrics(knn, tgt, known_labels)["top1"]}
                 if zs is not None:
                     entry["zeroshot"] = rank_metrics(zs[q_rows], tgt, known_labels)["top1"]
-                    if best_alpha is not None:
-                        entry["hybrid_alpha"] = best_alpha
-                        entry["hybrid"] = rank_metrics(hybrid_scores(knn, zs[q_rows], best_alpha),
-                                                       tgt, known_labels)["top1"]
+                    # Every alpha, not the one picked on these same queries, so the matrix stays a held-out test.
+                    entry["hybrid"] = {f"{a:g}": rank_metrics(hybrid_scores(knn, zs[q_rows], a),
+                                                              tgt, known_labels)["top1"] for a in alphas}
                 cross.append(entry)
 
         if args.dump_sample > 0 and zs is not None and not sample_rows:
@@ -695,10 +694,10 @@ def main(argv: Sequence[str] | None = None) -> None:
               f"| {_fmt(r['novel_top1'])} ({r['novel_n']}) |")
     if args.cross_source:
         print()
-        print("| encoder | gallery | query | n | knn3 | hybrid | zeroshot |")
+        print("| encoder | gallery | query | n | knn3 | hybrid by alpha | zeroshot |")
         print("|---|---|---|---|---|---|---|")
         for c in cross:
-            hyb = f"{_fmt(c['hybrid'])} @{c['hybrid_alpha']:g}" if "hybrid" in c else "n/a"
+            hyb = " ".join(f"{a}:{_fmt(v)}" for a, v in c["hybrid"].items()) if "hybrid" in c else "n/a"
             print(f"| {c['encoder']} | {c['gallery']} | {c['query']} | {c['n']} | {_fmt(c['knn3'])} "
                   f"| {hyb} | {_fmt(c.get('zeroshot'))} |")
 
