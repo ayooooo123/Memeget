@@ -10,6 +10,7 @@ import com.memeget.nativeapp.knowledge.CuratedLabels
 import com.memeget.nativeapp.knowledge.EntityRetrieve
 import com.memeget.nativeapp.knowledge.LearnCore
 import com.memeget.nativeapp.knowledge.LookalikeVote
+import com.memeget.nativeapp.knowledge.MemeAtlas
 import com.memeget.nativeapp.knowledge.NegativeAnchorDef
 import com.memeget.nativeapp.knowledge.Recognition
 import com.memeget.nativeapp.knowledge.Titles
@@ -43,6 +44,7 @@ internal class LocalKnowledge(
         // ambiguous between titles, would otherwise count as a confident local answer and skip escalation.
         val IDENTITY_CANDIDATE_CATEGORIES = setOf("format", "character", "person", "object", "topic")
         val REACTION_FACET_CATEGORIES = setOf("emotion", "action", "situation", "tone", "setting", "object")
+        private val WHITESPACE = Regex("\\s+")
         /** Marks a tag that came from people's labels on a look-alike meme. */
         const val LOOKALIKE_SCORE_DOMAIN = "lookalike-cosine"
         private const val VECTOR_DIM = 512
@@ -476,9 +478,10 @@ internal class LocalKnowledge(
         provenance = "learned",
     )
 
-    // Search terms for a final tag list: each label, its association words and context terms.
+    // Search terms for a final tag list: each label, its association words, Meme Atlas names and context terms.
     private fun extraTermsFor(tags: List<Tag>, assocMap: Map<String, List<String>>): String {
         val terms = LinkedHashSet<String>()
+        val atlas = MemeAtlas.load(context)
         for (t in tags) {
             val norm = TagMerge.normalizeTagLabel(t.label)
             terms.add(norm)
@@ -489,6 +492,16 @@ internal class LocalKnowledge(
                 for (w in a.lowercase().split(Regex("\\s+"))) {
                     if (w.isNotBlank()) terms.add(w)
                 }
+            }
+            // An identity tag's encyclopedia card: searching its other names or year finds this meme.
+            val card = if (atlas != null && MemeAtlas.trustedForIdentity(t)) atlas.cardFor(norm) else null
+            if (card != null) {
+                for (name in listOf(card.name) + card.aliases.take(5)) {
+                    for (w in name.lowercase().split(WHITESPACE)) {
+                        if (w.isNotBlank()) terms.add(w)
+                    }
+                }
+                card.year?.let { terms.add(it.toString()) }
             }
         }
         for (w in SearchText.classificationContextTerms(tags = tags.map { it.label }).split(' ')) {

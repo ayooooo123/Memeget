@@ -27,6 +27,7 @@ import com.memeget.nativeapp.inference.ModelRegistry
 import com.memeget.nativeapp.storage.FrameLikeness
 import com.memeget.nativeapp.storage.MediaIoUtils
 import com.memeget.nativeapp.storage.Mp4Repair
+import com.memeget.nativeapp.knowledge.MemeAtlas
 import com.memeget.nativeapp.knowledge.MemeGateEvaluator
 import com.memeget.nativeapp.knowledge.MemeGateVerdict
 import com.memeget.nativeapp.knowledge.OpenVocabConcepts
@@ -1195,9 +1196,10 @@ internal class IndexCoordinator(
                     val openHints = store.vectors(meme.id)?.image?.let { vec ->
                         runCatching { knowledge.suggestFor(meme, vec, limit = 5).filter { it.score >= 0.74f } }.getOrDefault(emptyList())
                     }.orEmpty()
+                    val atlasCards = MemeAtlas.load(context)?.cardsFor(meme.tags + openHints).orEmpty()
                     val descriptions = ArrayList<VisionDescription>()
                     for (frame in item.frames.take(3)) {
-                        val parsed = VisionText.parse(engine.describe(frame, VisionText.grounding(meme, openHints)))
+                        val parsed = VisionText.parse(engine.describe(frame, VisionText.grounding(meme, openHints, atlasCards)))
                         require(parsed.caption.isNotBlank() || parsed.tags.isNotEmpty()) { "The local model returned no usable description" }
                         if (descriptions.none { it.caption.equals(parsed.caption, ignoreCase = true) }) descriptions += parsed
                     }
