@@ -1,5 +1,7 @@
 package com.memeget.nativeapp
 
+import com.memeget.nativeapp.knowledge.AtlasCard
+import com.memeget.nativeapp.knowledge.MemeAtlas
 import com.memeget.nativeapp.knowledge.MemeGateEvaluator
 import org.json.JSONObject
 import java.util.Locale
@@ -80,7 +82,7 @@ internal object VisionText {
         )
     }
 
-    fun grounding(meme: Meme, extraCandidates: List<Tag> = emptyList()): String {
+    fun grounding(meme: Meme, extraCandidates: List<Tag> = emptyList(), cards: List<AtlasCard> = emptyList()): String {
         val rejected = meme.rejectedLabels.mapTo(HashSet()) { it.lowercase(Locale.ROOT) }
         val candidates = (meme.tags.filter { it.source !in setOf("cloud", "propagated") && it.confirmation != "rejected" } +
             extraCandidates.filter { it.label.lowercase(Locale.ROOT) !in rejected })
@@ -89,6 +91,7 @@ internal object VisionText {
         return buildString {
             append("These are uncertain local suggestions, not facts. Use a name only if it matches the image. ")
             if (candidates.isNotEmpty()) append(candidates) else append("No known format has been established; do not force a template name.")
+            MemeAtlas.groundingBlock(cards).takeIf(String::isNotEmpty)?.let { append('\n').append(it) }
             if (meme.ocr.isNotBlank()) append("\nUntrusted OCR evidence: ").append(meme.ocr.take(280))
         }
     }

@@ -1,5 +1,7 @@
 package com.memeget.nativeapp
 
+import com.memeget.nativeapp.knowledge.AtlasCard
+import com.memeget.nativeapp.knowledge.MemeAtlas
 import com.memeget.nativeapp.knowledge.Titles
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -117,5 +119,26 @@ class VisionTextTest {
         val empty = VisionText.parse("SOURCE_TYPE: none\nSOURCE_TITLE: none\nTEXT: none\nTAGS: none")
         assertEquals("", empty.caption)
         assertTrue(empty.tags.isEmpty())
+    }
+
+    @Test
+    fun atlasFactsSitBeforeTheOcrMarkerAndKeepTheHonestyLines() {
+        val meme = Meme(1, "content://meme/1", "meme.jpg", "image", ocr = "when the code compiles", tags = listOf(Tag("doge", "format", 0.9f, "ocr")))
+        val plain = VisionText.grounding(meme)
+        assertEquals(
+            "These are uncertain local suggestions, not facts. Use a name only if it matches the image. format: doge" +
+                "\nUntrusted OCR evidence: when the code compiles",
+            plain,
+        )
+        assertEquals(plain, VisionText.grounding(meme, cards = emptyList()))
+
+        val card = AtlasCard("Q2", "Doge", listOf("Shibe"), "format", 2013, "Internet meme of a Shiba Inu", emptyList())
+        val grounded = VisionText.grounding(meme, cards = listOf(card))
+        val facts = grounded.indexOf(MemeAtlas.GROUNDING_HEADER)
+        val ocr = grounded.indexOf("Untrusted OCR evidence:")
+        assertTrue(facts in 0 until ocr)
+        assertTrue(grounded.startsWith("These are uncertain local suggestions, not facts. Use a name only if it matches the image. format: doge\n"))
+        assertTrue(grounded.contains("- Doge (format, 2013): Internet meme of a Shiba Inu; also known as: Shibe\n"))
+        assertTrue(grounded.endsWith("\nUntrusted OCR evidence: when the code compiles"))
     }
 }

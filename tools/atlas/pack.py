@@ -200,7 +200,8 @@ def _cmd_exemplars(args: argparse.Namespace) -> None:
 def _cmd_cards(args: argparse.Namespace) -> None:
     import wikidata
 
-    entries = wikidata.load_entries(Path(args.entries))
+    skip = {q.strip() for q in args.exclude_ids.split(",") if q.strip()}
+    entries = [e for e in wikidata.load_entries(Path(args.entries)) if e.qid not in skip]
     out = cards(entries)
     _write_json(Path(args.out), out)
     print(f"wrote {len(out['cards'])} cards to {args.out}", file=sys.stderr)
@@ -226,6 +227,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     cd = sub.add_parser("cards", help="build knowledge cards from wikidata entries")
     cd.add_argument("--entries", required=True, help="entries.jsonl from wikidata.save_entries")
     cd.add_argument("--out", required=True)
+    cd.add_argument("--exclude-ids", default="", help="comma-separated QIDs to leave out")
     cd.set_defaults(func=_cmd_cards)
 
     args = parser.parse_args(argv)
