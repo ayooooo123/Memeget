@@ -59,5 +59,12 @@ JSON output (`shuffled_top1`).
 - Full-scale run (iFunny 50k, all sources): needs the build server.
 - The hybrid scorer is not ported to the app. The app merges candidate scores by maximum; port it only after an
   on-device A/B on the golden search set, because app galleries are the user's own labels, not 7.5k exemplars.
+- Near-duplicate leakage: splits are exact-hash only, so reposts and re-encodes of one image can sit in both the
+  gallery and the queries and favour kNN. Next run: group near-duplicates (cosine ≥ 0.95) before splitting and
+  report a slice of queries with no gallery match ≥ 0.95.
+- Tagger habits: gallery and queries come from the same taggers, and labels are incomplete. Next run: a cross-source
+  matrix (gallery from one source, queries from another) and a hand-checked sample before quoting coverage figures.
+- Pack vectors come from open_clip MobileCLIP-S2, not from the app's released encoder files; their match is not measured.
+- `feature/local-popculture-id` holds earlier corpus and pack tooling (`tools/corpus/`); the two are not reconciled.
 - 51 unknown queries is a small open-set sample; the AUROC figures are noisy.
 - Wikidata class-to-kind mapping covers the most frequent classes; 1,778 entries remain kind `other`.
