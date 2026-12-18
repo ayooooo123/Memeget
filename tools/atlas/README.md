@@ -16,6 +16,7 @@ Offline tools that measure meme identification and build the world meme knowledg
 
 ```sh
 python3 tools/atlas/wikidata.py --cache ~/.cache/memeget-atlas/wikidata.json --out ~/.cache/memeget-atlas/entries.jsonl
+# Reads the local exclusion list ~/.config/memeget-atlas/card-exclude.txt (outside the repo) and stops if it is missing.
 python3 tools/atlas/pack.py cards --entries ~/.cache/memeget-atlas/entries.jsonl \
   --out native/app/src/main/assets/knowledge/meme_atlas_cards.json
 python tools/atlas/bench.py --vocab ~/.cache/memeget-atlas/entries.jsonl --kinds format,character,person,work,brand \

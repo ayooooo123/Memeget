@@ -197,10 +197,28 @@ def _cmd_exemplars(args: argparse.Namespace) -> None:
     )
 
 
+# Local list of QIDs (one per line, '#' comments) kept out of the shipped cards; lives outside the repository.
+DEFAULT_EXCLUDE_FILE = Path.home() / ".config" / "memeget-atlas" / "card-exclude.txt"
+
+
+def load_exclude_ids(path: Path) -> set[str]:
+    ids = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        qid = line.split("#", 1)[0].strip()
+        if qid:
+            ids.add(qid)
+    return ids
+
+
 def _cmd_cards(args: argparse.Namespace) -> None:
     import wikidata
 
-    skip = {q.strip() for q in args.exclude_ids.split(",") if q.strip()}
+    if args.no_exclude:
+        skip: set[str] = set()
+    elif args.exclude_file.is_file():
+        skip = load_exclude_ids(args.exclude_file)
+    else:
+        sys.exit(f"exclusion list {args.exclude_file} not found; create it or pass --no-exclude")
     entries = [e for e in wikidata.load_entries(Path(args.entries)) if e.qid not in skip]
     out = cards(entries)
     _write_json(Path(args.out), out)
@@ -227,7 +245,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     cd = sub.add_parser("cards", help="build knowledge cards from wikidata entries")
     cd.add_argument("--entries", required=True, help="entries.jsonl from wikidata.save_entries")
     cd.add_argument("--out", required=True)
-    cd.add_argument("--exclude-ids", default="", help="comma-separated QIDs to leave out")
+    cd.add_argument("--exclude-file", type=Path, default=DEFAULT_EXCLUDE_FILE,
+                    help="local QID list to leave out (required unless --no-exclude)")
+    cd.add_argument("--no-exclude", action="store_true", help="build without an exclusion list")
     cd.set_defaults(func=_cmd_cards)
 
     args = parser.parse_args(argv)
