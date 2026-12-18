@@ -9,7 +9,7 @@ import json
 import re
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import labels
@@ -20,12 +20,19 @@ PROMPT_KINDS: dict[str, str] = {
     "brand": "brand", "tv": "work", "movie": "work",
 }
 _NUMERIC = re.compile(r"[\d\s.,]+")
+COMPACT_MIN_LEN = 6
 
 
 @dataclass(frozen=True)
 class Vocab:
     canonical: dict[str, str]  # normalized surface -> canonical label (normalized)
     kind: dict[str, str]  # canonical label -> kind
+    compact: dict[str, str] = field(default_factory=dict)  # compact surface -> canonical (hashtag-style tags)
+
+
+def compact_form(s: str) -> str:
+    """Lowercase with every non-alphanumeric removed: 'Jake Paul' -> 'jakepaul'."""
+    return "".join(ch for ch in s.casefold() if ch.isalnum())
 
 
 def _usable(surface: str, min_len: int) -> bool:
@@ -39,6 +46,9 @@ def build_vocab(entries: Iterable, prompt_labels: Iterable[tuple[str, str]] = ()
 
     An exact entry name wins over aliases of other entries; an alias claimed by several canonicals is
     dropped. A prompt label matching an entry surface joins that entry, otherwise it is its own canonical.
+    Every kept surface also gets a compact form (see `compact_form`, length >= COMPACT_MIN_LEN) under the
+    same rules: a name's compact form beats aliases' compact forms, and one claimed by several canonicals
+    at the same tier is dropped.
     """
     kind: dict[str, str] = {}
     names: set[str] = set()
@@ -68,15 +78,27 @@ def build_vocab(entries: Iterable, prompt_labels: Iterable[tuple[str, str]] = ()
     for s, canons in aliases.items():
         if s not in names and len(canons) == 1 and _usable(s, min_alias_len):
             canonical[s] = next(iter(canons))
+    compact_names: dict[str, set[str]] = {}
+    compact_aliases: dict[str, set[str]] = {}
+    for s, c in canonical.items():
+        cs = compact_form(s)
+        if _usable(cs, COMPACT_MIN_LEN):
+            (compact_names if s == c else compact_aliases).setdefault(cs, set()).add(c)
+    compact: dict[str, str] = {}
+    for cs in compact_names.keys() | compact_aliases.keys():
+        canons = compact_names.get(cs) or compact_aliases[cs]
+        if len(canons) == 1:
+            compact[cs] = next(iter(canons))
     used = set(canonical.values())
-    return Vocab(canonical=canonical, kind={c: k for c, k in kind.items() if c in used})
+    return Vocab(canonical=canonical, kind={c: k for c, k in kind.items() if c in used}, compact=compact)
 
 
 def filter_kinds(vocab: Vocab, kinds: Iterable[str]) -> Vocab:
     """Keep only canonicals whose kind is in kinds (and the surfaces resolving to them)."""
     keep = set(kinds)
     kind = {c: k for c, k in vocab.kind.items() if k in keep}
-    return Vocab(canonical={s: c for s, c in vocab.canonical.items() if c in kind}, kind=kind)
+    return Vocab(canonical={s: c for s, c in vocab.canonical.items() if c in kind}, kind=kind,
+                 compact={s: c for s, c in vocab.compact.items() if c in kind})
 
 
 def load_prompt_labels(path: Path) -> list[tuple[str, str]]:
@@ -86,11 +108,17 @@ def load_prompt_labels(path: Path) -> list[tuple[str, str]]:
     return [(row["label"], row.get("category", "")) for row in rows]
 
 
+def match_label(label: str, vocab: Vocab) -> str | None:
+    """Canonical for a record label: exact surface first, else its compact form."""
+    exact = vocab.canonical.get(label)
+    return exact if exact is not None else vocab.compact.get(compact_form(label))
+
+
 def map_records(records: Iterable, vocab: Vocab) -> list:
     """Records with labels replaced by the deduped canonicals of matching surfaces; unmatched records dropped."""
     out = []
     for r in records:
-        canon = tuple(dict.fromkeys(vocab.canonical[l] for l in r.labels if l in vocab.canonical))
+        canon = tuple(dict.fromkeys(c for c in (match_label(l, vocab) for l in r.labels) if c is not None))
         if canon:
             out.append(replace(r, labels=canon))
     return out

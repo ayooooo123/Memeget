@@ -209,3 +209,93 @@ def test_evaluate_method_reports_top1_and_margin_open_set():
     assert row["threshold_at_p90_margin"] == pytest.approx(0.6)
     empty = bench.evaluate_method("e", known[:0], unknown[:0], [], names)
     assert empty["n"] == 0 and empty["auroc_margin"] is None
+
+
+def _angles(degrees) -> np.ndarray:
+    rad = np.radians(np.asarray(degrees, dtype=np.float64))
+    return np.stack([np.cos(rad), np.sin(rad)], axis=1).astype(np.float32)
+
+
+def test_near_dup_groups_transitive_chain():
+    # 0-1 and 1-2 are within 10 degrees, 0-2 is 20 degrees apart: still one group; 3 is far away.
+    vecs = _angles([0, 10, 20, 90])
+    thr = float(np.cos(np.radians(12)))
+    assert bench.near_dup_groups(vecs, thr).tolist() == [0, 0, 0, 3]
+    # chain discovered in reverse order still collapses onto the smallest index
+    assert bench.near_dup_groups(vecs[[3, 2, 1, 0]], thr).tolist() == [0, 1, 1, 1]
+
+
+def test_near_dup_groups_threshold_is_inclusive():
+    vecs = _angles([0, 30])
+    sim = float(vecs[0] @ vecs[1])
+    assert bench.near_dup_groups(vecs, sim).tolist() == [0, 0]
+    assert bench.near_dup_groups(vecs, float(np.nextafter(np.float32(sim), np.float32(2)))).tolist() == [0, 1]
+
+
+def test_near_dup_groups_chunking_matches_unchunked():
+    rng = np.random.default_rng(3)
+    base = _unit(rng.normal(size=(15, 8)))
+    vecs = _unit(np.repeat(base, 4, axis=0) + 0.05 * rng.normal(size=(60, 8)))
+    vecs = vecs[rng.permutation(60)]
+    full = bench.near_dup_groups(vecs, 0.9, chunk=4096)
+    for chunk in (1, 7, 16):
+        assert bench.near_dup_groups(vecs, 0.9, chunk=chunk).tolist() == full.tolist()
+    assert 1 < len(set(full.tolist())) < 60
+
+
+def test_group_split_no_group_spans_both_and_deterministic():
+    rng = np.random.default_rng(0)
+    groups = rng.integers(0, 40, size=300)
+    splits = ["eval" if x < 0.2 else "train" for x in rng.random(300)]
+    out = bench.group_split(groups, splits, seed=1)
+    assert out == bench.group_split(groups, splits, seed=1)
+    by_group: dict[int, set[str]] = {}
+    for g, s in zip(groups.tolist(), out):
+        by_group.setdefault(g, set()).add(s)
+    assert all(len(s) == 1 for s in by_group.values())
+    for g, s in by_group.items():  # groups without eval members are train
+        if not any(splits[i] == "eval" for i in np.flatnonzero(groups == g)):
+            assert s == {"train"}
+
+
+def test_group_split_keeps_singletons_and_eval_fraction():
+    groups = list(range(100)) + [100] * 4 + [101] * 4
+    splits = ["eval"] * 20 + ["train"] * 80 + ["eval", "train", "train", "train"] + ["train"] * 4
+    out = bench.group_split(groups, splits)
+    assert out[:100] == splits[:100]
+    assert out[104:] == ["train"] * 4
+    assert len(set(out[100:104])) == 1
+
+
+def test_max_cos_and_novel_slice():
+    g = _angles([0, 90])
+    q = _angles([0, 45, 180])
+    np.testing.assert_allclose(bench.max_cos(q, g, chunk=1), [1.0, np.cos(np.radians(45)), 0.0], atol=1e-6)
+    assert bench.max_cos(q, g[:0]).tolist() == [-np.inf] * 3
+    ranks = np.array([0, 1, -1, 0])
+    assert bench.slice_top1(ranks, np.array([True, True, True, False])) == (0.5, 2)
+    assert bench.slice_top1(ranks, np.zeros(4, dtype=bool)) == (None, 0)
+    names = ["a", "b"]
+    row = bench.evaluate_method("m", np.array([[1.0, 0.0], [1.0, 0.0]]), np.zeros((0, 2)), [[0], [1]], names,
+                                novel=np.array([False, True]))
+    assert (row["novel_top1"], row["novel_n"]) == (0.0, 1)
+
+
+def test_cross_source_pairs_filters_queries_by_gallery_labels():
+    g_src = ["kym", "kym", "ifunny"]
+    g_ids = [[0], [1], [2]]
+    q_src = ["ifunny", "ifunny", "kym", "kym", "memedepot"]
+    q_tgt = [[0], [2], [2, 5], [0], [1]]
+    pairs = {(g, q): (gr.tolist(), qr.tolist()) for g, q, gr, qr in bench.cross_source_pairs(g_src, g_ids, q_src, q_tgt)}
+    assert pairs == {
+        ("ifunny", "kym"): ([2], [2]),
+        ("kym", "ifunny"): ([0, 1], [0]),
+        ("kym", "memedepot"): ([0, 1], [4]),
+    }
+
+
+def test_top_labels_skips_neg_inf_and_breaks_ties_by_name():
+    row = np.array([0.5, -np.inf, 0.5, 0.9], dtype=np.float32)
+    assert bench.top_labels(row, ["d", "a", "b", "c"]) == [("c", pytest.approx(0.9)), ("b", 0.5), ("d", 0.5)]
+    assert bench.sample_indices(["x", "y", "z"], 2) == bench.sample_indices(["x", "y", "z"], 2)
+    assert len(bench.sample_indices(["x", "y", "z"], 5)) == 3

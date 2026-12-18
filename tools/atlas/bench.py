@@ -5,6 +5,7 @@ Pure scoring functions use numpy + stdlib only; the CLI imports corpus/encoders 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import os
@@ -243,6 +244,113 @@ def shuffled_knn_top1(query, gallery, gallery_label_ids, targets, label_names, p
     return float(np.mean(tops))
 
 
+def near_dup_groups(vecs: np.ndarray, threshold: float, chunk: int = 2048) -> np.ndarray:
+    """Group id per row (the smallest member index): connected components of cosine >= threshold.
+
+    Rows must be L2-normalized. Similarities are computed one block of rows at a time against the rows
+    at or after the block, so memory stays O(chunk * n).
+    """
+    v = np.asarray(vecs, dtype=np.float32)
+    n = len(v)
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        root = x
+        while parent[root] != root:
+            root = parent[root]
+        while parent[x] != root:
+            nxt = parent[x]
+            parent[x] = root
+            x = nxt
+        return root
+
+    for start in range(0, n, chunk):
+        sims = v[start:start + chunk] @ v[start:].T
+        rows, cols = np.nonzero(sims >= threshold)
+        upper = cols > rows  # cols are offset by start like rows, so this is j > i
+        for a, b in zip((rows[upper] + start).tolist(), (cols[upper] + start).tolist()):
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[max(ra, rb)] = min(ra, rb)  # the root stays the smallest member
+    return np.asarray([find(i) for i in range(n)], dtype=np.int64)
+
+
+def _unit_hash(*parts) -> float:
+    digest = hashlib.sha1(":".join(map(str, parts)).encode("utf-8")).hexdigest()
+    return int(digest[:15], 16) / float(16 ** 15)
+
+
+def group_split(group_ids: Sequence[int], current_splits: Sequence[str], seed: int = 0) -> list[str]:
+    """One split per group. Groups without eval members are 'train'; groups with eval members are 'eval'
+    when a hash of (seed, smallest member index) falls under the group's eval share, else 'train'.
+    All-eval groups therefore stay 'eval', and the expected eval count matches the current one."""
+    members: dict[int, list[int]] = {}
+    for i, g in enumerate(np.asarray(group_ids).tolist()):
+        members.setdefault(g, []).append(i)
+    out = list(current_splits)
+    for idx in members.values():
+        n_eval = sum(current_splits[i] == "eval" for i in idx)
+        split = "eval" if n_eval and _unit_hash(seed, idx[0]) < n_eval / len(idx) else "train"
+        for i in idx:
+            out[i] = split
+    return out
+
+
+def max_cos(query: np.ndarray, gallery: np.ndarray, chunk: int = 1024) -> np.ndarray:
+    """Per query row: the largest cosine to any gallery row; -inf when the gallery is empty."""
+    q = np.asarray(query, dtype=np.float32)
+    g = np.asarray(gallery, dtype=np.float32)
+    out = np.full(len(q), -np.inf, dtype=np.float32)
+    if len(g):
+        for start in range(0, len(q), chunk):
+            out[start:start + chunk] = (q[start:start + chunk] @ g.T).max(axis=1)
+    return out
+
+
+def slice_top1(ranks: np.ndarray, mask: np.ndarray) -> tuple[float | None, int]:
+    """Top-1 over queries in mask that have a target (rank >= 0); None when the slice is empty."""
+    sel = np.asarray(ranks)[np.asarray(mask, dtype=bool) & (np.asarray(ranks) >= 0)]
+    return (float(np.mean(sel == 0)) if sel.size else None), int(sel.size)
+
+
+def cross_source_pairs(gallery_sources: Sequence[str], gallery_label_ids: Sequence[Sequence[int]],
+                       query_sources: Sequence[str], query_targets: Sequence[Sequence[int]]
+                       ) -> list[tuple[str, str, np.ndarray, np.ndarray]]:
+    """(G, Q, gallery rows of G, query rows of Q whose targets have a gallery row in G) for G != Q.
+
+    Pairs without such queries are omitted; sources are sorted.
+    """
+    sources = sorted(set(gallery_sources) | set(query_sources))
+    g_src = np.asarray(gallery_sources, dtype=object)
+    out = []
+    for g in sources:
+        g_rows = np.flatnonzero(g_src == g) if len(g_src) else np.zeros(0, dtype=np.int64)
+        if not g_rows.size:
+            continue
+        covered = {l for r in g_rows.tolist() for l in gallery_label_ids[r]}
+        for q in sources:
+            if q == g:
+                continue
+            q_rows = np.asarray([i for i, (s, t) in enumerate(zip(query_sources, query_targets))
+                                 if s == q and covered.intersection(t)], dtype=np.int64)
+            if q_rows.size:
+                out.append((g, q, g_rows, q_rows))
+    return out
+
+
+def top_labels(row: np.ndarray, label_names: Sequence[str], k: int = 3) -> list[tuple[str, float]]:
+    """Best k finite entries under the (-score, name) order used by best_ranks."""
+    finite = np.flatnonzero(np.isfinite(row))
+    order = sorted(finite.tolist(), key=lambda i: (-float(row[i]), label_names[i]))[:k]
+    return [(label_names[i], float(row[i])) for i in order]
+
+
+def sample_indices(ids: Sequence[str], n: int, seed: str = "atlas-sample") -> list[int]:
+    """Deterministic pseudo-random n positions: smallest sha1(seed + id)."""
+    keyed = sorted(range(len(ids)), key=lambda i: hashlib.sha1((seed + ids[i]).encode("utf-8")).hexdigest())
+    return keyed[:max(n, 0)]
+
+
 # ---------------------------------------------------------------- CLI
 
 def _top1_conf(m: np.ndarray) -> np.ndarray:
@@ -250,19 +358,26 @@ def _top1_conf(m: np.ndarray) -> np.ndarray:
 
 
 def evaluate_method(name: str, scores_known: np.ndarray, scores_unknown: np.ndarray,
-                    targets: Sequence[Sequence[int]], label_names: Sequence[str]) -> dict:
-    """Rank metrics on known queries; open-set metrics with top-1 and margin confidence."""
+                    targets: Sequence[Sequence[int]], label_names: Sequence[str],
+                    novel: np.ndarray | None = None) -> dict:
+    """Rank metrics on known queries; open-set metrics with top-1 and margin confidence.
+
+    novel: optional bool mask over known queries; adds top-1 on that slice (novel_top1, novel_n).
+    """
     ranks = best_ranks(scores_known, targets, label_names)
     has_target = ranks >= 0
     correct = ranks[has_target] == 0
     by_top1 = open_set_metrics(_top1_conf(scores_known)[has_target], correct, _top1_conf(scores_unknown))
     by_margin = open_set_metrics(margin_conf(scores_known)[has_target], correct, margin_conf(scores_unknown))
-    return {
+    row = {
         "method": name,
         **rank_metrics(scores_known, targets, label_names),
         **by_top1,
         **{f"{k}_margin": v for k, v in by_margin.items()},
     }
+    if novel is not None:
+        row["novel_top1"], row["novel_n"] = slice_top1(ranks, novel)
+    return row
 
 
 def _fmt(v) -> str:
@@ -294,9 +409,21 @@ def main(argv: Sequence[str] | None = None) -> None:
                     help="app label-prompts.json joined into the vocabulary; '' to skip")
     ap.add_argument("--kinds", default=None, help="comma list of canonical kinds to keep (needs --vocab)")
     ap.add_argument("--device", choices=("cpu", "mps"), default=None, help="sets ATLAS_DEVICE for encoders")
+    ap.add_argument("--dedupe-cos", type=float, default=None,
+                    help="group near-duplicates (cosine >= this) and give each group one split before evaluating")
+    ap.add_argument("--dedupe-encoder", default=None,
+                    help="encoder for --dedupe-cos and the novelty slice (default: first of --encoders)")
+    ap.add_argument("--novel-cos", type=float, default=0.95,
+                    help="known queries whose max gallery cosine is below this form the 'novel' slice")
+    ap.add_argument("--cross-source", action="store_true",
+                    help="gallery from one source, queries from another, for every ordered source pair")
+    ap.add_argument("--dump-sample", type=int, default=0, metavar="N",
+                    help="write N deterministic known queries with top-3 labels to <out stem>.sample.jsonl")
     args = ap.parse_args(argv)
     if args.kinds and args.vocab is None:
         ap.error("--kinds needs --vocab")
+    if args.dedupe_encoder and args.dedupe_cos is None:
+        ap.error("--dedupe-encoder needs --dedupe-cos")
     if args.device:
         os.environ["ATLAS_DEVICE"] = args.device
 
@@ -305,6 +432,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         alphas = [float(a) for a in args.alphas.split(",") if a.strip()]
     except ValueError:
         ap.error("--alphas must be a comma list of numbers")
+    if not enc_names:
+        ap.error("--encoders is empty")
+    dedupe_enc = args.dedupe_encoder or enc_names[0]
     fuse_specs = [[p for p in spec.split("+") if p] for spec in args.fuse]
     for parts in fuse_specs:
         missing = set(parts) - set(enc_names)
@@ -312,7 +442,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             ap.error(f"--fuse names encoders not in --encoders: {sorted(missing)}")
 
     sources = args.sources.split(",") if args.sources else None
-    records = corpus.load_all(corpus.default_roots(), sources=sources, max_per_source=args.max_per_source)
+    roots = corpus.default_roots()
+    records = corpus.load_all(roots, sources=sources, max_per_source=args.max_per_source)
     voc = None
     vocab_counts = None
     if args.vocab is not None:
@@ -326,7 +457,50 @@ def main(argv: Sequence[str] | None = None) -> None:
         mapped = vocab.map_records(records, voc)
         vocab_counts = vocab.vocab_stats(records, mapped, voc.kind)
         vocab_counts["surfaces"] = len(voc.canonical)
+        vocab_counts["compact_surfaces"] = len(voc.compact)
         records = mapped
+    records = list(records)
+
+    enc_objs: dict[str, object] = {}
+
+    def get_encoder(name: str):
+        if name not in enc_objs:
+            enc_objs[name] = encoders.get(name)
+        return enc_objs[name]
+
+    novelty_enc = dedupe_enc if args.dedupe_cos is not None else enc_names[0]
+    dedupe_counts = None
+    all_vecs, all_row = None, {}  # dedupe-encoder vectors of every embedded record, record id -> row
+    if args.dedupe_cos is not None:
+        t0 = time.perf_counter()
+        all_vecs, kept = encoders.cached_image_embeddings(
+            get_encoder(dedupe_enc), [r.path for r in records], args.cache, args.batch)
+        groups = near_dup_groups(all_vecs, args.dedupe_cos)
+        old = [records[i].split for i in kept]
+        new = group_split(groups, old)
+        changes = Counter()
+        for i, before, after in zip(kept, old, new):
+            if before != after:
+                records[i] = dataclasses.replace(records[i], split=after)
+                changes[f"{before}->{after}"] += 1
+        sizes = Counter(groups.tolist())
+        all_row = {records[i].id: row for row, i in enumerate(kept)}
+        dedupe_counts = {
+            "encoder": dedupe_enc,
+            "cos": args.dedupe_cos,
+            "embedded": len(kept),
+            "embed_failures": len(records) - len(kept),
+            "groups": len(sizes),
+            "multi_member_groups": sum(1 for c in sizes.values() if c > 1),
+            "records_in_multi_member_groups": sum(c for c in sizes.values() if c > 1),
+            "split_changes": sum(changes.values()),
+            "split_changes_by_kind": dict(sorted(changes.items())),
+            "eval_before": old.count("eval"),
+            "eval_after": new.count("eval"),
+        }
+        print(f"dedupe: groups={len(sizes)} multi={dedupe_counts['records_in_multi_member_groups']} "
+              f"changes={dedupe_counts['split_changes']} ({time.perf_counter() - t0:.1f}s)", file=sys.stderr)
+
     space = label_space(records, min_train=args.min_train)
     held = heldout_labels(space)
     known_labels = [l for l in space if l not in held]
@@ -367,14 +541,40 @@ def main(argv: Sequence[str] | None = None) -> None:
     if voc is not None:
         vocab_counts["space_labels_per_kind"] = dict(sorted(Counter(voc.kind[l] for l in space).items()))
         counts["vocab"] = vocab_counts
+    if dedupe_counts is not None:
+        counts["dedupe"] = dedupe_counts
     print(f"labels={len(space)} known={len(known_labels)} gallery={len(gallery_recs)} "
           f"known_q={len(known_q)} unknown_q={len(unknown_q)}", file=sys.stderr)
 
+    # Max cosine of each known query to any gallery image under the novelty encoder; NaN when not embedded.
+    novelty = np.full(len(known_q), np.nan, dtype=np.float32)
+
+    def set_novelty(g_vecs: np.ndarray, q_vecs: np.ndarray, q_known_idx: np.ndarray) -> None:
+        novelty[q_known_idx] = max_cos(q_vecs, g_vecs)
+        counts["novelty"] = {
+            "encoder": novelty_enc,
+            "cos": args.novel_cos,
+            "known_queries_scored": int(q_known_idx.size),
+            "novel_known_queries": int(np.count_nonzero(novelty < args.novel_cos)),
+        }
+
+    if all_vecs is not None:
+        g_rows = [all_row[r.id] for r in gallery_recs if r.id in all_row]
+        q_known = [i for i, r in enumerate(known_q) if r.id in all_row]
+        set_novelty(all_vecs[g_rows], all_vecs[[all_row[known_q[i].id] for i in q_known]],
+                    np.asarray(q_known, dtype=np.int64))
+        all_vecs = None  # no longer needed; the encoder loop reads the cache
+
+    def novel_mask(known_idx: np.ndarray) -> np.ndarray:
+        return novelty[known_idx] < args.novel_cos  # NaN compares False
+
     results: list[dict] = []
+    cross: list[dict] = []
+    sample_rows: list[dict] = []
     knn3_by_enc: dict[str, tuple[np.ndarray, np.ndarray]] = {}  # name -> (kept query idx, knn3 scores)
     for enc_name in enc_names:
         t0 = time.perf_counter()
-        enc = encoders.get(enc_name)
+        enc = get_encoder(enc_name)
         g_vecs, g_kept = encoders.cached_image_embeddings(enc, [r.path for r in gallery_recs], args.cache, args.batch)
         q_vecs, q_kept = encoders.cached_image_embeddings(enc, [r.path for r in query_recs], args.cache, args.batch)
         counts["encode_failures"][enc_name] = {
@@ -386,10 +586,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         q_idx = np.asarray(q_kept, dtype=np.int64)[order]
         q_vecs = q_vecs[order]
         n_known = int(np.count_nonzero(q_idx < len(known_q)))
-        k_targets = [known_targets[i] for i in q_idx[:n_known].tolist()]
+        known_idx = q_idx[:n_known]
+        k_targets = [known_targets[i] for i in known_idx.tolist()]
+        if enc_name == novelty_enc and "novelty" not in counts:
+            set_novelty(g_vecs, q_vecs[:n_known], known_idx)
+        novel = novel_mask(known_idx)
 
         def evaluate(name: str, scores: np.ndarray) -> dict:
-            row = evaluate_method(name, scores[:n_known], scores[n_known:], k_targets, known_labels)
+            row = evaluate_method(name, scores[:n_known], scores[n_known:], k_targets, known_labels, novel)
             results.append(row)
             return row
 
@@ -401,13 +605,57 @@ def main(argv: Sequence[str] | None = None) -> None:
                     q_vecs[:n_known], g_vecs, g_ids, k_targets, known_labels, perms=args.shuffle_perms)
             else:
                 knn3_by_enc[enc_name] = (q_idx, scores)
+        zs, best_alpha = None, None
         if enc.has_text and known_labels:
             label_vecs = enc.embed_texts([args.prompt.format(label=l) for l in known_labels])
             zs = zeroshot_scores(q_vecs, label_vecs)
             evaluate(f"{enc_name}/zeroshot", zs)
             knn3 = knn3_by_enc[enc_name][1]
+            best_top1 = -1.0
             for alpha in alphas:
-                evaluate(f"{enc_name}/hybrid@{alpha:g}", hybrid_scores(knn3, zs, alpha))
+                top1 = evaluate(f"{enc_name}/hybrid@{alpha:g}", hybrid_scores(knn3, zs, alpha))["top1"]
+                if top1 > best_top1:
+                    best_top1, best_alpha = top1, alpha
+
+        if args.cross_source:
+            pairs = cross_source_pairs([gallery_recs[i].source for i in g_kept], g_ids,
+                                       [query_recs[i].source for i in known_idx.tolist()], k_targets)
+            for g_src, q_src, g_rows, q_rows in pairs:
+                tgt = [k_targets[i] for i in q_rows.tolist()]
+                knn = knn_class_scores(q_vecs[q_rows], g_vecs[g_rows], [g_ids[i] for i in g_rows.tolist()],
+                                       len(known_labels), k=3)
+                entry = {"encoder": enc_name, "gallery": g_src, "query": q_src, "n": int(q_rows.size),
+                         "gallery_n": int(g_rows.size), "knn3": rank_metrics(knn, tgt, known_labels)["top1"]}
+                if zs is not None:
+                    entry["zeroshot"] = rank_metrics(zs[q_rows], tgt, known_labels)["top1"]
+                    if best_alpha is not None:
+                        entry["hybrid_alpha"] = best_alpha
+                        entry["hybrid"] = rank_metrics(hybrid_scores(knn, zs[q_rows], best_alpha),
+                                                       tgt, known_labels)["top1"]
+                cross.append(entry)
+
+        if args.dump_sample > 0 and zs is not None and not sample_rows:
+            knn3 = knn3_by_enc[enc_name][1]
+            hyb = hybrid_scores(knn3, zs, best_alpha) if best_alpha is not None else None
+            for pos in sample_indices([query_recs[i].id for i in known_idx.tolist()], args.dump_sample):
+                rec = query_recs[int(known_idx[pos])]
+                root = getattr(roots, rec.source, None)
+                try:
+                    rel = str(Path(rec.path).relative_to(root)) if root is not None else Path(rec.path).name
+                except ValueError:
+                    rel = Path(rec.path).name
+                nov = float(novelty[known_idx[pos]])
+                line = {
+                    "source": rec.source, "path": rel, "labels": list(rec.labels),
+                    "targets": [known_labels[t] for t in k_targets[pos]],
+                    "max_gallery_cos": None if np.isnan(nov) else nov,
+                    "encoder": enc_name,
+                    "zeroshot": top_labels(zs[pos], known_labels),
+                    "knn3": top_labels(knn3[pos], known_labels),
+                }
+                if hyb is not None:
+                    line[f"hybrid@{best_alpha:g}"] = top_labels(hyb[pos], known_labels)
+                sample_rows.append(line)
         print(f"{enc_name}: {time.perf_counter() - t0:.1f}s", file=sys.stderr)
 
     for parts in fuse_specs:
@@ -427,16 +675,32 @@ def main(argv: Sequence[str] | None = None) -> None:
         n_known = int(np.count_nonzero(keep < len(known_q)))
         k_targets = [known_targets[i] for i in keep[:n_known].tolist()]
         results.append(evaluate_method("+".join(parts) + suffix, fused[:n_known], fused[n_known:],
-                                       k_targets, known_labels))
+                                       k_targets, known_labels, novel_mask(keep[:n_known])))
 
+    report = {"counts": counts, "results": results}
+    if args.cross_source:
+        report["cross_source"] = cross
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps({"counts": counts, "results": results}, indent=2))
-    print("| method | top1 | top5 | mrr | auroc | cov@p90 | auroc_m | cov@p90_m |")
-    print("|---|---|---|---|---|---|---|---|")
+    args.out.write_text(json.dumps(report, indent=2))
+    if args.dump_sample > 0:
+        sample_path = args.out.with_suffix(".sample.jsonl")
+        sample_path.write_text("".join(json.dumps(line) + "\n" for line in sample_rows))
+        print(f"sample: {len(sample_rows)} rows -> {sample_path}", file=sys.stderr)
+    print("| method | top1 | top5 | mrr | auroc | cov@p90 | auroc_m | cov@p90_m | novel_top1 (n) |")
+    print("|---|---|---|---|---|---|---|---|---|")
     for r in results:
         print(f"| {r['method']} | {_fmt(r['top1'])} | {_fmt(r['top5'])} | {_fmt(r['mrr'])} "
               f"| {_fmt(r['auroc'])} | {_fmt(r['coverage_at_p90'])} "
-              f"| {_fmt(r['auroc_margin'])} | {_fmt(r['coverage_at_p90_margin'])} |")
+              f"| {_fmt(r['auroc_margin'])} | {_fmt(r['coverage_at_p90_margin'])} "
+              f"| {_fmt(r['novel_top1'])} ({r['novel_n']}) |")
+    if args.cross_source:
+        print()
+        print("| encoder | gallery | query | n | knn3 | hybrid | zeroshot |")
+        print("|---|---|---|---|---|---|---|")
+        for c in cross:
+            hyb = f"{_fmt(c['hybrid'])} @{c['hybrid_alpha']:g}" if "hybrid" in c else "n/a"
+            print(f"| {c['encoder']} | {c['gallery']} | {c['query']} | {c['n']} | {_fmt(c['knn3'])} "
+                  f"| {hyb} | {_fmt(c.get('zeroshot'))} |")
 
 
 if __name__ == "__main__":

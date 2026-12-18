@@ -82,3 +82,32 @@ def test_load_prompt_labels(tmp_path):
     p = tmp_path / "prompts.json"
     p.write_text(json.dumps({"labels": [{"label": "Shrek", "category": "movie", "prompt": "x"}], "anchors": []}))
     assert vocab.load_prompt_labels(p) == [("Shrek", "movie")]
+
+
+def test_compact_hashtag_tags_match():
+    v = vocab.build_vocab([E("Jake Paul", (), "person"), E("SpongeBob SquarePants", ("Sponge Bob",), "character"),
+                           E("Doge", (), "character")])
+    recs = [Rec("i:1", "ifunny", ("jakepaul", "spongebob")),
+            Rec("i:2", "ifunny", ("doge",)),
+            Rec("i:3", "ifunny", ("jake-paul",)),
+            Rec("i:4", "ifunny", ("jakepauls",))]
+    out = vocab.map_records(recs, v)
+    assert [r.id for r in out] == ["i:1", "i:2", "i:3"]
+    assert out[0].labels == ("jake paul", "spongebob squarepants")
+    assert out[2].labels == ("jake paul",)
+    assert "doge" not in v.compact  # shorter than the compact minimum; exact match still works
+
+
+def test_compact_ambiguity_and_name_priority():
+    v = vocab.build_vocab([E("Big Chungus", (), "character"), E("Bigchungus", (), "format"),
+                           E("Trollface", ("Troll Face",), "character"), E("Coolface", ("trollface",), "character")])
+    # two names share a compact form -> dropped, but each still matches exactly
+    assert "bigchungus" not in v.compact
+    assert vocab.match_label("big chungus", v) == "big chungus"
+    # a name's compact form beats another entry's alias with the same compact form
+    assert v.compact["trollface"] == "trollface"
+    assert vocab.match_label("troll face", v) == "trollface"
+    assert vocab.match_label("cool face", v) == "coolface"
+    assert vocab.match_label("trollface", v) == "trollface"
+    f = vocab.filter_kinds(v, ["format"])
+    assert f.compact == {}
