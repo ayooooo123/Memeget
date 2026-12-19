@@ -19,15 +19,28 @@ python3 tools/atlas/wikidata.py --cache ~/.cache/memeget-atlas/wikidata.json --o
 # Reads the local exclusion list ~/.config/memeget-atlas/card-exclude.txt (outside the repo) and stops if it is missing.
 python3 tools/atlas/pack.py cards --entries ~/.cache/memeget-atlas/entries.jsonl \
   --out native/app/src/main/assets/knowledge/meme_atlas_cards.json
-python tools/atlas/bench.py --vocab ~/.cache/memeget-atlas/entries.jsonl --kinds format,character,person,work,brand \
-  --sources basedmemes,kym,memedepot --device mps --encoders mobileclip_s2,siglip2_b16_256 --out atlas-bench.json
 python -m pytest -q tools/atlas
 ```
 
-The bench needs torch, open_clip, transformers, timm, numpy and pillow. Corpora are found under `~/projects`
-(see `corpus.default_roots()`).
+Run the bench on a build server, not on a laptop. It embeds tens of thousands of images. Copy the corpora there,
+point the `ATLAS_*` variables at them, and run on CPU:
 
-## Results (2026-12-18, scaled-down run on an Apple laptop, MPS)
+```sh
+export ATLAS_THREADS=4 ATLAS_BASEDMEMES=/data/basedmemes_archive/www.basedmemes.lol \
+  ATLAS_KYM=/data/basedmemes_archive/kym_bundle ATLAS_MEMEDEPOT=/data/basedmemes_archive/memedepot \
+  ATLAS_IFUNNY=/data/ifunny-corpus
+python tools/atlas/bench.py --vocab entries.jsonl --kinds format,character,person,work,brand \
+  --sources basedmemes,kym,memedepot,ifunny --encoders mobileclip_s2,siglip2_b16_256 \
+  --dedupe-cos 0.95 --cross-source --dump-sample 200 --cache /data/atlas-emb --out atlas-bench.json
+```
+
+The bench needs torch, open_clip, transformers, timm, numpy and pillow. Without the `ATLAS_*` variables the corpora
+are looked up under `~/projects` (see `corpus.default_roots()`).
+
+## Historical results (2026-12-18, laptop MPS run, before near-duplicate grouping)
+
+These numbers come from exact-hash splits without near-duplicate grouping or a cross-source check, so treat them
+as an upper bound. A new run with those controls replaces them.
 
 118 identity labels (Wikidata names and aliases plus the app's prompt labels), 7,544 gallery images,
 494 known and 51 unknown queries, sources basedmemes, KYM and memedepot. `auroc_m` and `cov@p90_m` use margin confidence.
@@ -57,7 +70,7 @@ JSON output (`shuffled_top1`).
 
 ## Not checked
 
-- Full-scale run (iFunny 50k, all sources): needs the build server.
+- Full-scale run (iFunny 50k, all sources) with near-duplicate grouping and the cross-source matrix: not run yet.
 - The hybrid scorer is not ported to the app. The app merges candidate scores by maximum; port it only after an
   on-device A/B on the golden search set, because app galleries are the user's own labels, not 7.5k exemplars.
 - Near-duplicate leakage: splits are exact-hash only, so reposts and re-encodes of one image can sit in both the
