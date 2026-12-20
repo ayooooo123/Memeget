@@ -103,6 +103,20 @@ def test_bootstrap_ci_constant_and_deterministic():
     assert a == sc.bootstrap_ci(sc.mean_stat(w), 30, n_boot=200, seed=3)
     assert a[0] < 0.5 < a[1]
 
+def test_bootstrap_resamples_whole_groups():
+    rows = [{"group": 7}, {"group": 7}, {"group": 3}, {"group": 3}, {}]
+    g = sc.group_codes(rows)
+    assert g.tolist() == [0, 0, 1, 1, 2]
+    for W in sc.bootstrap_counts(5, n_boot=200, seed=1, groups=g):
+        assert np.array_equal(W[:, 0], W[:, 1]) and np.array_equal(W[:, 2], W[:, 3])
+    # 10 copies of each of 4 values: rows treated as independent understate the spread.
+    v = np.repeat([0.0, 0.2, 0.8, 1.0], 10)
+    groups = np.repeat(np.arange(4), 10)
+    lo_r, hi_r = sc.bootstrap_ci(sc.mean_stat(v), 40, n_boot=500, seed=0)
+    lo_g, hi_g = sc.bootstrap_ci(sc.mean_stat(v), 40, n_boot=500, seed=0, groups=groups)
+    assert hi_g - lo_g > 1.5 * (hi_r - lo_r)
+
+
 
 def test_weighted_map_matches_plain_map():
     rng = np.random.default_rng(1)

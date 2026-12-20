@@ -223,14 +223,26 @@ def mean_ap(preds: Sequence[Pred], truth: Sequence[set[str]], min_pos: int = MIN
 # ---------------------------------------------------------------- bootstrap
 
 
-def bootstrap_counts(n: int, n_boot: int = N_BOOT, seed: int = SEED, chunk: int = 100) -> Iterable[np.ndarray]:
-    """Yield (b, n) multiplicity matrices of image resamples (with replacement), deterministic for a seed."""
+def group_codes(rows: Sequence[dict]) -> np.ndarray:
+    """Dense int code per row from its manifest ``group`` (near-duplicate cluster); a row without one is its own group."""
+    codes: dict = {}
+    return np.array([codes.setdefault(r.get("group", ("row", i)), len(codes)) for i, r in enumerate(rows)], dtype=np.int64)
+
+
+def bootstrap_counts(
+    n: int, n_boot: int = N_BOOT, seed: int = SEED, chunk: int = 100, groups: np.ndarray | None = None
+) -> Iterable[np.ndarray]:
+    """Yield (b, n) row-weight matrices of resamples with replacement, deterministic for a seed.
+    With ``groups`` (dense codes per row) whole groups are resampled, so near-duplicate reposts move together."""
     rng = np.random.default_rng(seed)
+    g = np.arange(n) if groups is None else np.asarray(groups)
+    m = int(g.max()) + 1 if n else 0
     done = 0
     while done < n_boot:
         b = min(chunk, n_boot - done)
-        idx = rng.integers(0, n, size=(b, n)) + (np.arange(b) * n)[:, None]
-        yield np.bincount(idx.ravel(), minlength=b * n).reshape(b, n).astype(float)
+        idx = rng.integers(0, m, size=(b, m)) + (np.arange(b) * m)[:, None]
+        counts = np.bincount(idx.ravel(), minlength=b * m).reshape(b, m).astype(float)
+        yield counts[:, g]
         done += b
 
 
@@ -240,11 +252,13 @@ def bootstrap_ci(
     n_boot: int = N_BOOT,
     seed: int = SEED,
     level: float = 0.95,
+    groups: np.ndarray | None = None,
 ) -> tuple[float, float]:
-    """Percentile CI of ``stat`` over image resamples. ``stat`` maps a (b, n) weight matrix to (b,) values."""
+    """Percentile CI of ``stat`` over resamples of images, or of whole groups when ``groups`` is given.
+    ``stat`` maps a (b, n) weight matrix to (b,) values."""
     if n == 0 or n_boot <= 0:
         return (float("nan"), float("nan"))
-    vals = np.concatenate([stat(W) for W in bootstrap_counts(n, n_boot, seed)])
+    vals = np.concatenate([stat(W) for W in bootstrap_counts(n, n_boot, seed, groups=groups)])
     vals = vals[~np.isnan(vals)]
     if not len(vals):
         return (float("nan"), float("nan"))
@@ -398,10 +412,12 @@ def score(
     head = metrics(P, T, ks, min_pos)
     counts["n_ap_labels"] = head.pop("n_ap_labels")
     kci = 5 if 5 in ks else ks[0]
+    groups = group_codes(rows)
     ci = {
-        f"recall@{kci}": bootstrap_ci(mean_stat(recall_at_k(P, T, kci, per_image=True)), n, n_boot, seed),
-        "mAP": bootstrap_ci(map_stat(P, T, min_pos), n, n_boot, seed),
+        f"recall@{kci}": bootstrap_ci(mean_stat(recall_at_k(P, T, kci, per_image=True)), n, n_boot, seed, groups=groups),
+        "mAP": bootstrap_ci(map_stat(P, T, min_pos), n, n_boot, seed, groups=groups),
     }
+    counts["n_groups"] = int(groups.max()) + 1 if n else 0
     control = permuted_control(P, T, list(vocab), ks, n_perm, seed, min_pos) if n_perm > 0 else {}
 
     gold_block = None
@@ -465,6 +481,7 @@ def compare(
     PB, _, cb = align(vocab, rows, preds_b, gold)
     n = len(rows)
     ones = np.ones((1, n))
+    groups = group_codes(rows)
     stats = {
         f"recall@{k}": (
             mean_stat(recall_at_k(PA, T, k, per_image=True)),
@@ -478,11 +495,11 @@ def compare(
         "n_images": n,
         "n_missing_pred": {"a": ca["n_missing_pred"], "b": cb["n_missing_pred"]},
         "metrics": {},
-        "config": {"k": k, "min_pos": min_pos, "n_boot": n_boot, "seed": seed},
+        "config": {"k": k, "min_pos": min_pos, "n_boot": n_boot, "seed": seed, "bootstrap_unit": "group"},
     }
     for name, (sa, sb) in stats.items():
         a, b = float(sa(ones)[0]), float(sb(ones)[0])
-        lo, hi = bootstrap_ci(lambda W, sa=sa, sb=sb: sb(W) - sa(W), n, n_boot, seed)
+        lo, hi = bootstrap_ci(lambda W, sa=sa, sb=sb: sb(W) - sa(W), n, n_boot, seed, groups=groups)
         out["metrics"][name] = {"a": a, "b": b, "delta": b - a, "ci95": [lo, hi]}
     return _clean_float(out)
 
