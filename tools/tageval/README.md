@@ -13,7 +13,7 @@ rows a person judged for every predicted tag.
 | step | script | output |
 |---|---|---|
 | dataset | `build.py` | `vocab.json`, `manifest.jsonl` (train/val/test, near-duplicate groups kept in one split) |
-| comments | `comments.py` | `comment_intel.jsonl` (evidence-linked comment tag candidates and flags, kept separate from poster tags) |
+| comments | `comments.py` | `comment_intel.jsonl` (evidence-linked comment tag candidates and flags, per manifest image or per iFunny post via `--comments-export`) |
 | features | `export_features.py` | `features.npz` (ids, L2-normalized fp16 vectors, split), `tags.json` (no paths) |
 | baselines | `taggers.py {zeroshot,knn,hybrid,head}` | predictions JSONL |
 | head | `train_head.py` (CPU) or `colab_train_head.py` (GPU) | `head.pt`, `head.json`, predictions |
@@ -25,8 +25,10 @@ a meme means, so they are context for text-aware taggers and training. A tagger 
 image-only tagger; report it separately. Comments are raw user text and can name people (some hold @handles), so
 `tags.json` leaves them out; `export_features.py --comments-out` writes them to a separate local file.
 `comments.py` sanitizes comments (strips URLs, emails, `@handles`, phones, repeated boilerplate, short reactions),
-fits prose frequencies and within-meme burstiness on `train` rows only, and writes evidence-linked candidates to a
-separate `comment_intel.jsonl` without mutating poster tags or emitting raw text unless `--include-context` is passed.
+fits prose frequencies, train-observed source aliases, and within-meme burstiness on `train` rows only, and writes
+evidence-linked candidates to a separate `comment_intel.jsonl` without mutating poster tags or emitting raw text unless
+`--include-context` is passed. For direct per-post synthesis from a collector export (including replies), pass
+`--comments-export export/comments.jsonl --vocab vocab.json --out post_intel.jsonl`.
 
 Tag filters live in `tag_filters.json`: `meta` (feature-bait and site words) are removed from the label space;
 `nsfw` tags stay but flag the row; `drop` removes junk.

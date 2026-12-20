@@ -184,7 +184,23 @@ def fit(
     top_stop = frozenset(w for w, _ in word_df.most_common(top_stop_n))
     denom = max(total_cmts, 1)
 
-    # Pass 2: build clean surface index from vocab.json using train-only prose DF.
+    # Collect train-observed raw tag forms when manifest rows carry `raw_tags`. Because build.py aggregates
+    # `vocab.json` surfaces across all splits before splitting, non-canonical aliases must appear in train
+    # `raw_tags` (when present) so test-only source aliases cannot leak into surface matching.
+    train_raw_norms: set[str] = set()
+    has_train_raw_tags = False
+    for row in rows:
+        if row.get("split") != train_split:
+            continue
+        rtags = row.get("raw_tags")
+        if rtags:
+            has_train_raw_tags = True
+            for rt in rtags:
+                nt = " ".join(_tokenize_clean(str(rt)))
+                if nt:
+                    train_raw_norms.add(nt)
+
+    # Pass 2: build clean surface index from vocab.json using train-only prose DF and train-only aliases.
     surf_by_n: dict[int, dict[str, str]] = {}
     category: dict[str, str] = {}
     for entry in vocab.get("labels") or ():
@@ -192,6 +208,7 @@ def fit(
         cat = str(entry.get("category", "topic"))
         category[lab] = cat
         surfaces = set(entry.get("surfaces") or ()) | {lab}
+        lab_norm = " ".join(_tokenize_clean(lab))
         for s in sorted(surfaces):
             raw_words = s.split()
             toks = _tokenize_clean(s)
@@ -201,6 +218,8 @@ def fit(
             if len(toks) < len(raw_words):
                 continue
             norm = " ".join(toks)
+            if has_train_raw_tags and norm != lab_norm and norm not in train_raw_norms:
+                continue
             if len(toks) == 1:
                 if len(norm) < 4:
                     continue
@@ -453,9 +472,51 @@ def _load_jsonl(path: Path) -> list[dict[str, Any]]:
         return [json.loads(line) for line in fh if line.strip()]
 
 
+def load_comments_by_post(path: str | Path) -> list[dict[str, Any]]:
+    """Read a collector ``export/comments.jsonl`` and group comments under each post (``content_id``).
+
+    Preserves first-seen post order and file order of comments inside each post (replies included).
+    Skips records with missing ``content_id`` or blank text. Each row uses ``id = "ifunny:<content_id>"``,
+    ``split`` from the first non-empty split among the post's lines (else ``""``), ``group = None``, ``tags = []``.
+    """
+    rows: list[dict[str, Any]] = []
+    by_post: dict[str, dict[str, Any]] = {}
+    with Path(path).open(encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            entry = json.loads(line)
+            content_id = str(entry.get("content_id") or "").strip()
+            text = str(entry.get("text") or "").strip()
+            if not content_id or not text:
+                continue
+            row = by_post.get(content_id)
+            if row is None:
+                row = {
+                    "id": f"ifunny:{content_id}",
+                    "split": "",
+                    "group": None,
+                    "tags": [],
+                    "comments": [],
+                }
+                by_post[content_id] = row
+                rows.append(row)
+            split = str(entry.get("split") or "").strip()
+            if not row["split"] and split:
+                row["split"] = split
+            row["comments"].append({
+                "text": text,
+                "smiles": _comment_smiles(entry),
+                "reply": bool(entry.get("is_reply") or entry.get("reply")),
+            })
+    return rows
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--data", required=True, help="build.py output dir containing manifest.jsonl and vocab.json")
+    ap.add_argument("--data", help="build.py output dir containing manifest.jsonl and vocab.json")
+    ap.add_argument("--comments-export", help="collector export/comments.jsonl path (per-post mode)")
+    ap.add_argument("--vocab", help="vocab.json path (required with --comments-export)")
     ap.add_argument("--out", required=True, help="output comment_intel.jsonl path (separate from manifest.jsonl)")
     ap.add_argument("--min-comments", type=int, default=2, help="minimum distinct clean comments per extracted tag")
     ap.add_argument("--topic-min-lift", type=float, default=30.0,
@@ -465,9 +526,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--all-rows", action="store_true", help="emit rows even when they have no comments")
     args = ap.parse_args(argv)
 
-    data_dir = Path(args.data)
-    rows = _load_jsonl(data_dir / "manifest.jsonl")
-    vocab = json.loads((data_dir / "vocab.json").read_text(encoding="utf-8"))
+    mode: str | None = None
+    if args.comments_export:
+        if not args.vocab:
+            ap.error("--vocab is required with --comments-export")
+        rows = load_comments_by_post(Path(args.comments_export))
+        vocab = json.loads(Path(args.vocab).read_text(encoding="utf-8"))
+        mode = "posts"
+    else:
+        if not args.data:
+            ap.error("--data is required unless --comments-export is given")
+        data_dir = Path(args.data)
+        rows = _load_jsonl(data_dir / "manifest.jsonl")
+        vocab = json.loads((data_dir / "vocab.json").read_text(encoding="utf-8"))
+
     records, stats = extract_dataset(
         rows, vocab,
         include_context=args.include_context,
@@ -475,6 +547,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         min_comments=args.min_comments,
         topic_min_lift=args.topic_min_lift,
     )
+    if mode:
+        stats["mode"] = mode
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w", encoding="utf-8") as fh:

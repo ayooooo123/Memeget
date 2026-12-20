@@ -178,3 +178,107 @@ def test_cli_writes_separate_artifact_without_touching_manifest(tmp_path):
     assert [t["label"] for t in out_rows[0]["tags"]] == ["cyberpunk 2077"]
     assert out_rows[0]["tags"][0]["evidence"] == [0, 1]
     assert "context" not in out_rows[0]
+
+
+def test_fit_drops_test_only_vocab_aliases_when_train_raw_tags_present():
+    # "test_only_alias" is in vocab.json surfaces (from test split) but never appears in train raw_tags,
+    # whereas "cp2077" DOES appear in train raw_tags.
+    vocab = {
+        "format": "memeget-tag-vocab",
+        "version": 1,
+        "labels": [
+            {"label": "cyberpunk 2077", "category": "work",
+             "surfaces": ["cyberpunk 2077", "cp2077", "test_only_alias"]},
+        ],
+    }
+    train_rows = [
+        {"id": "ifunny:t0", "split": "train", "group": 0, "tags": ["cyberpunk 2077"],
+         "raw_tags": ["cp2077"], "comments": [_cmt("cp2077 looks cool today")]},
+    ]
+    test_rows = [
+        {"id": "ifunny:e0", "split": "test", "group": 1, "tags": ["cyberpunk 2077"],
+         "raw_tags": ["test_only_alias"],
+         "comments": [
+             _cmt("this test_only_alias meme is wild"),
+             _cmt("another test_only_alias sighting here"),
+         ]},
+        {"id": "ifunny:e1", "split": "test", "group": 2, "tags": ["cyberpunk 2077"],
+         "raw_tags": ["cp2077"],
+         "comments": [
+             _cmt("playing cp2077 all weekend long"),
+             _cmt("cp2077 patches fixed almost everything"),
+         ]},
+    ]
+    model = comments.fit(train_rows + test_rows, vocab)
+    assert "test only alias" not in model.surf_by_n.get(3, {})
+    assert "cp2077" in model.surf_by_n.get(1, {})
+    assert comments.extract_row(test_rows[0], model)["tags"] == []
+    assert [t["label"] for t in comments.extract_row(test_rows[1], model)["tags"]] == ["cyberpunk 2077"]
+
+
+def test_load_comments_by_post_groups_in_order_with_replies_and_split(tmp_path):
+    export_path = tmp_path / "comments.jsonl"
+    lines = [
+        {"id": "c1", "content_id": "postA", "text": "top comment one", "smiles": 12, "is_reply": False, "split": ""},
+        {"id": "c2", "content_id": "postB", "text": "   ", "smiles": 99, "is_reply": False, "split": "test"},
+        {"id": "c3", "content_id": "postB", "text": "post B top comment", "smiles": 5, "is_reply": False, "split": "test"},
+        {"id": "r1", "content_id": "postA", "text": "reply on post A", "smiles": 7, "is_reply": True, "split": "train"},
+        {"id": "c4", "content_id": "", "text": "missing content id", "smiles": 3, "is_reply": False, "split": "train"},
+    ]
+    export_path.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+    rows = comments.load_comments_by_post(export_path)
+    assert [r["id"] for r in rows] == ["ifunny:postA", "ifunny:postB"]
+    assert rows[0]["split"] == "train" and rows[0]["group"] is None and rows[0]["tags"] == []
+    assert rows[0]["comments"] == [
+        {"text": "top comment one", "smiles": 12, "reply": False},
+        {"text": "reply on post A", "smiles": 7, "reply": True},
+    ]
+    assert rows[1]["split"] == "test"
+    assert rows[1]["comments"] == [{"text": "post B top comment", "smiles": 5, "reply": False}]
+
+
+def test_per_post_train_only_fit_and_cli_with_replies(tmp_path, capsys):
+    import pytest
+
+    vocab_path = tmp_path / "vocab.json"
+    vocab_path.write_text(json.dumps(_vocab()), encoding="utf-8")
+    export_path = tmp_path / "comments.jsonl"
+    export_lines = [
+        # Train post with ordinary text (no "gamefreak")
+        *[{"id": f"tr{i}", "content_id": f"pTr{i}", "text": f"ordinary train discussion number {i}",
+           "smiles": 1, "is_reply": False, "split": "train"} for i in range(10)],
+        # Post 1 (test): top-level + reply both mention Cyberpunk 2077 / CP2077 -> reply contributes to tag!
+        {"id": "c1", "content_id": "POST_1", "text": "Cyberpunk 2077 looks awesome now",
+         "smiles": 15, "is_reply": False, "split": "test"},
+        {"id": "r1", "content_id": "POST_1", "text": "yeah CP2077 really turned it around @secret_user",
+         "smiles": 9, "is_reply": True, "split": "test"},
+        # Post 2..7 (test): "gamefreak" appears ONLY in test posts -> must not leak into train lift
+        *[{"id": f"te{i}a", "content_id": f"POST_GF_{i}", "text": "gamefreak really dropped the ball",
+           "smiles": 4, "is_reply": False, "split": "test"} for i in range(6)],
+        *[{"id": f"te{i}b", "content_id": f"POST_GF_{i}", "text": "classic gamefreak frame rate issue",
+           "smiles": 3, "is_reply": True, "split": "test"} for i in range(6)],
+    ]
+    export_path.write_text("\n".join(json.dumps(x) for x in export_lines) + "\n", encoding="utf-8")
+
+    # Missing --vocab exits 2.
+    out_path = tmp_path / "post_intel.jsonl"
+    with pytest.raises(SystemExit) as exc:
+        comments.main(["--comments-export", str(export_path), "--out", str(out_path)])
+    assert exc.value.code == 2
+
+    rc = comments.main(["--comments-export", str(export_path), "--vocab", str(vocab_path), "--out", str(out_path)])
+    assert rc == 0
+    stats = json.loads(capsys.readouterr().out)
+    assert stats["mode"] == "posts"
+    assert stats["include_context"] is False
+
+    out_rows = {r["id"]: r for r in (json.loads(l) for l in out_path.read_text(encoding="utf-8").splitlines())}
+    assert "ifunny:POST_1" in out_rows
+    p1 = out_rows["ifunny:POST_1"]
+    assert [t["label"] for t in p1["tags"]] == ["cyberpunk 2077"]
+    assert p1["tags"][0]["evidence"] == [0, 1]
+    assert "context" not in p1
+    assert "secret_user" not in json.dumps(p1)
+    # Test-only bursty topic ("gamefreak") must not fire on test posts (no test leakage).
+    assert out_rows["ifunny:POST_GF_0"]["tags"] == []
