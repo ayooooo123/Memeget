@@ -158,6 +158,98 @@ def cmd_routes(args) -> int:
     return 0
 
 
+def _crawl_comments(store: Store, args, log) -> dict:
+    """Automatic comment grab after a clean crawl; never raises policy/throttle faults."""
+    query = (
+        "SELECT id FROM memes WHERE comment_count > 0"
+        " AND NOT EXISTS (SELECT 1 FROM comments c WHERE c.content_id = memes.id)"
+        " AND NOT EXISTS (SELECT 1 FROM comment_checks k WHERE k.content_id = memes.id)"
+        " ORDER BY comment_count DESC"
+    )
+    params: list = []
+    if int(args.comments_limit) > 0:
+        query += " LIMIT ?"
+        params.append(int(args.comments_limit))
+    ids = [row["id"] for row in store._conn().execute(query, params).fetchall()]
+    robots = "not read" if args.ignore_robots else "allowed"
+    fetched = 0
+    replies_fetched = 0
+    stored = 0
+    tried = 0
+    settled = 0
+    errors: list[str] = []
+
+    def summary(robots_status: str, *more_errors: str, **extra) -> dict:
+        return {
+            "memes": len(ids),
+            "tried": tried,
+            "failed": len(errors),
+            "comments_fetched": fetched,
+            "replies_fetched": replies_fetched,
+            "comments_new": stored,
+            "settled": settled,
+            "errors": errors[:20] + list(more_errors),
+            "robots": robots_status,
+            **extra,
+        }
+
+    if not ids:
+        return summary(robots)
+
+    cclient = HttpClient(
+        base=args.comments_api_base,
+        user_agent=comments_mod.APP_USER_AGENT,
+        requests_per_second=args.rate,
+        workers=1,
+        timeout=args.timeout,
+        retries=args.retries,
+        respect_robots=not args.ignore_robots,
+        extra_headers=comments_mod.app_headers(),
+        logger=log,
+    )
+    try:
+        for meme_id, items, error in comments_mod.fetch_comments(
+            ids,
+            cclient,
+            source="app",
+            limit=50,
+            pages=1,
+            top=20,
+            sample=20,
+            seed=args.seed,
+            replies=True,
+            reply_pages=0,
+            log=log,
+        ):
+            tried += 1
+            if error:
+                errors.append(f"{meme_id}: {error}")
+                if error.startswith("NotFound:"):
+                    store.mark_comment_check(meme_id, "missing")
+                    settled += 1
+                continue
+            fetched += len(items)
+            replies_fetched += sum(1 for item in items if item.get("is_reply"))
+            if not items:
+                store.mark_comment_check(meme_id, "empty")
+                settled += 1
+                continue
+            stored += comments_mod.store_comments(store, meme_id, items)
+    except RobotsDisallowed as err:
+        return summary(
+            "blocked",
+            f"robots: {err}",
+            hint="pass --ignore-robots to override the rule, or --comments-api-base to change host",
+        )
+    except (comments_mod.CommentsUnavailable, Unauthorized) as err:
+        return summary("unknown", str(err))
+    except RunStopped as err:
+        return summary(robots, stopped=str(err))
+    finally:
+        cclient.close()
+    return summary(robots)
+
+
 def cmd_crawl(args) -> int:
     log = _log(args.verbose)
     store = _store(args)
@@ -176,11 +268,16 @@ def cmd_crawl(args) -> int:
         report = crawl_mod.crawl(store, client, routes, delay=args.delay, log=log, resume=args.resume)
     finally:
         client.close()
+    comments_summary = None
+    if not report.stop_reason and not args.no_comments:
+        comments_summary = _crawl_comments(store, args, log)
     payload = {
         "report": report.as_dict(),
         "transport": client.stats_dict(),
         "store": search_mod.overview(store),
     }
+    if comments_summary is not None:
+        payload["comments"] = comments_summary
     _emit(payload)
     return 1 if report.stop_reason else 0
 
@@ -221,15 +318,100 @@ def cmd_import(args) -> int:
     return 0 if not result["errors"] else 1
 
 
+def _parse_id_args(args) -> list[str] | None:
+    if not (args.ids or args.ids_file):
+        return None
+    raw = args.ids
+    if args.ids_file:
+        with open(args.ids_file, encoding="utf-8") as fh:
+            raw = ",".join(item for item in (line.strip() for line in fh) if item)
+    return [i for i in raw.split(",") if i]
+
+
+def _cmd_comments_replies(args, store: Store, log) -> int:
+    content_ids = _parse_id_args(args)
+    parent_rows = store.pending_reply_parents(content_ids=content_ids, limit=int(args.limit))
+    parents = [(row["content_id"], row["id"]) for row in parent_rows]
+    client = HttpClient(
+        base=args.api_base,
+        user_agent=comments_mod.APP_USER_AGENT,
+        requests_per_second=args.rate,
+        rate_min=getattr(args, "rate_min", 0.0),
+        workers=1,
+        timeout=args.timeout,
+        retries=args.retries,
+        respect_robots=not args.ignore_robots,
+        extra_headers=comments_mod.app_headers(),
+        logger=log,
+    )
+    log(f"replies: {len(parents)} parent comments")
+    replies_fetched = 0
+    stored = 0
+    tried = 0
+    settled = 0
+    errors: list[str] = []
+
+    def result(robots: str, *more_errors: str, **extra) -> dict:
+        return {
+            "mode": "replies",
+            "parents": len(parents),
+            "tried": tried,
+            "failed": len(errors),
+            "replies_fetched": replies_fetched,
+            "comments_new": stored,
+            "settled": settled,
+            "errors": errors[:20] + list(more_errors),
+            "source": args.source,
+            "robots": robots,
+            **extra,
+        }
+
+    robots = "not read" if args.ignore_robots else "allowed"
+    try:
+        for content_id, comment_id, items, error in comments_mod.fetch_replies(
+            parents,
+            client,
+            limit=args.page_size,
+            pages=args.reply_pages,
+            log=log,
+        ):
+            tried += 1
+            if error:
+                errors.append(f"{content_id}/{comment_id}: {error}")
+                if error.startswith("NotFound:"):
+                    store.mark_reply_check(comment_id, "missing")
+                    settled += 1
+                continue
+            replies_fetched += len(items)
+            if not items:
+                store.mark_reply_check(comment_id, "empty")
+                settled += 1
+                continue
+            stored += comments_mod.store_comments(store, content_id, items)
+            store.mark_reply_check(comment_id, "fetched")
+    except RobotsDisallowed as err:
+        _emit(result("blocked", f"robots: {err}",
+                     hint="pass --ignore-robots to override the rule, or --api-base to change host"))
+        return 1
+    except comments_mod.CommentsUnavailable as err:
+        _emit(result("unknown", str(err)))
+        return 2
+    except RunStopped as err:
+        _emit(result(robots, stopped=str(err)))
+        return 3
+    finally:
+        client.close()
+    _emit(result(robots))
+    return 0 if not errors else 1
+
+
 def cmd_comments(args) -> int:
     log = _log(args.verbose)
     store = _store(args)
-    if args.ids or args.ids_file:
-        raw = args.ids
-        if args.ids_file:
-            with open(args.ids_file, encoding="utf-8") as fh:
-                raw = ",".join(raw_items for raw_items in (line.strip() for line in fh) if raw_items)
-        ids = [i for i in raw.split(",") if i]
+    if args.replies_only:
+        return _cmd_comments_replies(args, store, log)
+    ids = _parse_id_args(args)
+    if ids is not None:
         if args.skip_done:
             done = {row[0] for row in store._conn().execute("SELECT DISTINCT content_id FROM comments")}
             done |= store.comment_checked_ids()
@@ -262,6 +444,7 @@ def cmd_comments(args) -> int:
     )
     log(f"comments: {len(ids)} memes")
     fetched = 0
+    replies_fetched = 0
     stored = 0
     tried = 0
     settled = 0
@@ -274,6 +457,7 @@ def cmd_comments(args) -> int:
             "tried": tried,
             "failed": len(errors),
             "comments_fetched": fetched,
+            "replies_fetched": replies_fetched,
             "comments_new": stored,
             "settled": settled,
             "errors": errors[:20] + list(more_errors),
@@ -296,6 +480,8 @@ def cmd_comments(args) -> int:
             top=args.top,
             sample=args.sample,
             seed=args.seed,
+            replies=not args.no_replies,
+            reply_pages=args.reply_pages,
             log=log,
         ):
             tried += 1
@@ -307,6 +493,7 @@ def cmd_comments(args) -> int:
                     settled += 1
                 continue
             fetched += len(items)
+            replies_fetched += sum(1 for item in items if item.get("is_reply"))
             if not items:
                 # The route served the page and it held no comments. A retry
                 # would read the same empty page, so the id is settled.
@@ -324,6 +511,8 @@ def cmd_comments(args) -> int:
     except RunStopped as err:
         _emit(result(robots, stopped=str(err)))
         return 3
+    finally:
+        client.close()
     _emit(result(robots))
     return 0 if not errors else 1
 
@@ -550,6 +739,14 @@ def build_parser() -> argparse.ArgumentParser:
     add_transport(p_crawl)
     p_crawl.add_argument("--delay", type=float, default=0.0, help="extra sleep between pages")
     p_crawl.add_argument("--resume", action="store_true", help="skip pages already in the store")
+    p_crawl.add_argument("--no-comments", action="store_true",
+                         help="skip the automatic comment grab after a clean crawl")
+    p_crawl.add_argument("--ignore-robots", action="store_true",
+                         help="go past a Disallow rule of the comment host during automatic comment grab")
+    p_crawl.add_argument("--comments-limit", type=int, default=0,
+                         help="max pending memes to grab comments for after crawl (0 = all)")
+    p_crawl.add_argument("--comments-api-base", default=comments_mod.DEFAULT_API_BASE,
+                         help="origin for the automatic comment grab")
     p_crawl.set_defaults(func=cmd_crawl)
 
     p_pages = sub.add_parser("import-pages", help="read saved HTML pages into the store")
@@ -569,11 +766,18 @@ def build_parser() -> argparse.ArgumentParser:
     add_transport(p_comments)
     p_comments.add_argument("--ids", default="", help="comma list; empty selects the most-commented memes")
     p_comments.add_argument("--ids-file", default="", help="one id per line; shards a run across processes")
-    p_comments.add_argument("--limit", type=int, default=200, help="how many memes to select")
+    p_comments.add_argument("--limit", type=int, default=200,
+                            help="max memes, or max parent comments with --replies-only (0 = all in replies-only mode)")
     p_comments.add_argument("--skip-done", action="store_true",
                             help="leave out memes that already have comment rows, so a run resumes")
     p_comments.add_argument("--page-size", type=int, default=50, help="10 to 50; 94 was the most one page returned")
     p_comments.add_argument("--pages", type=int, default=1, help="pages per meme, highest smiles first")
+    p_comments.add_argument("--no-replies", action="store_true",
+                            help="do not fetch reply threads for selected top-level comments")
+    p_comments.add_argument("--reply-pages", type=int, default=0,
+                            help="max reply pages per thread (0 = all pages)")
+    p_comments.add_argument("--replies-only", action="store_true",
+                            help="backfill reply threads for stored top-level comments not yet in reply_checks")
     p_comments.add_argument("--source", choices=["app", "token"], default="app",
                             help="app: the Android app's route, no key (its host says Disallow: /); token: Bearer")
     p_comments.add_argument("--top", type=int, default=20, help="keep this many most-smiled comments")

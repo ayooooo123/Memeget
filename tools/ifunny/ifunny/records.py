@@ -169,17 +169,19 @@ def comment_record(item: dict, *, content_id: str, parent_id: str = "", collecte
     if not comment_id:
         return None
     text = _text(item.get("text")) or _text(item.get("body"))
+    resolved_parent = _text(item.get("parent_id")) or _text(item.get("parent_comm_id")) or parent_id
     return {
         "schema": COMMENT_SCHEMA,
         "id": comment_id,
         "content_id": _text(item.get("content_id")) or content_id,
-        "parent_id": _text(item.get("parent_id")) or parent_id,
+        "parent_id": resolved_parent,
         "text": text,
         "nick": _text(item.get("nick")) or _text((item.get("user") or {}).get("nick") if isinstance(item.get("user"), dict) else ""),
         "user_id": _text(item.get("user_id")) or _text((item.get("user") or {}).get("id") if isinstance(item.get("user"), dict) else ""),
         "smiles": _int(item.get("smiles")) or _int(_num(item, "smiles")),
         "created": _int(item.get("date")) or _int(item.get("created")),
-        "is_reply": bool(parent_id or item.get("parent_id") or item.get("is_reply")),
+        "is_reply": bool(resolved_parent or item.get("is_reply")),
+        "reply_count": _int(_num(item, "replies")),
         "collector": COLLECTOR,
         "collected_at": collected_at or utc_now_iso(),
     }

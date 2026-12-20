@@ -141,6 +141,32 @@ class CommentRecordTest(unittest.TestCase):
         record = records.comment_record({"id": "c2", "text": "yes"}, content_id="m1", parent_id="c1")
         self.assertTrue(record["is_reply"])
         self.assertEqual(record["parent_id"], "c1")
+        self.assertEqual(record["reply_count"], 0)
+
+    def test_parent_comm_id_and_reply_count(self) -> None:
+        top = records.comment_record(
+            {"id": "c1", "text": "sauce?", "num": {"smiles": 12, "replies": 4}, "is_reply": False},
+            content_id="m1",
+        )
+        self.assertFalse(top["is_reply"])
+        self.assertEqual(top["parent_id"], "")
+        self.assertEqual(top["reply_count"], 4)
+
+        reply = records.comment_record(
+            {"id": "c2", "text": "JoJo", "parent_comm_id": "c1", "num": {"smiles": 7, "replies": 1}},
+            content_id="m1",
+        )
+        self.assertTrue(reply["is_reply"])
+        self.assertEqual(reply["parent_id"], "c1")
+        self.assertEqual(reply["reply_count"], 1)
+
+        # Explicit parent_id takes precedence over parent_comm_id.
+        explicit = records.comment_record(
+            {"id": "c3", "text": "nested", "parent_id": "p_explicit", "parent_comm_id": "p_comm"},
+            content_id="m1",
+        )
+        self.assertEqual(explicit["parent_id"], "p_explicit")
+        self.assertTrue(explicit["is_reply"])
 
     def test_no_id_is_dropped(self) -> None:
         self.assertIsNone(records.comment_record({"text": "orphan"}, content_id="m1"))

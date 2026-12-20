@@ -111,6 +111,32 @@ def comment_page(body, *, content_id: str) -> tuple[list[dict], str, bool]:
     return records, str(cursors.get("next") or ""), bool(paging.get("hasNext"))
 
 
+def reply_page(body, *, content_id: str, parent_id: str = "") -> tuple[list[dict], str, bool]:
+    """Read one page of the app's reply-thread response.
+
+    The shape is `{data: {replies: {items: [...], paging: {cursors: {next},
+    hasNext: bool}}}}`. Returns `(records, next_cursor, has_more)`. A body with
+    no replies object is an error, not an empty page.
+    """
+    page = None
+    if isinstance(body, dict):
+        data = body.get("data")
+        if isinstance(data, dict) and isinstance(data.get("replies"), dict):
+            page = data["replies"]
+    if page is None:
+        raise CommentsUnavailable(
+            f"reply body for {content_id}/{parent_id} is not the app shape: keys {sorted(body or {})[:8]}"
+        )
+    records = squeeze_comments(
+        {"data": {"comments": page.get("items") or []}},
+        content_id=content_id,
+        parent_id=parent_id,
+    )
+    paging = page.get("paging") or {}
+    cursors = paging.get("cursors") or {}
+    return records, str(cursors.get("next") or ""), bool(paging.get("hasNext"))
+
+
 def _labels_for(comment: dict) -> list[dict]:
     return reactions.score_text(comment.get("text", ""))
 
@@ -153,6 +179,72 @@ def squeeze_comments(body, *, content_id: str, parent_id: str = "") -> list[dict
     return out
 
 
+def _empty_stop(count: int) -> RunStopped:
+    return RunStopped(
+        f"{count} requests in a row answered with an empty body: the comment route "
+        "is not serving, most likely a throttle. Stored rows are kept; resume later with "
+        "--skip-done"
+    )
+
+
+def _fetch_reply_thread(
+    content_id: str,
+    comment_id: str,
+    client: HttpClient,
+    *,
+    limit: int = 50,
+    pages: int = 0,
+    empty_in_a_row: int = 0,
+    log=lambda _m: None,
+) -> tuple[list[dict], str, int, RunStopped | None, Exception | None]:
+    """Fetch reply pages for one parent comment.
+
+    `pages == 0` follows `hasNext` until the thread ends; `pages > 0` caps at
+    that many pages. Returns `(records, error, empty_in_a_row, stop, stop_from)`.
+    Policy and identity faults (`RobotsDisallowed`, `Unauthorized`, `RunStopped`)
+    propagate immediately.
+    """
+    found: list[dict] = []
+    error = ""
+    stop: RunStopped | None = None
+    stop_from: Exception | None = None
+    cursor = ""
+    page_no = 0
+    max_pages = max(0, int(pages))
+    while max_pages == 0 or page_no < max_pages:
+        path = f"/v4/content/{content_id}/comments/{comment_id}/replies?limit={int(limit)}"
+        if cursor:
+            path += f"&next={urllib.parse.quote(cursor, safe='')}"
+        try:
+            body = client.get_json(path)
+        except NotFound as err:
+            error = f"{type(err).__name__}: {err}"
+            break
+        except (RobotsDisallowed, Unauthorized, RunStopped):
+            raise
+        except EmptyBody as err:
+            empty_in_a_row += 1
+            error = f"{type(err).__name__}: {err}"
+            if empty_in_a_row >= EMPTY_BODIES_BEFORE_STOP:
+                stop, stop_from = _empty_stop(empty_in_a_row), err
+            break
+        except TransportError as err:
+            error = f"{type(err).__name__}: {err}"
+            break
+        empty_in_a_row = 0
+        try:
+            records, cursor, has_more = reply_page(body, content_id=content_id, parent_id=comment_id)
+        except CommentsUnavailable as err:
+            error = str(err)
+            break
+        found.extend(records)
+        page_no += 1
+        if not has_more or not cursor or not records:
+            break
+        log(f"replies: {content_id}/{comment_id} page {page_no + 1}")
+    return found, error, empty_in_a_row, stop, stop_from
+
+
 def fetch_comments(
     meme_ids: list[str],
     client: HttpClient,
@@ -164,14 +256,17 @@ def fetch_comments(
     top: int = 20,
     sample: int = 20,
     seed: int = 0,
+    replies: bool = True,
+    reply_pages: int = 0,
     log=lambda _m: None,
 ) -> Iterator[tuple[str, list[dict], str]]:
     """Yield `(meme_id, comments, error)` for each id. Never raises per id.
 
     `source="app"` needs no key: it reads `pages` pages of `limit` comments,
-    highest smiles first, then keeps `top` of them plus `sample` from the rest.
-    `source="token"` keeps the `Bearer` route, one page. Any other source is an
-    error.
+    highest smiles first, keeps `top` of them plus `sample` from the rest, and
+    when `replies` is true appends the reply threads of any selected top-level
+    comment whose `reply_count > 0`. `source="token"` keeps the `Bearer` route,
+    one page, with no reply fetch. Any other source is an error.
 
     Every request goes through the caller's `HttpClient`, so the route gets the
     same robots gate, token bucket, 429/503 backoff and 401 stop as the rest of
@@ -213,11 +308,7 @@ def fetch_comments(
                     # The failure of this request is yielded to the caller
                     # before the run stops: a count that leaves out the request
                     # that stopped the run is one short.
-                    stop, stop_from = RunStopped(
-                        f"{empty_in_a_row} requests in a row answered with an empty body: the comment route "
-                        "is not serving, most likely a throttle. Stored rows are kept; resume later with "
-                        "--skip-done"
-                    ), err
+                    stop, stop_from = _empty_stop(empty_in_a_row), err
                 break
             except TransportError as err:
                 error = f"{type(err).__name__}: {err}"
@@ -241,7 +332,57 @@ def fetch_comments(
         if error:
             yield meme_id, [], error
         else:
-            yield meme_id, select_comments(found, top=top, sample=sample, seed=seed), ""
+            selected = select_comments(found, top=top, sample=sample, seed=seed)
+            gathered = list(selected)
+            if source == "app" and replies:
+                for parent in selected:
+                    if _int(parent.get("reply_count")) <= 0:
+                        continue
+                    thread, thread_err, empty_in_a_row, stop, stop_from = _fetch_reply_thread(
+                        meme_id,
+                        parent["id"],
+                        client,
+                        limit=limit,
+                        pages=reply_pages,
+                        empty_in_a_row=empty_in_a_row,
+                        log=log,
+                    )
+                    if thread:
+                        gathered.extend(thread)
+                    if thread_err:
+                        log(f"replies: {meme_id}/{parent['id']} skipped: {thread_err}")
+                    if stop is not None:
+                        break
+            yield meme_id, gathered, ""
+        if stop is not None:
+            raise stop from stop_from
+
+
+def fetch_replies(
+    parents: list[tuple[str, str]],
+    client: HttpClient,
+    *,
+    limit: int = 50,
+    pages: int = 0,
+    log=lambda _m: None,
+) -> Iterator[tuple[str, str, list[dict], str]]:
+    """Yield `(content_id, comment_id, replies, error)` for each parent pair.
+
+    Never raises per parent except on policy/identity faults or the empty-body
+    throttle stop (yielding the failing parent before raising `RunStopped`).
+    """
+    empty_in_a_row = 0
+    for content_id, comment_id in parents:
+        found, error, empty_in_a_row, stop, stop_from = _fetch_reply_thread(
+            content_id,
+            comment_id,
+            client,
+            limit=limit,
+            pages=pages,
+            empty_in_a_row=empty_in_a_row,
+            log=log,
+        )
+        yield content_id, comment_id, ([] if error else found), error
         if stop is not None:
             raise stop from stop_from
 

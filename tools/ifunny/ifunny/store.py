@@ -107,6 +107,14 @@ CREATE TABLE IF NOT EXISTS comment_checks (
   checked_at TEXT NOT NULL
 );
 
+-- A reply-thread backfill check per top-level comment: "fetched" (replies
+-- stored), "empty" (the route served no replies), or "missing" (404).
+CREATE TABLE IF NOT EXISTS reply_checks (
+  comment_id TEXT PRIMARY KEY,
+  status TEXT NOT NULL,
+  checked_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS sightings (
   meme_id TEXT NOT NULL,
   source TEXT NOT NULL,
@@ -425,6 +433,54 @@ class Store:
         return self._conn().execute(
             "SELECT content_id, status, checked_at FROM comment_checks ORDER BY content_id"
         ).fetchall()
+
+    def mark_reply_check(self, comment_id: str, status: str) -> None:
+        """Record the outcome of a reply-thread backfill check for one parent comment."""
+        if status not in {"fetched", "empty", "missing"}:
+            raise ValueError(f"unknown reply check {status!r}")
+        conn = self._conn()
+        conn.execute(
+            "INSERT INTO reply_checks(comment_id, status, checked_at) VALUES(?,?,?) "
+            "ON CONFLICT(comment_id) DO UPDATE SET status = excluded.status, checked_at = excluded.checked_at",
+            (comment_id, status, utc_now_iso()),
+        )
+        conn.commit()
+
+    def reply_checked_ids(self) -> set[str]:
+        """Parent comment ids already checked by reply backfill."""
+        rows = self._conn().execute("SELECT comment_id FROM reply_checks").fetchall()
+        return {row["comment_id"] for row in rows}
+
+    def iter_reply_checks(self) -> list[sqlite3.Row]:
+        """Every parent comment recorded in `reply_checks`, by comment_id."""
+        return self._conn().execute(
+            "SELECT comment_id, status, checked_at FROM reply_checks ORDER BY comment_id"
+        ).fetchall()
+
+    def pending_reply_parents(
+        self,
+        *,
+        content_ids: list[str] | None = None,
+        limit: int = 0,
+    ) -> list[sqlite3.Row]:
+        """Distinct top-level comments (`is_reply = 0`) with no `reply_checks` row."""
+        query = (
+            "SELECT DISTINCT id, content_id, smiles FROM comments c "
+            "WHERE c.is_reply = 0 "
+            "AND NOT EXISTS (SELECT 1 FROM reply_checks r WHERE r.comment_id = c.id)"
+        )
+        params: list = []
+        if content_ids is not None:
+            if not content_ids:
+                return []
+            placeholders = ",".join("?" for _ in content_ids)
+            query += f" AND c.content_id IN ({placeholders})"
+            params.extend(content_ids)
+        query += " ORDER BY c.smiles DESC, c.id ASC"
+        if int(limit) > 0:
+            query += " LIMIT ?"
+            params.append(int(limit))
+        return self._conn().execute(query, params).fetchall()
 
     def record_source(self, path: str, route: str, items: int, next_cursor: str, etag: str = "") -> None:
         conn = self._conn()

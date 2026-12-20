@@ -214,6 +214,18 @@ def app_body(items: list[dict], next_cursor: str = "", has_next: bool = False) -
     }
 
 
+def reply_body(items: list[dict], next_cursor: str = "", has_next: bool = False) -> dict:
+    """A body in the shape that `api.ifunny.mobi/v4/.../comments/<id>/replies` returns."""
+    return {
+        "data": {
+            "replies": {
+                "items": items,
+                "paging": {"cursors": {"prev": "1", "next": next_cursor}, "hasNext": has_next},
+            }
+        }
+    }
+
+
 class AppSourceTest(unittest.TestCase):
     """The app route needs no key: it goes through the caller's client."""
 
@@ -342,6 +354,144 @@ class SelectionTest(unittest.TestCase):
         items = [{"id": "a"}, {"id": "b", "smiles": None}, {"id": "c", "smiles": 3}]
         chosen = comments_mod.select_comments(items, top=2, sample=0)
         self.assertEqual([c["id"] for c in chosen], ["c", "a"])
+
+
+class RepliesTest(unittest.TestCase):
+    def test_reply_page_envelope_and_parent_fallback(self) -> None:
+        records, cursor, has_more = comments_mod.reply_page(
+            reply_body(
+                [
+                    {"id": "r1", "text": "depth 1", "parent_comm_id": "c1", "is_reply": True, "num": {"smiles": 5}},
+                    {"id": "r2", "text": "no parent field", "num": {"smiles": 2}},
+                ],
+                next_cursor="r2",
+                has_next=True,
+            ),
+            content_id="m1",
+            parent_id="c1",
+        )
+        self.assertEqual((cursor, has_more), ("r2", True))
+        self.assertEqual([(r["id"], r["parent_id"], r["is_reply"]) for r in records], [
+            ("r1", "c1", True),
+            ("r2", "c1", True),
+        ])
+
+    def test_reply_page_bad_shape_raises(self) -> None:
+        with self.assertRaises(comments_mod.CommentsUnavailable):
+            comments_mod.reply_page({"data": {"comments": {"items": []}}}, content_id="m1", parent_id="c1")
+
+    def test_fetch_comments_follows_reply_pages_skips_zero_reply_and_appends_after_selection(self) -> None:
+        # Three top-level comments: c1 (replies=2), c2 (replies=0), c3 (replies=5, dropped by top=2/sample=0).
+        client = StubClient(
+            app_body([
+                {"id": "c1", "text": "sauce?", "num": {"smiles": 10, "replies": 2}},
+                {"id": "c2", "text": "lol", "num": {"smiles": 8, "replies": 0}},
+                {"id": "c3", "text": "low", "num": {"smiles": 1, "replies": 5}},
+            ]),
+            reply_body([{"id": "r1", "text": "JoJo", "parent_comm_id": "c1", "is_reply": True}],
+                       next_cursor="r1", has_next=True),
+            reply_body([{"id": "r2", "text": "Part 3", "parent_comm_id": "r1", "is_reply": True}],
+                       next_cursor="", has_next=False),
+        )
+        out = list(comments_mod.fetch_comments(["m1"], client, top=2, sample=0, replies=True, reply_pages=0))
+        self.assertEqual(client.paths, [
+            "/v4/content/m1/comments?limit=50",
+            "/v4/content/m1/comments/c1/replies?limit=50",
+            "/v4/content/m1/comments/c1/replies?limit=50&next=r1",
+        ], "only selected top-level comments with reply_count > 0 fetch replies")
+        meme_id, items, err = out[0]
+        self.assertEqual((meme_id, err), ("m1", ""))
+        self.assertEqual([c["id"] for c in items], ["c1", "c2", "r1", "r2"],
+                         "replies are appended after top-level selection and not capped by top=2")
+        self.assertEqual([(c["id"], c["parent_id"], c["is_reply"]) for c in items[2:]], [
+            ("r1", "c1", True),
+            ("r2", "r1", True),
+        ])
+
+    def test_fetch_comments_reply_pages_cap_and_no_replies_flag(self) -> None:
+        client = StubClient(
+            app_body([{"id": "c1", "text": "sauce?", "num": {"smiles": 10, "replies": 100}}]),
+            reply_body([{"id": "r1", "text": "p1", "parent_comm_id": "c1"}], next_cursor="r1", has_next=True),
+            reply_body([{"id": "r2", "text": "p2", "parent_comm_id": "c1"}], next_cursor="", has_next=False),
+        )
+        out = list(comments_mod.fetch_comments(["m1"], client, reply_pages=1))
+        self.assertEqual(len(client.paths), 2, "reply_pages=1 stops after one reply page")
+        self.assertEqual([c["id"] for c in out[0][1]], ["c1", "r1"])
+
+        client_no = StubClient(app_body([{"id": "c1", "text": "sauce?", "num": {"smiles": 10, "replies": 5}}]))
+        out_no = list(comments_mod.fetch_comments(["m1"], client_no, replies=False))
+        self.assertEqual(client_no.paths, ["/v4/content/m1/comments?limit=50"])
+        self.assertEqual([c["id"] for c in out_no[0][1]], ["c1"])
+
+    def test_fetch_comments_skips_per_thread_error_and_keeps_meme(self) -> None:
+        from ifunny.client import NotFound, TransportError
+
+        logged: list[str] = []
+        client = StubClient(
+            app_body([
+                {"id": "c1", "text": "first", "num": {"smiles": 9, "replies": 1}},
+                {"id": "c2", "text": "second", "num": {"smiles": 5, "replies": 1}},
+            ]),
+            NotFound("404 thread gone"),
+            reply_body([{"id": "r2", "text": "kept", "parent_comm_id": "c2"}]),
+        )
+        out = list(comments_mod.fetch_comments(["m1"], client, log=logged.append))
+        self.assertEqual(out[0][2], "", "per-thread error does not fail the meme")
+        self.assertEqual([c["id"] for c in out[0][1]], ["c1", "c2", "r2"])
+        self.assertTrue(any("c1" in m for m in logged))
+
+        # TransportError on a thread also skips cleanly.
+        client2 = StubClient(
+            app_body([{"id": "c1", "text": "first", "num": {"smiles": 9, "replies": 1}}]),
+            TransportError("timeout"),
+        )
+        out2 = list(comments_mod.fetch_comments(["m1"], client2))
+        self.assertEqual((out2[0][2], [c["id"] for c in out2[0][1]]), ("", ["c1"]))
+
+    def test_fetch_comments_throttle_during_replies_yields_gathered_then_stops(self) -> None:
+        from ifunny.client import EmptyBody, RunStopped
+
+        limit = comments_mod.EMPTY_BODIES_BEFORE_STOP
+        parents = [{"id": f"c{i}", "text": "t", "num": {"smiles": 100 - i, "replies": 1}} for i in range(limit + 2)]
+        client = StubClient(
+            app_body(parents),
+            *(EmptyBody("empty") for _ in range(limit + 2)),
+        )
+        rows = []
+        with self.assertRaises(RunStopped):
+            for row in comments_mod.fetch_comments(["m1", "m2"], client):
+                rows.append(row)
+        self.assertEqual(len(rows), 1, "gathered items for m1 are yielded before RunStopped")
+        self.assertEqual(rows[0][0], "m1")
+        self.assertEqual(rows[0][2], "", "meme yields its gathered top-level items with empty error")
+        self.assertEqual(len(rows[0][1]), limit + 2)
+        self.assertEqual(len(client.paths), 1 + limit, "stops right when empty-body streak hits threshold")
+
+    def test_fetch_replies_yields_per_parent_handles_not_found_empty_and_throttle(self) -> None:
+        from ifunny.client import EmptyBody, NotFound, RunStopped
+
+        client = StubClient(
+            reply_body([{"id": "r1", "text": "ans", "parent_comm_id": "c1"}], next_cursor="r1", has_next=True),
+            reply_body([{"id": "r2", "text": "more", "parent_comm_id": "c1"}]),
+            reply_body([]),
+            NotFound("404 gone"),
+        )
+        out = list(comments_mod.fetch_replies([("m1", "c1"), ("m1", "c2"), ("m2", "c3")], client))
+        self.assertEqual([(cid, pid, [r["id"] for r in rs], bool(err)) for cid, pid, rs, err in out], [
+            ("m1", "c1", ["r1", "r2"], False),
+            ("m1", "c2", [], False),
+            ("m2", "c3", [], True),
+        ])
+        self.assertTrue(out[2][3].startswith("NotFound:"))
+
+        limit = comments_mod.EMPTY_BODIES_BEFORE_STOP
+        client_stop = StubClient(*(EmptyBody("empty") for _ in range(limit + 2)))
+        seen = []
+        with self.assertRaises(RunStopped):
+            for row in comments_mod.fetch_replies([("m1", f"p{i}") for i in range(limit + 2)], client_stop):
+                seen.append(row)
+        self.assertEqual(len(seen), limit)
+        self.assertTrue(all(err for _cid, _pid, _rs, err in seen))
 
 if __name__ == "__main__":
     unittest.main()

@@ -96,6 +96,7 @@ class CliTestCase(unittest.TestCase):
             "--no-channels",
             "--no-top",
             "--no-tag-index",
+            "--no-comments",
         )
         self.assertEqual(code, 0, payload)
         return payload
@@ -118,7 +119,79 @@ class CrawlCliTest(CliTestCase):
         self.assertEqual(code, 1)
         self.assertIn("401", payload["report"]["stop_reason"])
         self.assertEqual(payload["store"]["memes"], 0)
+        self.assertNotIn("comments", payload)
         self.assertEqual(len(self.server.requests), 1)
+
+    def test_default_crawl_grabs_comments_and_replies_via_local_server(self) -> None:
+        def behaviour(handler):
+            if handler.path == "/robots.txt":
+                return _reply(handler, 200, "text/plain", "User-agent: *\nAllow: /\n")
+            if handler.path == "/gaming":
+                return _reply(handler, 200, "text/html", state_page(FEED_ITEMS))
+            if handler.path == "/v4/content/AAA111/comments?limit=50":
+                return _reply(handler, 200, "application/json", json.dumps({
+                    "data": {"comments": {
+                        "items": [{"id": "c1", "text": "sauce?", "num": {"smiles": 8, "replies": 1}}],
+                        "paging": {"cursors": {"next": ""}, "hasNext": False},
+                    }}
+                }))
+            if handler.path == "/v4/content/AAA111/comments/c1/replies?limit=50":
+                return _reply(handler, 200, "application/json", json.dumps({
+                    "data": {"replies": {
+                        "items": [{"id": "r1", "text": "JoJo", "parent_comm_id": "c1", "is_reply": True, "num": {"smiles": 4}}],
+                        "paging": {"cursors": {"next": ""}, "hasNext": False},
+                    }}
+                }))
+            return _reply(handler, 404, "text/plain", f"unexpected {handler.path}")
+
+        self.server.behaviour = behaviour
+        code, payload = self.run_cli(
+            "crawl",
+            "--base", self.server.base,
+            "--comments-api-base", self.server.base,
+            "--rate", "1000",
+            "--no-cache",
+            "--categories", "gaming",
+            "--no-channels",
+            "--no-top",
+            "--no-tag-index",
+        )
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(payload["comments"]["memes"], 1, "only AAA111 has comment_count > 0")
+        self.assertEqual(payload["comments"]["comments_fetched"], 2)
+        self.assertEqual(payload["comments"]["replies_fetched"], 1)
+        self.assertEqual(payload["comments"]["comments_new"], 2)
+        self.assertEqual(payload["store"]["comments"], 2)
+        _, stored = self.run_cli("comments-for", "AAA111")
+        by_id = {c["id"]: c for c in stored["results"]}
+        self.assertEqual(by_id["r1"]["parent_id"], "c1")
+        self.assertTrue(by_id["r1"]["is_reply"])
+
+    def test_crawl_robots_block_on_comments_does_not_fail_clean_crawl(self) -> None:
+        # Use a second local server whose robots.txt forbids comment fetching.
+        api_server = _Server()
+        api_thread = threading.Thread(target=api_server.serve_forever, daemon=True)
+        api_thread.start()
+        try:
+            self.server.behaviour = lambda handler: _reply(handler, 200, "text/html", state_page(FEED_ITEMS))
+            api_server.behaviour = lambda handler: _reply(handler, 200, "text/plain", "User-agent: *\nDisallow: /\n")
+            code, payload = self.run_cli(
+                "crawl",
+                "--base", self.server.base,
+                "--comments-api-base", api_server.base,
+                "--rate", "1000",
+                "--no-cache",
+                "--categories", "gaming",
+                "--no-channels",
+                "--no-top",
+                "--no-tag-index",
+            )
+            self.assertEqual(code, 0, payload)
+            self.assertEqual(payload["comments"]["robots"], "blocked")
+            self.assertIn("hint", payload["comments"])
+        finally:
+            api_server.shutdown()
+            api_server.server_close()
 
     def test_routes_lists_what_a_crawl_would_do(self) -> None:
         code, payload = self.run_cli("routes", "--categories", "gaming,memes")
@@ -311,7 +384,15 @@ class QueryCliTest(CliTestCase):
         body = {
             "data": {
                 "comments": {
-                    "items": [{"id": "c1", "text": "lmao", "num": {"smiles": 5}, "user": {"nick": "a"}}],
+                    "items": [{"id": "c1", "text": "lmao", "num": {"smiles": 5, "replies": 1}, "user": {"nick": "a"}}],
+                    "paging": {"cursors": {"next": ""}, "hasNext": False},
+                }
+            }
+        }
+        replies = {
+            "data": {
+                "replies": {
+                    "items": [{"id": "r1", "text": "sauce is bleach", "parent_comm_id": "c1", "is_reply": True, "num": {"smiles": 3}}],
                     "paging": {"cursors": {"next": ""}, "hasNext": False},
                 }
             }
@@ -320,14 +401,88 @@ class QueryCliTest(CliTestCase):
         def behaviour(handler):
             if handler.path == "/robots.txt":
                 return _reply(handler, 200, "text/plain", "User-agent: *\nAllow: /\n")
+            if "/replies" in handler.path:
+                return _reply(handler, 200, "application/json", json.dumps(replies))
             return _reply(handler, 200, "application/json", json.dumps(body))
 
         self.server.behaviour = behaviour
         code, payload = self.run_cli("comments", "--ids", "AAA111", "--api-base", self.server.base)
         self.assertEqual(code, 0, payload)
-        self.assertEqual(payload["comments_new"], 1)
+        self.assertEqual(payload["comments_fetched"], 2)
+        self.assertEqual(payload["replies_fetched"], 1)
+        self.assertEqual(payload["comments_new"], 2)
         self.assertEqual(payload["robots"], "allowed")
         self.assertEqual(payload["source"], "app")
+        _, stored = self.run_cli("comments-for", "AAA111")
+        by_id = {c["id"]: c for c in stored["results"]}
+        self.assertEqual(by_id["r1"]["parent_id"], "c1")
+        self.assertTrue(by_id["r1"]["is_reply"])
+
+    def test_comments_replies_only_stores_marks_and_filters_ids_and_limit(self) -> None:
+        # Seed 4 top-level comments across AAA111 and BBB222 via import.
+        path = os.path.join(self.tmp, "seed.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump([
+                {"id": "p_hi", "content_id": "AAA111", "text": "top", "smiles": 50},
+                {"id": "p_empty", "content_id": "AAA111", "text": "mid", "smiles": 20},
+                {"id": "p_404", "content_id": "AAA111", "text": "gone", "smiles": 10},
+                {"id": "p_other", "content_id": "BBB222", "text": "other", "smiles": 99},
+            ], fh)
+        self.assertEqual(self.run_cli("import", path)[0], 0)
+
+        def behaviour(handler):
+            if handler.path == "/v4/content/AAA111/comments/p_hi/replies?limit=50":
+                return _reply(handler, 200, "application/json", json.dumps({
+                    "data": {"replies": {
+                        "items": [{"id": "r_hi", "text": "reply!", "parent_comm_id": "p_hi", "is_reply": True, "num": {"smiles": 4}}],
+                        "paging": {"cursors": {"next": ""}, "hasNext": False},
+                    }}
+                }))
+            if handler.path == "/v4/content/AAA111/comments/p_empty/replies?limit=50":
+                return _reply(handler, 200, "application/json", json.dumps({
+                    "data": {"replies": {"items": [], "paging": {"cursors": {"next": ""}, "hasNext": False}}}
+                }))
+            if handler.path == "/v4/content/AAA111/comments/p_404/replies?limit=50":
+                return _reply(handler, 404, "text/plain", "missing")
+            return _reply(handler, 200, "application/json", json.dumps({
+                "data": {"replies": {"items": [], "paging": {"cursors": {"next": ""}, "hasNext": False}}}
+            }))
+
+        self.server.behaviour = behaviour
+        # First run: --ids AAA111 --limit 2 should pick only p_hi and p_empty (ordered smiles DESC) and skip BBB222.
+        mark = len(self.server.requests)
+        code, payload = self.run_cli(
+            "comments", "--replies-only", "--ids", "AAA111", "--limit", "2",
+            "--api-base", self.server.base, "--ignore-robots",
+        )
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(payload["mode"], "replies")
+        self.assertEqual((payload["parents"], payload["tried"], payload["failed"]), (2, 2, 0))
+        self.assertEqual((payload["replies_fetched"], payload["comments_new"], payload["settled"]), (1, 1, 1))
+        self.assertEqual(self.paths_since(mark), [
+            "/v4/content/AAA111/comments/p_hi/replies?limit=50",
+            "/v4/content/AAA111/comments/p_empty/replies?limit=50",
+        ])
+
+        # Second run: --ids AAA111 --limit 0 tries only the remaining unchecked parent p_404 (not p_hi/p_empty/r_hi).
+        mark2 = len(self.server.requests)
+        code2, payload2 = self.run_cli(
+            "comments", "--replies-only", "--ids", "AAA111", "--limit", "0",
+            "--api-base", self.server.base, "--ignore-robots", "--rate", "100",
+        )
+        self.assertEqual(code2, 1, payload2)
+        self.assertEqual((payload2["parents"], payload2["tried"], payload2["failed"], payload2["settled"]), (1, 1, 1, 1))
+        self.assertEqual(set(self.paths_since(mark2)), {"/v4/content/AAA111/comments/p_404/replies?limit=50"})
+
+        # Third run: all AAA111 parents are now checked (fetched/empty/missing); 0 pending.
+        from ifunny.store import Store
+        store = Store(self.db)
+        try:
+            checks = {r["comment_id"]: r["status"] for r in store.iter_reply_checks()}
+            self.assertEqual(checks, {"p_hi": "fetched", "p_empty": "empty", "p_404": "missing"})
+            self.assertEqual([r["id"] for r in store.pending_reply_parents()], ["p_other"])
+        finally:
+            store.close()
 
 
     def test_skip_done_leaves_a_memo_that_already_has_comments(self) -> None:
