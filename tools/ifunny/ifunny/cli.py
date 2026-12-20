@@ -244,10 +244,10 @@ def _crawl_comments(store: Store, args, log) -> dict:
         )
     except (comments_mod.CommentsUnavailable, Unauthorized) as err:
         return summary("unknown", str(err))
-    except (OSError, http.client.HTTPException, TransportError) as err:
-        return summary("unavailable", f"{type(err).__name__}: {err}")
     except RunStopped as err:
         return summary(robots, stopped=str(err))
+    except (OSError, http.client.HTTPException, TransportError) as err:
+        return summary("unavailable", f"{type(err).__name__}: {err}")
     finally:
         cclient.close()
     return summary(robots)

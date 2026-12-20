@@ -221,6 +221,49 @@ class CrawlCliTest(CliTestCase):
         self.assertEqual(payload["comments"]["tried"], 0)
         self.assertTrue(payload["comments"]["errors"])
 
+    def test_crawl_reports_stopped_and_resume_hint_after_inline_reply_throttle(self) -> None:
+        limit = EMPTY_BODIES_BEFORE_STOP
+        parents = [
+            {"id": f"c{i}", "text": f"top {i}", "num": {"smiles": 100 - i, "replies": 1}}
+            for i in range(limit + 1)
+        ]
+
+        def behaviour(handler):
+            if handler.path == "/robots.txt":
+                return _reply(handler, 200, "text/plain", "User-agent: *\nAllow: /\n")
+            if handler.path == "/gaming":
+                return _reply(handler, 200, "text/html", state_page(FEED_ITEMS))
+            if handler.path == "/v4/content/AAA111/comments?limit=50":
+                return _reply(handler, 200, "application/json", json.dumps({
+                    "data": {"comments": {
+                        "items": parents,
+                        "paging": {"cursors": {"next": ""}, "hasNext": False},
+                    }}
+                }))
+            if "/replies" in handler.path:
+                return _reply(handler, 200, "application/json", "")
+            return _reply(handler, 404, "text/plain", f"unexpected {handler.path}")
+
+        self.server.behaviour = behaviour
+        code, payload = self.run_cli(
+            "crawl",
+            "--base", self.server.base,
+            "--comments-api-base", self.server.base,
+            "--rate", "1000",
+            "--retries", "1",
+            "--no-cache",
+            "--categories", "gaming",
+            "--no-channels",
+            "--no-top",
+            "--no-tag-index",
+        )
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(payload["comments"]["robots"], "allowed",
+                         "RunStopped must not be misclassified as robots unavailable")
+        self.assertIn("stopped", payload["comments"])
+        self.assertIn("--replies-only", payload["comments"]["stopped"])
+        self.assertEqual(payload["comments"]["comments_new"], len(parents))
+
     def test_routes_lists_what_a_crawl_would_do(self) -> None:
         code, payload = self.run_cli("routes", "--categories", "gaming,memes")
         self.assertEqual(code, 0)
