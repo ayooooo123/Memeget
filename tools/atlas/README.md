@@ -60,6 +60,23 @@ Findings: the hybrid on the shipping encoder gains 10.6 points top-1 over zero-s
 rises from 26 % to 44 %. No encoder swap or cross-encoder fusion beats it. The knn1 shuffled-label control is in the
 JSON output (`shuffled_top1`).
 
+## Results (2026-12-19, build server, CPU, all four sources)
+
+332 identity labels, 20,074 gallery images, 1,864 known and 194 unknown queries. Near-duplicates (cosine ≥ 0.95)
+are grouped before the split, so no group is in both gallery and queries.
+
+| method | top1 | top5 | mrr | auroc_m | cov@p90_m |
+|---|---|---|---|---|---|
+| mobileclip_s2 zero-shot (today) | 0.326 | 0.501 | 0.412 | 0.623 | 0.067 |
+| mobileclip_s2 kNN-3 | 0.515 | 0.698 | 0.603 | 0.588 | 0.076 |
+| mobileclip_s2 hybrid α=0.5 | 0.525 | 0.741 | 0.624 | 0.627 | 0.218 |
+| siglip2_b16_256 hybrid α=0.5 | 0.597 | 0.773 | 0.680 | 0.704 | 0.367 |
+
+Near-duplicate grouping moved top-1 by about one point or less against exact-hash splits, so leakage was small. The
+cross-source matrix (gallery from one source, queries from another) keeps the hybrid ahead of zero-shot on 10 of 12
+source pairs for mobileclip_s2, but the best α there is 0.25, not 0.5: α is not stable across sources. With more
+labels and iFunny queries, absolute scores are lower than in the laptop run.
+
 ## Licenses
 
 | source | tier | use |
@@ -70,14 +87,10 @@ JSON output (`shuffled_top1`).
 
 ## Not checked
 
-- Full-scale run (iFunny 50k, all sources) with near-duplicate grouping and the cross-source matrix: not run yet.
 - The hybrid scorer is not ported to the app. The app merges candidate scores by maximum; port it only after an
   on-device A/B on the golden search set, because app galleries are the user's own labels, not 7.5k exemplars.
-- Near-duplicate leakage: splits are exact-hash only, so reposts and re-encodes of one image can sit in both the
-  gallery and the queries and favour kNN. Next run: group near-duplicates (cosine ≥ 0.95) before splitting and
-  report a slice of queries with no gallery match ≥ 0.95.
-- Tagger habits: gallery and queries come from the same taggers, and labels are incomplete. Next run: a cross-source
-  matrix (gallery from one source, queries from another) and a hand-checked sample before quoting coverage figures.
+- The 200 dumped sample predictions are not hand-checked yet.
+- Labels are incomplete scraped tags; quote coverage figures only after the sample is hand-checked.
 - Pack vectors come from open_clip MobileCLIP-S2, not from the app's released encoder files; their match is not measured.
 - `feature/local-popculture-id` holds earlier corpus and pack tooling (`tools/corpus/`); the two are not reconciled.
 - 51 unknown queries is a small open-set sample; the AUROC figures are noisy.
