@@ -47,7 +47,7 @@ as an upper bound. A new run with those controls replaces them.
 
 | method | top1 | top5 | mrr | auroc_m | cov@p90_m |
 |---|---|---|---|---|---|
-| mobileclip_s2 zero-shot (today) | 0.524 | 0.690 | 0.609 | 0.738 | 0.259 |
+| mobileclip_s2 zero-shot (prompt-only) | 0.524 | 0.690 | 0.609 | 0.738 | 0.259 |
 | mobileclip_s2 kNN-3 | 0.575 | 0.745 | 0.655 | 0.591 | 0.164 |
 | **mobileclip_s2 hybrid α=0.25** | **0.630** | **0.802** | **0.713** | **0.753** | **0.441** |
 | siglip2_b16_256 hybrid α=0.5 | 0.613 | 0.798 | 0.705 | 0.723 | 0.472 |
@@ -67,7 +67,7 @@ are grouped before the split, so no group is in both gallery and queries.
 
 | method | top1 | top5 | mrr | auroc_m | cov@p90_m |
 |---|---|---|---|---|---|
-| mobileclip_s2 zero-shot (today) | 0.326 | 0.501 | 0.412 | 0.623 | 0.067 |
+| mobileclip_s2 zero-shot (prompt-only) | 0.326 | 0.501 | 0.412 | 0.623 | 0.067 |
 | mobileclip_s2 kNN-3 | 0.515 | 0.698 | 0.603 | 0.588 | 0.076 |
 | mobileclip_s2 hybrid α=0.5 | 0.525 | 0.741 | 0.624 | 0.627 | 0.218 |
 | siglip2_b16_256 hybrid α=0.5 | 0.597 | 0.773 | 0.680 | 0.704 | 0.367 |
@@ -76,6 +76,9 @@ Near-duplicate grouping moved top-1 by about one point or less against exact-has
 cross-source matrix (gallery from one source, queries from another) keeps the hybrid ahead of zero-shot on 10 of 12
 source pairs for mobileclip_s2, but the best α there is 0.25, not 0.5: α is not stable across sources. With more
 labels and iFunny queries, absolute scores are lower than in the laptop run.
+
+Zero-shot here is an offline prompt-only baseline. The app's recognition also uses OCR, open-vocabulary candidates
+and a pairwise verifier, which this bench does not run, so these numbers do not measure a gain over the app.
 
 ## Licenses
 
