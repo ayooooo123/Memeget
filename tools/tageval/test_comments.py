@@ -1,0 +1,175 @@
+import json
+
+import comments
+
+
+def _vocab():
+    return {
+        "format": "memeget-tag-vocab",
+        "version": 1,
+        "labels": [
+            {"label": "pokemon", "category": "work", "surfaces": ["pokemon", "pocket monsters"]},
+            {"label": "cyberpunk 2077", "category": "work", "surfaces": ["cyberpunk 2077", "cp2077"]},
+            {"label": "apple watch", "category": "brand", "surfaces": ["apple watch", "\uf8ff watch"]},
+            {"label": "gamefreak", "category": "topic", "surfaces": ["gamefreak"]},
+            {"label": "people", "category": "topic", "surfaces": ["people"]},
+        ],
+    }
+
+
+def _cmt(text, smiles=5, reply=False):
+    return {"text": text, "smiles": smiles, "reply": reply}
+
+
+def test_sanitize_strips_urls_handles_emails_and_phones():
+    raw = "Hey @user_name check https://ifunny.co/pic/123 or www.example.com mail a.b@test.org call 555-123-4567 please!"
+    got = comments.sanitize_text(raw)
+    assert got == "Hey check or mail call please!"
+    assert "@" not in got
+    assert "http" not in got
+    assert "555" not in got
+    assert comments.sanitize_text("https://ifunny.co/picture/abc123") == ""
+
+
+def test_boilerplate_and_short_reactions_dropped_while_explicit_signals_survive():
+    # Repeated boilerplate appears across 5 distinct train memes -> learned as boilerplate.
+    train_rows = [
+        {"id": f"ifunny:t{i}", "split": "train", "group": i, "tags": [],
+         "comments": [_cmt("hell yeah brother", smiles=10), _cmt("some unique sentence about nothing here")]}
+        for i in range(5)
+    ]
+    model = comments.fit(train_rows, _vocab(), boilerplate_min_memes=5)
+    assert "hell yeah brother" in model.boilerplate
+
+    row = {
+        "id": "ifunny:x1", "split": "test", "group": 99, "tags": ["original_poster_tag"],
+        "comments": [
+            _cmt("https://ifunny.co/picture/reaction1", smiles=50),   # 0: url_only
+            _cmt("Hell yeah brother!", smiles=20),                    # 1: boilerplate
+            _cmt("nice", smiles=15),                                  # 2: short
+            _cmt("ai slop", smiles=12),                               # 3: short but explicit AI signal -> kept
+            _cmt("Pokemon crystal is the best Pokemon game", smiles=9),  # 4: substantive
+            _cmt("I still play Pokemon every weekend", smiles=4),        # 5: substantive
+        ],
+    }
+    rec = comments.extract_row(row, model, include_context=False)
+    assert rec["dropped"] == {"url_only": 1, "boilerplate": 1, "short": 1}
+    assert rec["n_raw_comments"] == 6 and rec["n_clean_comments"] == 3
+    # Poster tags are never mutated or copied into rec["tags"].
+    assert row["tags"] == ["original_poster_tag"]
+    assert [t["label"] for t in rec["tags"]] == ["pokemon"]
+    assert rec["tags"][0]["evidence"] == [4, 5]
+    assert rec["tags"][0]["smiles"] == 13
+    assert rec["signals"] == [{"kind": "ai_generated", "value": "ai_generated", "smiles": 12, "evidence": 3}]
+
+
+def test_default_output_leaks_zero_raw_comment_text():
+    secret_prose = "SUPER_UNIQUE_COMMENTER_SENTENCE_9911"
+    secret_handle = "@SecretHandle42"
+    secret_sauce = "The Flying Nun Special Episode"
+    row = {
+        "id": "ifunny:leak1", "split": "test", "group": 1, "tags": ["poster_only"],
+        "comments": [
+            _cmt(f"Sauce: {secret_sauce} {secret_handle} {secret_prose}", smiles=40),
+            _cmt(f"Pokemon mentioned! {secret_prose} check https://ifunny.co/p/xyz", smiles=30),
+            _cmt(f"For context: {secret_prose} about Pokemon and Gamefreak", smiles=20),
+            _cmt("It's called The Flying Nun and Pokemon fans love Gamefreak", smiles=10),
+        ],
+    }
+    train_rows = [
+        {"id": f"ifunny:tr{i}", "split": "train", "group": i + 10, "tags": [],
+         "comments": [_cmt("Gamefreak really needs a bigger budget for this"),
+                      _cmt("classic gamefreak move on the new release")]}
+        for i in range(2)
+    ] + [
+        {"id": f"ifunny:bg{i}", "split": "train", "group": i + 100, "tags": [],
+         "comments": [_cmt(f"ordinary background sentence number {i} with unrelated words here")]}
+        for i in range(65)
+    ]
+    records, stats = comments.extract_dataset(train_rows + [row], _vocab(), include_context=False)
+    by_id = {r["id"]: r for r in records}
+    test_rec = by_id["ifunny:leak1"]
+    blob = json.dumps(test_rec)
+
+    assert "context" not in test_rec
+    assert secret_prose not in blob
+    assert secret_handle not in blob
+    assert "SecretHandle42" not in blob
+    assert secret_sauce not in blob
+    assert "ifunny.co" not in blob
+    assert stats["include_context"] is False
+    # Closed-vocabulary extracted tags and integer evidence links are still present.
+    extracted = {t["label"]: t for t in test_rec["tags"]}
+    assert "pokemon" in extracted and extracted["pokemon"]["evidence"] == [1, 2, 3]
+    assert "gamefreak" in extracted and extracted["gamefreak"]["evidence"] == [2, 3]
+
+    # Opt-in include_context surfaces sanitized patterns & context, still with handles/URLs stripped.
+    opt_records, _ = comments.extract_dataset(train_rows + [row], _vocab(), include_context=True)
+    opt_rec = {r["id"]: r for r in opt_records}["ifunny:leak1"]
+    opt_blob = json.dumps(opt_rec)
+    assert secret_handle not in opt_blob and "SecretHandle42" not in opt_blob and "ifunny.co" not in opt_blob
+    assert any(s["kind"] == "sauce" and secret_sauce in s["value"] for s in opt_rec["signals"])
+    assert any(s["kind"] == "context" for s in opt_rec["signals"])
+    assert len(opt_rec["context"]) == 4
+
+
+def test_fit_uses_train_split_only_no_test_leakage():
+    # "gamefreak" is bursty ONLY in test rows, never in train rows; "repeated_test_spam" repeats ONLY in test.
+    train_rows = [
+        {"id": f"ifunny:tr{i}", "split": "train", "group": i, "tags": [],
+         "comments": [_cmt("ordinary train comment without any target terms")]}
+        for i in range(10)
+    ]
+    test_rows = [
+        {"id": f"ifunny:te{i}", "split": "test", "group": 100 + i, "tags": [],
+         "comments": [
+             _cmt("repeated test spam line here"),
+             _cmt("gamefreak needs to fix the frame rate"),
+             _cmt("yeah gamefreak dropped the ball again"),
+         ]}
+        for i in range(6)
+    ]
+    model = comments.fit(train_rows + test_rows, _vocab(), boilerplate_min_memes=5)
+    assert "repeated test spam line here" not in model.boilerplate
+    assert "gamefreak" not in model.lift
+
+    # Because gamefreak is a topic (not identity) with train lift 0 < 30, it is NOT emitted from test-only leakage.
+    rec = comments.extract_row(test_rows[0], model)
+    assert rec["tags"] == []
+
+
+def test_nonascii_shrunk_alias_rejected():
+    # "\uf8ff watch" has 2 raw words but only 1 ASCII token ("watch") -> must not match ordinary "watch".
+    train_rows = [
+        {"id": "ifunny:t0", "split": "train", "group": 0, "tags": [],
+         "comments": [_cmt("watch this funny clip right now"), _cmt("I love to watch cartoons all day")]}
+    ]
+    model = comments.fit(train_rows, _vocab())
+    assert "watch" not in model.surf_by_n.get(1, {})
+    assert "apple watch" in model.surf_by_n.get(2, {})
+    rec = comments.extract_row(train_rows[0], model)
+    assert rec["tags"] == []
+
+
+def test_cli_writes_separate_artifact_without_touching_manifest(tmp_path):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "vocab.json").write_text(json.dumps(_vocab()), encoding="utf-8")
+    manifest_rows = [
+        {"id": "ifunny:1", "source": "ifunny", "split": "train", "group": 1, "tags": ["poster_tag"],
+         "comments": [_cmt("Cyberpunk 2077 runs great now"), _cmt("Yeah CP2077 fixed almost everything")]},
+        {"id": "kym:1", "source": "kym", "split": "test", "group": 2, "tags": ["kym_tag"], "comments": []},
+    ]
+    manifest_path = data_dir / "manifest.jsonl"
+    original_manifest = "\n".join(json.dumps(r) for r in manifest_rows) + "\n"
+    manifest_path.write_text(original_manifest, encoding="utf-8")
+
+    out_path = tmp_path / "comment_intel.jsonl"
+    rc = comments.main(["--data", str(data_dir), "--out", str(out_path)])
+    assert rc == 0
+    assert manifest_path.read_text(encoding="utf-8") == original_manifest
+    out_rows = [json.loads(l) for l in out_path.read_text(encoding="utf-8").splitlines()]
+    assert len(out_rows) == 1 and out_rows[0]["id"] == "ifunny:1"
+    assert [t["label"] for t in out_rows[0]["tags"]] == ["cyberpunk 2077"]
+    assert out_rows[0]["tags"][0]["evidence"] == [0, 1]
+    assert "context" not in out_rows[0]
