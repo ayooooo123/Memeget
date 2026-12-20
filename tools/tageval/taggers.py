@@ -17,7 +17,8 @@ from typing import Iterable, Mapping, Sequence
 
 import numpy as np
 
-from labels import norm_label
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "atlas"))
+from labels import norm_label  # noqa: E402
 
 DEFAULT_PROMPTS = Path(__file__).resolve().parents[2] / "native/app/src/main/assets/knowledge/label-prompts.json"
 FALLBACK_PROMPT = "a meme of {label}"
