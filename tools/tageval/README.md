@@ -57,8 +57,9 @@ approval before any upload.
 ## Results (2026-12-20, build server, CPU, MobileCLIP-S2 features)
 
 68,407 images (iFunny 48,277, basedmemes 11,264, KYM 6,464, memedepot 2,402), 7,237 tags, 59,836 near-duplicate
-groups. Test split: 2,954 images; mAP covers the 418 labels with at least 5 test positives. Silver labels only, so
-`prec@1` is agreement with source tags. 95% intervals resample near-duplicate groups.
+groups. Test split: 2,954 images, of which 2,868 have reference tags; recall and any-hit use those 2,868. mAP is
+per tag: for each of the 418 tags with at least 5 test positives, how well the tagger ranks the images that carry
+it. Silver labels only, so `prec@1` is agreement with source tags. 95% intervals resample near-duplicate groups.
 
 | tagger | recall@1 | recall@5 (95% CI) | any tag right in top 5 | prec@1 (silver) | mAP (95% CI) |
 |---|---|---|---|---|---|
@@ -69,7 +70,10 @@ groups. Test split: 2,954 images; mAP covers the 418 labels with at least 5 test
 | MLP head | 0.160 | 0.346 (0.332–0.360) | 0.596 | 0.400 | 0.262 (0.252–0.281) |
 
 Every tagger scores near 0 on the label-shuffle control. MLP head minus hybrid, paired: recall@5 +0.001
-(−0.008 to 0.012), mAP +0.038 (0.027 to 0.055). A trained head ranks tags better than the hybrid at equal recall.
+(−0.008 to 0.012), per-tag mAP +0.038 (0.027 to 0.055), so the head retrieves images per tag better. Per meme,
+from the same saved predictions (a one-off computation, not yet in `score.py`): AP@5 0.271 → 0.287
+(+0.016, 0.007 to 0.026) and nDCG@5 0.340 → 0.353 (+0.012, 0.003 to 0.023). The head orders a meme's tags only
+slightly better than the hybrid.
 MLP head recall@5 by category: character 0.64, work 0.42, topic 0.34, person 0.20, format 0.17, emotion 0.03.
 By source: iFunny 0.37, basedmemes 0.31, memedepot 0.26, KYM 0.16. No tagger here reads the comments.
 
