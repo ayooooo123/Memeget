@@ -325,3 +325,64 @@ def test_per_post_mode_excludes_held_out_alias_via_build_vocab(tmp_path):
     out_rows = {r["id"]: r for r in (json.loads(l) for l in out_path.read_text(encoding="utf-8").splitlines())}
     assert out_rows["ifunny:POST_HELD"]["tags"] == []
     assert [t["label"] for t in out_rows["ifunny:POST_TRAIN"]["tags"]] == ["cyberpunk"]
+
+
+def test_reversed_split_canonical_spelling_does_not_leak_into_comments(tmp_path):
+    # Reverse case end-to-end: train has "reactionimage" x2, eval has "reaction image" x3.
+    # Neither build.py nor comments.py (manifest OR per-post mode) may adopt/match "reaction image".
+    import build as build_mod
+    import corpus as corpus_mod
+    import vocab as vocab_mod
+
+    recs = [
+        corpus_mod.Record(id="s1:0", source="s1", path="/data/0.jpg", labels=("reactionimage",),
+                          title="", ocr="", split="train", license_tier="research_local"),
+        corpus_mod.Record(id="s1:1", source="s1", path="/data/1.jpg", labels=("reactionimage",),
+                          title="", ocr="", split="train", license_tier="research_local"),
+        corpus_mod.Record(id="s1:2", source="s1", path="/data/2.jpg", labels=("reaction image",),
+                          title="", ocr="", split="eval", license_tier="research_local"),
+        corpus_mod.Record(id="s1:3", source="s1", path="/data/3.jpg", labels=("reaction image",),
+                          title="", ocr="", split="eval", license_tier="research_local"),
+        corpus_mod.Record(id="s1:4", source="s1", path="/data/4.jpg", labels=("reaction image",),
+                          title="", ocr="", split="eval", license_tier="research_local"),
+    ]
+    vj, _, _ = build_mod.build(recs, vocab_mod.build_vocab([], []), build_mod.make_filters(meta=[], nsfw=[], drop=[]),
+                               min_train=2)
+    assert [e["label"] for e in vj["labels"]] == ["reactionimage"]
+    assert vj["labels"][0]["surfaces"] == ["reactionimage"]
+
+    # Even if an older pre-fix vocab.json had label="reaction image" with surfaces=["reactionimage"],
+    # comments.py must NOT inject unobserved `label` into surf_by_n.
+    legacy_vocab = {
+        "format": "memeget-tag-vocab",
+        "version": 1,
+        "labels": [{"label": "reaction image", "category": "topic", "surfaces": ["reactionimage"]}],
+    }
+    train_rows = [
+        {"id": "ifunny:t0", "split": "train", "group": 0, "tags": ["reaction image"],
+         "raw_tags": ["reactionimage"], "comments": [_cmt("reactionimage is good")]},
+    ]
+    m_per_post = comments.fit([], legacy_vocab)
+    assert "reaction image" not in m_per_post.surf_by_n.get(2, {})
+    assert "reactionimage" in m_per_post.surf_by_n.get(1, {})
+
+    m_manifest = comments.fit(train_rows, legacy_vocab)
+    assert "reaction image" not in m_manifest.surf_by_n.get(2, {})
+    assert "reactionimage" in m_manifest.surf_by_n.get(1, {})
+
+    # Per-post CLI with build.py vocab must not match held-out "reaction image".
+    vocab_path = tmp_path / "vocab.json"
+    vocab_path.write_text(json.dumps(vj), encoding="utf-8")
+    export_path = tmp_path / "comments.jsonl"
+    export_lines = [
+        {"id": "c1", "content_id": "P_HELD", "text": "great reaction image right here",
+         "smiles": 10, "is_reply": False, "split": "test"},
+        {"id": "r1", "content_id": "P_HELD", "text": "classic reaction image honestly",
+         "smiles": 8, "is_reply": True, "split": "test"},
+    ]
+    export_path.write_text("\n".join(json.dumps(x) for x in export_lines) + "\n", encoding="utf-8")
+    out_path = tmp_path / "out.jsonl"
+    assert comments.main(["--comments-export", str(export_path), "--vocab", str(vocab_path),
+                          "--out", str(out_path), "--topic-min-lift", "0"]) == 0
+    out_rows = [json.loads(l) for l in out_path.read_text(encoding="utf-8").splitlines()]
+    assert out_rows[0]["tags"] == []

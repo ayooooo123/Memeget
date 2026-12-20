@@ -123,7 +123,8 @@ def _fold_target(key: str, keys: Mapping[str, str], no_fold: frozenset[str]) -> 
 
 
 def canonicalize(records: Sequence, vocab: vocab_mod.Vocab, filters: Filters,
-                 categories: Mapping[str, str] | None = None) -> Canonical:
+                 categories: Mapping[str, str] | None = None,
+                 fit_mask: Sequence[bool] | None = None) -> Canonical:
     """Per-record canonical tags.
 
     1. Each raw tag is classified by `filters`; meta and drop tags are removed, nsfw tags flag the row.
@@ -133,18 +134,27 @@ def canonicalize(records: Sequence, vocab: vocab_mod.Vocab, filters: Filters,
        surface seen in the corpus join that identity.
     4. A group whose compact form is another seen form plus a trailing 's' folds into it (filters.no_fold
        excepted). Canonicals that are themselves meta/drop are removed.
+    When ``fit_mask`` is given (e.g. ``split == "train"``), canonical spelling choice, identity-compact
+    registration, plural folding targets, and ``nsfw_labels`` are derived from ``fit_mask`` rows first so
+    held-out splits cannot influence canonical names or fold targets for train labels; held-out surfaces
+    whose compact form matches a fit group still map onto that group's canonical label.
     Category: prompt category of the canonical, else Wikidata kind (format/person/character/work/brand),
     else 'topic'. `categories` is `prompt_categories(...)` output (prompt labels joined onto an identity
     give it their category).
     """
     categories = categories or {}
+    if fit_mask is not None and len(fit_mask) != len(records):
+        raise ValueError(f"fit_mask length {len(fit_mask)} != records length {len(records)}")
     raw_counts: Counter = Counter()
     nsfw_rows = [False] * len(records)
     nsfw_surfaces: set[str] = set()
     kept: list[list[str]] = []
     identity: dict[str, str] = {}  # surface -> identity canonical
-    free: Counter = Counter()  # surface -> occurrences (no identity match)
+    fit_identity: dict[str, str] = {}
+    free_fit: Counter = Counter()  # fit-row surface counts (no identity match)
+    free_all: Counter = Counter()  # all-row surface counts (no identity match)
     for i, r in enumerate(records):
+        in_fit = True if fit_mask is None else bool(fit_mask[i])
         row: list[str] = []
         for raw in r.labels:
             n = labels.norm_label(raw)
@@ -156,33 +166,57 @@ def canonicalize(records: Sequence, vocab: vocab_mod.Vocab, filters: Filters,
                 continue
             if cls == "nsfw":
                 nsfw_rows[i] = True
-                nsfw_surfaces.add(n)
-            if n not in identity and n not in free:
+                if in_fit:
+                    nsfw_surfaces.add(n)
+            if n not in identity and n not in free_all:
                 c = vocab_mod.match_label(n, vocab)
                 if c is not None:
                     identity[n] = c
-            if n not in identity:
-                free[n] += 1
+            if n in identity:
+                if in_fit:
+                    fit_identity[n] = identity[n]
+            else:
+                free_all[n] += 1
+                if in_fit:
+                    free_fit[n] += 1
             row.append(n)
         kept.append(row)
 
-    # compact key -> canonical: identity surfaces first, then free groups.
+    # compact key -> canonical: fit identity surfaces first, then fit free groups (using fit frequencies only),
+    # then non-fit-only groups (which cannot enter train label space anyway).
     keys: dict[str, str] = {}
-    for s, c in identity.items():
+    for s, c in fit_identity.items():
         keys.setdefault(vocab_mod.compact_form(s), c)
-    identity_keys = set(keys)
-    groups: dict[str, list[str]] = {}
-    for s in free:
-        groups.setdefault(vocab_mod.compact_form(s), []).append(s)
-    for k, members in groups.items():
+    fit_identity_keys = set(keys)
+    fit_groups: dict[str, list[str]] = {}
+    for s in free_fit:
+        fit_groups.setdefault(vocab_mod.compact_form(s), []).append(s)
+    for k, members in fit_groups.items():
         if k in keys:
             continue
-        keys[k] = min(members, key=lambda s: (s not in categories, -free[s], " " not in s, s))
-    folded = {k: t for k in groups.keys() - identity_keys
-              if (t := _fold_target(k, keys, filters.no_fold)) is not None}
+        keys[k] = min(members, key=lambda s: (s not in categories, -free_fit[s], " " not in s, s))
+    fit_keys = dict(keys)
+    folded = {k: t for k in fit_groups.keys() - fit_identity_keys
+              if (t := _fold_target(k, fit_keys, filters.no_fold)) is not None}
+
+    # Non-fit identity surfaces and free groups: join existing fit_keys/folded if their compact form matches;
+    # otherwise resolve among held-out-only surfaces without altering any fit-row canonical or fold target.
+    all_groups: dict[str, list[str]] = {}
+    for s in free_all:
+        all_groups.setdefault(vocab_mod.compact_form(s), []).append(s)
+    for s, c in identity.items():
+        keys.setdefault(vocab_mod.compact_form(s), c)
+    extra_keys: set[str] = set()
+    for k, members in all_groups.items():
+        if k not in keys:
+            keys[k] = min(members, key=lambda s: (s not in categories, -free_all[s], " " not in s, s))
+            extra_keys.add(k)
+    for k in extra_keys:
+        if (t := _fold_target(k, fit_keys, filters.no_fold)) is not None:
+            folded[k] = t
 
     resolve: dict[str, str] = dict(identity)
-    for k, members in groups.items():
+    for k, members in all_groups.items():
         target = folded.get(k, keys[k])
         for s in members:
             resolve[s] = target
@@ -304,10 +338,10 @@ def build(records: Sequence, vocab: vocab_mod.Vocab, filters: Filters, categorie
     """(vocab.json object, manifest rows, stats). ``comments`` maps an iFunny media file name to its post comments
     (``load_ifunny_comments``); rows of other sources get an empty list."""
     comments = comments or {}
-    canon = canonicalize(records, vocab, filters, categories)
     if groups is None:
         groups = np.arange(len(records), dtype=np.int64)
     splits = assign_splits(records, groups, seed=seed)
+    canon = canonicalize(records, vocab, filters, categories, fit_mask=[s == "train" for s in splits])
     rows = [
         {"id": r.id, "source": r.source, "path": r.path, "split": s, "group": int(g), "raw_tags": list(r.labels),
          "tags": list(t), "nsfw": bool(f),
@@ -330,7 +364,7 @@ def build(records: Sequence, vocab: vocab_mod.Vocab, filters: Filters, categorie
         "format": "memeget-tag-vocab", "version": 1,
         "labels": [
             {"label": lab, "category": canon.category[lab],
-             "surfaces": sorted((canon.surfaces[lab] & train_surfaces) or {lab}),
+             "surfaces": sorted(canon.surfaces[lab] & train_surfaces),
              "count": dict(sorted(counts[lab].items())), "flags": ["nsfw"] if lab in canon.nsfw_labels else []}
             for lab in order
         ],

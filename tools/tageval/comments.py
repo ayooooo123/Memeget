@@ -201,14 +201,20 @@ def fit(
                     train_raw_norms.add(nt)
 
     # Pass 2: build clean surface index from vocab.json using train-only prose DF and train-only aliases.
+    # Use the explicit `surfaces` list when provided (do not silently re-inject `lab` if `surfaces` omitted it);
+    # fall back to `{lab}` only when `surfaces` is absent or empty. When manifest rows carry `raw_tags`,
+    # further restrict every surface to train-observed raw forms (keeping `lab` only for identity categories
+    # from the static Wikidata/prompt KB, whose canonical name is not derived from held-out corpus counts).
     surf_by_n: dict[int, dict[str, str]] = {}
     category: dict[str, str] = {}
     for entry in vocab.get("labels") or ():
         lab = str(entry["label"])
         cat = str(entry.get("category", "topic"))
         category[lab] = cat
-        surfaces = set(entry.get("surfaces") or ()) | {lab}
+        raw_surfaces = entry.get("surfaces")
+        surfaces = set(raw_surfaces) if raw_surfaces else {lab}
         lab_norm = " ".join(_tokenize_clean(lab))
+        allow_kb_label = cat in IDENTITY_CATEGORIES
         for s in sorted(surfaces):
             raw_words = s.split()
             toks = _tokenize_clean(s)
@@ -218,7 +224,7 @@ def fit(
             if len(toks) < len(raw_words):
                 continue
             norm = " ".join(toks)
-            if has_train_raw_tags and norm != lab_norm and norm not in train_raw_norms:
+            if has_train_raw_tags and norm not in train_raw_norms and not (allow_kb_label and norm == lab_norm):
                 continue
             if len(toks) == 1:
                 if len(norm) < 4:

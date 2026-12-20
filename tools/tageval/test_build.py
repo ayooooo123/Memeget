@@ -119,7 +119,7 @@ def test_build_writes_contract_files(tmp_path):
 
 
 def test_vocab_surfaces_exclude_held_out_only_aliases():
-    # "reaction image" appears in train; compact alias "reactionimage" appears ONLY in a test record.
+    # Forward case: "reaction image" in train, compact alias "reactionimage" ONLY in eval.
     recs = [
         rec(0, ["reaction image"], split="train", source="s1"),
         rec(1, ["reaction image"], split="train", source="s1"),
@@ -131,6 +131,28 @@ def test_vocab_surfaces_exclude_held_out_only_aliases():
     entry = next(e for e in vj["labels"] if e["label"] == "reaction image")
     assert entry["surfaces"] == ["reaction image"]
     assert "reactionimage" not in entry["surfaces"]
+
+
+def test_canonical_name_and_folding_ignore_held_out_counts():
+    # Reverse case: train has "reactionimage" x2, eval has "reaction image" x3.
+    # Canonical spelling MUST come from train ("reactionimage"), not held-out majority ("reaction image").
+    # Also test plural folding: train has "widgets" x2, eval has singular "widget" x3 -> must NOT fold
+    # train's "widgets" onto held-out-only "widget".
+    recs = [
+        rec(0, ["reactionimage", "widgets"], split="train", source="s1"),
+        rec(1, ["reactionimage", "widgets"], split="train", source="s1"),
+        rec(2, ["reaction image", "widget"], split="eval", source="s1"),
+        rec(3, ["reaction image", "widget"], split="eval", source="s1"),
+        rec(4, ["reaction image", "widget"], split="eval", source="s1"),
+    ]
+    vj, rows, _ = build.build(recs, EMPTY_VOCAB, FILTERS, min_train=2)
+    by_lab = {e["label"]: e for e in vj["labels"]}
+    assert "reactionimage" in by_lab and "reaction image" not in by_lab
+    assert by_lab["reactionimage"]["surfaces"] == ["reactionimage"]
+    # Held-out rows with "reaction image" still resolve onto train canonical "reactionimage".
+    assert all("reactionimage" in r["tags"] for r in rows[2:])
+    assert "widgets" in by_lab and "widget" not in by_lab
+    assert by_lab["widgets"]["surfaces"] == ["widgets"]
 
 
 def test_ifunny_comments_join_every_post_of_an_image(tmp_path):
