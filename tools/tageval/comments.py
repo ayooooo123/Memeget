@@ -77,8 +77,9 @@ _AMBIGUOUS_1W_PROSE = frozenset({
     "nope", "summer", "friday", "wednesday", "twilight", "community", "cancer",
     "lean", "drank", "taco", "tacos", "stars", "skull", "skulls", "onion",
     "onions", "pump", "pumps", "changes", "problems", "radiation", "christ",
-    "league", "smash", "paris", "santa", "trap", "drive", "chart", "reboot",
-    "frozen", "africa", "portal", "ninja", "cows", "fate",
+    "jesus", "league", "smash", "paris", "santa", "trap", "drive", "chart",
+    "reboot", "frozen", "africa", "portal", "ninja", "cows", "fate", "mine",
+    "fancy", "awake", "harry", "sketch", "poland",
 })
 
 
@@ -123,7 +124,7 @@ class ExtractorModel:
     min_words: int = 3
     min_chars: int = 12
     topic_min_lift: float = 30.0
-    identity_min_lift: float = 40.0
+    identity_min_lift: float = 25.0
     max_n: int = 5
 
 
@@ -159,13 +160,13 @@ def fit(
     *,
     train_split: str = "train",
     boilerplate_min_memes: int = 5,
-    top_stop_n: int = 250,
-    max_1w_df: float = 0.0010,
-    max_2w_df: float = 0.0005,
+    top_stop_n: int = 150,
+    max_1w_df: float = 0.008,
+    max_2w_df: float = 0.005,
     min_words: int = 3,
     min_chars: int = 12,
     topic_min_lift: float = 30.0,
-    identity_min_lift: float = 40.0,
+    identity_min_lift: float = 25.0,
     max_n: int = 5,
 ) -> ExtractorModel:
     """Fit boilerplate, prose-frequency filters, and label burstiness on ``train_split`` rows only."""
@@ -276,7 +277,7 @@ def fit(
     if len(train_rows) >= 50 and identity_min_lift > 0:
         rejected_identities = {
             lab for lab, df in single_df.items()
-            if category.get(lab, "topic") in IDENTITY_CATEGORIES and df >= 5 and lift[lab] < identity_min_lift
+            if category.get(lab, "topic") in IDENTITY_CATEGORIES and df >= 25 and lift[lab] < identity_min_lift
         }
         if rejected_identities:
             surf_by_n = {
@@ -455,7 +456,7 @@ def extract_dataset(
     all_rows: bool = False,
     min_comments: int = 2,
     topic_min_lift: float = 30.0,
-    identity_min_lift: float = 40.0,
+    identity_min_lift: float = 25.0,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Fit on train rows only, then extract comment intelligence for every row with comments (or all rows)."""
     model = fit(rows, vocab, topic_min_lift=topic_min_lift, identity_min_lift=identity_min_lift)
@@ -561,8 +562,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--min-comments", type=int, default=2, help="minimum distinct clean comments per extracted tag")
     ap.add_argument("--topic-min-lift", type=float, default=30.0,
                     help="train-fit burstiness lift cutoff for non-identity topic tags")
-    ap.add_argument("--identity-min-lift", type=float, default=40.0,
-                    help="train-fit burstiness lift cutoff for identity tags with >=5 train memes")
+    ap.add_argument("--identity-min-lift", type=float, default=25.0,
+                    help="train-fit burstiness lift cutoff for identity tags with >=25 train memes")
     ap.add_argument("--include-context", action="store_true",
                     help="include sanitized comment text and free-text pattern snippets (local-only, not anonymized)")
     ap.add_argument("--all-rows", action="store_true", help="emit rows even when they have no comments")

@@ -32,8 +32,8 @@ AMBIGUOUS_ALIASES: frozenset[str] = frozenset({
     "changes", "cracked", "paris", "radiation", "problem", "problems", "kermit", "map", "bot",
     "now", "inside", "trick", "gag", "prank", "sheep", "transformation", "surprise", "bomb",
     "knockout", "blurry", "socks", "place", "snap", "wanda", "dorothy", "post", "spam", "white",
-    "christ", "league", "smash", "fate", "drank", "syrup", "the boy", "the boys", "theboys",
-    "santa", "dream", "dreams", "clay",
+    "christ", "jesus", "league", "smash", "fate", "drank", "syrup", "the boy", "the boys", "theboys",
+    "santa", "dream", "dreams", "clay", "awake",
 })
 
 

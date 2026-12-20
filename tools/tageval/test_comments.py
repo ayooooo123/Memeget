@@ -470,11 +470,11 @@ def test_identity_min_lift_filters_high_df_low_lift_but_keeps_high_lift_and_rare
         ],
     }
     # 210 train rows (>= 50 gate):
-    # - "noisy entity" appears in 1 comment on 10 train memes (df=10, multi_df=0 -> lift=0.0 < 40.0) -> rejected
-    # - "bursty entity" appears in 2 comments on 5 train memes (df=5, multi_df=5 -> lift=42.0 >= 40.0) -> kept
-    # - "rare entity" appears on 2 train memes (df=2 < 5, multi_df=0 -> lift=0.0) -> kept because df < 5
+    # - "noisy entity" appears in 1 comment on 30 train memes (df=30 >= 25, multi_df=0 -> lift=0.0 < 25.0) -> rejected
+    # - "bursty entity" appears in 2 comments on 5 train memes (df=5, multi_df=5 -> lift=42.0 >= 25.0) -> kept
+    # - "rare entity" appears on 10 train memes (df=10 < 25, multi_df=0 -> lift=0.0) -> kept because df < 25
     train_rows = []
-    for i in range(10):
+    for i in range(30):
         train_rows.append({
             "id": f"ifunny:noisy{i}", "split": "train", "group": i, "tags": [],
             "comments": [_cmt(f"mentioning noisy entity once in meme {i}")],
@@ -487,20 +487,20 @@ def test_identity_min_lift_filters_high_df_low_lift_but_keeps_high_lift_and_rare
                 _cmt(f"yeah bursty entity shows up again in meme {i}"),
             ],
         })
-    for i in range(2):
+    for i in range(10):
         train_rows.append({
             "id": f"ifunny:rare{i}", "split": "train", "group": 200 + i, "tags": [],
             "comments": [_cmt(f"rare entity appears once in meme {i}")],
         })
-    for i in range(193):
+    for i in range(165):
         train_rows.append({
             "id": f"ifunny:bg{i}", "split": "train", "group": 300 + i, "tags": [],
             "comments": [_cmt(f"ordinary background discussion number {i} here")],
         })
 
-    model = comments.fit(train_rows, vocab, top_stop_n=0, max_2w_df=1.0, identity_min_lift=40.0)
+    model = comments.fit(train_rows, vocab, top_stop_n=0, max_2w_df=1.0, identity_min_lift=25.0)
     assert model.lift["noisy entity"] == 0.0
-    assert model.lift["bursty entity"] >= 40.0
+    assert model.lift["bursty entity"] >= 25.0
     assert model.lift["rare entity"] == 0.0
 
     test_row = {
