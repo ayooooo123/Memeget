@@ -64,3 +64,22 @@ def test_candidate_labels_skip_meta():
     vocab = {"labels": [{"label": "cat", "flags": []}, {"label": "featured", "flags": ["meta"]},
                         {"label": "dog"}]}
     assert candidate_labels(vocab) == ["cat", "dog"]
+
+
+@pytest.mark.parametrize("arch,hidden", [("linear", None), ("mlp", 16)])
+def test_head_scores_load_saved_heads(tmp_path, arch, hidden):
+    torch = pytest.importorskip("torch")
+    from colab_train_head import build_head, save_head
+    from taggers import _head_scores
+
+    torch.manual_seed(0)
+    model = build_head(8, 3, arch, hidden or 0).eval()
+    save_head(tmp_path, model, {"labels": ["a", "b", "c"], "encoder": "enc", "dim": 8, "arch": arch, "hidden": hidden})
+    q = np.random.default_rng(0).standard_normal((4, 8)).astype(np.float32)
+    scores, names = _head_scores(tmp_path, q, "enc")
+    with torch.no_grad():
+        want = torch.sigmoid(model(torch.from_numpy(q))).numpy()
+    assert names == ["a", "b", "c"]
+    np.testing.assert_allclose(scores, want, rtol=1e-6)
+    with pytest.raises(SystemExit):
+        _head_scores(tmp_path, q, "other")

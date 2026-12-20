@@ -125,32 +125,15 @@ def _head_scores(head_dir: Path, query: np.ndarray, encoder_name: str) -> tuple[
     """Sigmoid scores of the train_head.py head and its label order (head.json['labels'])."""
     import torch
 
-    meta = json.loads((head_dir / "head.json").read_text(encoding="utf-8"))
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from colab_train_head import load_head
+
+    model, meta = load_head(head_dir)
     if meta.get("encoder") not in (None, encoder_name):
         raise SystemExit(f"head was trained on {meta['encoder']!r}, not {encoder_name!r}")
-    obj = torch.load(head_dir / "head.pt", map_location="cpu", weights_only=False)
-    model = obj if isinstance(obj, torch.nn.Module) else _module_from_state(obj, torch)
-    model.eval()
     with torch.no_grad():
         logits = model(torch.from_numpy(np.ascontiguousarray(query, dtype=np.float32)))
     return torch.sigmoid(logits).numpy().astype(np.float32), list(meta["labels"])
-
-
-def _module_from_state(obj, torch):
-    """Linear stack (ReLU between layers) from a state_dict, or a dict holding one under 'state_dict'."""
-    state = obj.get("state_dict", obj)
-    weights = [k for k, v in state.items() if k.endswith("weight") and v.ndim == 2]
-    if not weights:
-        raise SystemExit("head.pt holds no Linear weights")
-    layers: list = []
-    for i, key in enumerate(weights):
-        w = state[key]
-        lin = torch.nn.Linear(w.shape[1], w.shape[0], bias=key[:-len("weight")] + "bias" in state)
-        lin.weight.data.copy_(w)
-        if lin.bias is not None:
-            lin.bias.data.copy_(state[key[:-len("weight")] + "bias"])
-        layers += [lin] if i == len(weights) - 1 else [lin, torch.nn.ReLU()]
-    return torch.nn.Sequential(*layers)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
