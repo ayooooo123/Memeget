@@ -1,8 +1,9 @@
 """Tag-eval scorer: how many of the tags a tagger adds to one meme image are correct.
 
 Silver labels (manifest ``tags``) are PARTIAL: a predicted tag missing from silver is "unverified", not wrong, so
-silver precision is a lower bound. Human-checked gold rows (``--gold``) override silver tags for their ids and give
-true precision. numpy only.
+silver precision is agreement with source tags, not a bound on true precision (source tags can also be wrong).
+Human-checked gold rows (``--gold``) override silver tags for their ids; they give true precision only when a person
+judged every predicted tag. numpy only.
 
     score.py [score] P.jsonl --data OUT [--split test] [--gold gold.jsonl] [--out report.json]
     score.py compare A.jsonl B.jsonl --data OUT [--split test] [--gold gold.jsonl] [--out compare.json]

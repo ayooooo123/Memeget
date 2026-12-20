@@ -4,8 +4,9 @@ Question: **given one meme image, which tags does a tagger add, and how many are
 
 The labels are silver: poster hashtags (iFunny) and scraped tags (basedmemes, KYM, memedepot), mapped to one
 vocabulary. Silver labels are partial. A predicted tag that is missing from silver is "unverified", not wrong, so
-the scorer leads with recall and ranking metrics. Precision against silver is a lower bound. A `--gold` file of
-human-checked rows gives true precision for those rows.
+the scorer leads with recall and ranking metrics. Precision against silver is agreement with source tags, not a
+bound on true precision: source tags can be wrong as well as missing. True precision needs a `--gold` file whose
+rows a person judged for every predicted tag.
 
 ## Pipeline
 
