@@ -17,8 +17,8 @@ Output schema (one JSON object per row with comments, or every row with ``--all-
        "n_comments": 3, "smiles": 42, "lift": 38.4, "evidence": [0, 2, 5]}
     ],
     "signals": [
-      {"kind": "sauce", "value": "The Flying Nun", "smiles": 17, "evidence": 1},
-      {"kind": "ai_generated", "value": "ai slop", "smiles": 12, "evidence": 3}
+      {"kind": "sauce", "value": "The Flying Nun", "smiles": 17, "evidence": [1]},
+      {"kind": "ai_claim", "value": "ai_claim", "n_comments": 2, "smiles": 18, "evidence": [3, 7]}
     ],
     "context": [{"index": 0, "smiles": 17, "text": "For context ..."}]   # omitted unless --include-context
   }
@@ -260,12 +260,12 @@ def sanitize_comments(
         if not key:
             dropped["short"] += 1
             continue
-        if key in model.boilerplate:
+        toks = _tokenize_clean(clean)
+        # Explicit signals ("ai slop", "sauce: X", "X mentioned") survive boilerplate and short-comment drops.
+        is_explicit = bool(_AI_RE.search(clean) or _SAUCE_RE.search(clean) or _MENTIONED_RE.search(clean))
+        if not is_explicit and key in model.boilerplate:
             dropped["boilerplate"] += 1
             continue
-        toks = _tokenize_clean(clean)
-        # Allow short explicit signals ("ai slop", "sauce: X") to survive short-comment filtering.
-        is_explicit = bool(_AI_RE.search(clean) or _SAUCE_RE.search(clean) or _MENTIONED_RE.search(clean))
         if not is_explicit and (len(key) < model.min_chars or len(toks) < model.min_words):
             dropped["short"] += 1
             continue
@@ -286,18 +286,18 @@ def _extract_patterns(
 ) -> list[dict[str, Any]]:
     """Run high-precision syntactic patterns over sanitized comments.
 
-    Closed-class flags (``ai_generated``) emit a normalized token always. Free-text captures
-    (``sauce``, ``called``, ``mentioned``, ``context``) are emitted only when ``include_free_text=True`` so the
-    default artifact leaks zero raw commenter prose.
+    Closed-class commenter claims (``ai_claim`` — commenters alleging AI origin, not verified) emit a normalized
+    token always with all matching comment indices. Free-text captures (``sauce``, ``called``, ``mentioned``,
+    ``context``) are emitted only when ``include_free_text=True`` so the default artifact leaks zero raw prose.
     """
     signals: list[dict[str, Any]] = []
-    seen_ai = False
+    ai_evidence: list[int] = []
+    ai_smiles = 0
     seen_vals: set[tuple[str, str]] = set()
     for c in comments:
-        m_ai = _AI_RE.search(c.text)
-        if m_ai and not seen_ai:
-            signals.append({"kind": "ai_generated", "value": "ai_generated", "smiles": c.smiles, "evidence": c.index})
-            seen_ai = True
+        if _AI_RE.search(c.text):
+            ai_evidence.append(c.index)
+            ai_smiles += max(c.smiles, 0)
         if not include_free_text:
             continue
         for kind, rx in (("sauce", _SAUCE_RE), ("called", _CALLED_RE), ("mentioned", _MENTIONED_RE),
@@ -314,7 +314,15 @@ def _extract_patterns(
             if k in seen_vals:
                 continue
             seen_vals.add(k)
-            signals.append({"kind": kind, "value": val, "smiles": c.smiles, "evidence": c.index})
+            signals.append({"kind": kind, "value": val, "smiles": c.smiles, "evidence": [c.index]})
+    if ai_evidence:
+        signals.insert(0, {
+            "kind": "ai_claim",
+            "value": "ai_claim",
+            "n_comments": len(ai_evidence),
+            "smiles": ai_smiles,
+            "evidence": ai_evidence,
+        })
     return signals
 
 

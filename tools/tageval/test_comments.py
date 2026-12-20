@@ -32,35 +32,40 @@ def test_sanitize_strips_urls_handles_emails_and_phones():
 
 
 def test_boilerplate_and_short_reactions_dropped_while_explicit_signals_survive():
-    # Repeated boilerplate appears across 5 distinct train memes -> learned as boilerplate.
+    # Both "hell yeah brother" and "ai slop" appear across 5 distinct train memes -> both enter model.boilerplate.
     train_rows = [
         {"id": f"ifunny:t{i}", "split": "train", "group": i, "tags": [],
-         "comments": [_cmt("hell yeah brother", smiles=10), _cmt("some unique sentence about nothing here")]}
+         "comments": [_cmt("hell yeah brother", smiles=10), _cmt("ai slop", smiles=8),
+                      _cmt(f"some unique sentence {i} about nothing here")]}
         for i in range(5)
     ]
     model = comments.fit(train_rows, _vocab(), boilerplate_min_memes=5)
     assert "hell yeah brother" in model.boilerplate
+    assert "ai slop" in model.boilerplate
 
     row = {
         "id": "ifunny:x1", "split": "test", "group": 99, "tags": ["original_poster_tag"],
         "comments": [
-            _cmt("https://ifunny.co/picture/reaction1", smiles=50),   # 0: url_only
-            _cmt("Hell yeah brother!", smiles=20),                    # 1: boilerplate
-            _cmt("nice", smiles=15),                                  # 2: short
-            _cmt("ai slop", smiles=12),                               # 3: short but explicit AI signal -> kept
+            _cmt("https://ifunny.co/picture/reaction1", smiles=50),      # 0: url_only
+            _cmt("Hell yeah brother!", smiles=20),                       # 1: boilerplate -> dropped
+            _cmt("nice", smiles=15),                                     # 2: short -> dropped
+            _cmt("ai slop", smiles=12),                                  # 3: in boilerplate + short, explicit -> kept
             _cmt("Pokemon crystal is the best Pokemon game", smiles=9),  # 4: substantive
             _cmt("I still play Pokemon every weekend", smiles=4),        # 5: substantive
+            _cmt("clearly AI generated trash", smiles=6),                # 6: second AI claim -> aggregated
         ],
     }
     rec = comments.extract_row(row, model, include_context=False)
     assert rec["dropped"] == {"url_only": 1, "boilerplate": 1, "short": 1}
-    assert rec["n_raw_comments"] == 6 and rec["n_clean_comments"] == 3
+    assert rec["n_raw_comments"] == 7 and rec["n_clean_comments"] == 4
     # Poster tags are never mutated or copied into rec["tags"].
     assert row["tags"] == ["original_poster_tag"]
     assert [t["label"] for t in rec["tags"]] == ["pokemon"]
     assert rec["tags"][0]["evidence"] == [4, 5]
     assert rec["tags"][0]["smiles"] == 13
-    assert rec["signals"] == [{"kind": "ai_generated", "value": "ai_generated", "smiles": 12, "evidence": 3}]
+    assert rec["signals"] == [{
+        "kind": "ai_claim", "value": "ai_claim", "n_comments": 2, "smiles": 18, "evidence": [3, 6],
+    }]
 
 
 def test_default_output_leaks_zero_raw_comment_text():
