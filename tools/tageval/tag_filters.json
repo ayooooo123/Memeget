@@ -1,0 +1,62 @@
+{
+  "_doc": "Tag filters for build.py. Each term is matched on its normalized form (labels.norm_label) and its compact form (vocab.compact_form), so 'funny memes' also catches 'funnymemes' and '#Funny_Memes'. Terms containing * ? or [ are fnmatch patterns on the normalized form only. meta: feature-bait, site and engagement words (excluded from tags). nsfw: adult hashtags (kept as tags, row flagged nsfw). drop: stopwords and junk (excluded). no_fold: plural surfaces that must not fold onto their singular.",
+  "meta": [
+    "meme", "memes", "a meme", "memesdaily", "memes daily", "daily memes", "dailymemes", "dank", "dank meme", "dank memes",
+    "funny", "funny memes", "funny meme", "funny shit", "funny af", "funny pics", "funny pictures", "funny video", "best memes", "bestmemes",
+    "lol", "lmao", "lmfao", "rofl", "haha", "hahaha", "xd", "humor", "humour", "comedy", "joke", "jokes", "relatable",
+    "ifunny", "ifunny top", "ifunnytop", "midifunny", "ifunny cleanup", "ifunncleanup", "lols box", "lolsbox", "noon", "noony",
+    "feature", "features", "featured", "feature worthy", "featureworthy", "featureme", "feature me", "alternate features",
+    "alternative features", "alt features", "10at10", "10 at 10", "the new 10", "thenew10", "cartoon of the day",
+    "viral", "viral video", "viral videos", "virals", "make this viral", "blow this up", "trending", "fyp", "foryou", "for you",
+    "for you page", "algorithm", "feed", "the algorithm", "repost", "reposts", "oc", "original content", "shitpost",
+    "shitposting", "shitposts", "memelord", "meme lord", "memer", "upvote", "follow", "follow me", "like", "likes",
+    "share", "subscribe", "comment", "comments", "tag", "tags", "hashtag", "test", "testing", "collection",
+    "blacklist", "kym special", "single topic blog", "participatory media", "participatory", "crowdsourcing", "pr",
+    "fpy", "fummymemes", "funnymeme", "funnyvideos", "funnyvideos2024", "funnyvideos2025", "funnyvideos2026",
+    "collective", "deepifunny", "ifunnypro", "ifunnycollective", "americasbestpicsandvideos",
+    "firstfeat", "firstfeature", "tagwhoring", "tagsarefuckingretarded", "popular", "entertainment",
+    "smile", "hilarious", "laugh", "laughs", "laughing", "best", "funniest", "reblog", "replying",
+    "poniesincollective",
+    "* of [12][0-9][0-9][0-9]",
+    "memes of [12][0-9][0-9][0-9]",
+    "[12][0-9][0-9][0-9] memes",
+    "* memes [12][0-9][0-9][0-9]",
+    "*memes202[0-9]",
+    "*memes[12][0-9][0-9][0-9]",
+    "januarymemes*", "februarymemes*", "marchmemes*", "aprilmemes*", "maymemes*", "junememes*",
+    "julymemes*", "augustmemes*", "septembermemes*", "octobermemes*", "novembermemes*", "decembermemes*"
+  ],
+  "nsfw": [
+    "nsfw", "porn", "porno", "pornography", "xxx", "nude", "nudes", "nudity", "naked", "lewd", "lewds", "ecchi", "hentai",
+    "rule 34", "rule34", "r34", "ahegao", "futanari", "futa", "yiff", "boobs", "tits", "titties", "onlyfans", "only fans",
+    "sex", "sexy", "sexyaf", "sexy af", "horny", "slut", "sluts", "fetish", "fetishes", "kink", "kinks", "kinky",
+    "kinky rp", "kinkyrp", "bdsm", "bondage", "femdom", "femdom love", "femdomlove", "flr", "malesub", "male sub",
+    "submissive", "submisive", "mistress", "domme", "pegging", "cuckold", "cuckolding", "goon", "gooning", "gooner",
+    "sph", "humiliation", "humilation", "chastity", "chastity cage", "chastitycage", "chastity caption",
+    "chastitycaption", "locked", "locked up", "lockedup", "locktober", "loctober", "semen retention", "semenretention",
+    "sissy", "siss", "sissies", "sissification", "sissfication", "sissy chastity", "sissychastity", "feminization",
+    "forced feminization", "femboy", "femboys", "crossdressing", "crossdresser", "petplay", "pet play", "hypno", "hypnosis", "hypnotized",
+    "feet fetish", "feetfetish", "foot fetish", "footfetish", "littlespace", "littlspace", "ddlg", "horsesex",
+    "bestiality", "zoophilia", "goodboy", "smallboi", "humanatm", "clop", "oppai", "ecch1", "2lewd4you"
+  ],
+  "drop": [
+    "a", "an", "the", "and", "or", "of", "in", "on", "at", "to", "by", "with", "from", "for", "is", "it", "its", "be",
+    "this", "that", "my", "me", "you", "your", "i", "we", "us", "he", "she", "they", "up", "down", "out", "under",
+    "behind", "no", "yes", "not", "so", "too", "very", "just", "all", "some", "something", "nothing", "what", "why",
+    "how", "who", "do", "did", "does", "one", "two", "single", "big", "small", "huge", "open", "good", "bad", "best",
+    "cool", "nice", "fun", "damn", "wtf", "omg", "idk", "lmk", "smh", "true", "real", "facts", "mood", "same",
+    "interesting", "random", "stuff", "things", "thing", "misc", "other", "others", "etc", "general", "new", "old",
+    "life", "time", "work", "today", "now", "post", "posts", "pic", "pics", "picture", "pictures", "photo", "photos",
+    "image", "images", "img", "gif", "gifs", "video", "videos", "vid", "text", "screenshot", "screenshots", "edit",
+    "edits", "label", "caption", "background", "style", "media", "content", "untitled", "unknown", "none", "null",
+    "nan", "undefined", "anime (title", "manga (title", "video game (title", "cartoon (title", "* (title",
+    "* (name", "* (name)", "*(title", "* (title)", "musician (name", "politician (name", "actor (name", "stoner(title"
+  ],
+  "no_fold": [
+    "news", "physics", "mathematics", "politics", "economics", "series", "species", "sims", "olympics", "pens",
+    "lens", "bus", "gas", "christmas", "texas", "kansas", "arkansas", "paris", "atlas", "chaos", "corpus", "this",
+    "is", "us", "yes", "as", "his", "has", "was", "minus", "plus", "bonus", "virus", "status", "campus", "cactus",
+    "genius", "jesus", "venus", "uranus", "chris", "boris", "mars", "jules", "james", "charles", "wales", "jones",
+    "simpsons", "the simpsons", "avengers", "transformers", "muppets", "smurfs", "powerpuff girls", "sopranos"
+  ]
+}
