@@ -89,6 +89,40 @@ class WriteTest(StoreTestCase):
         self.assertEqual(self.store.upsert_comments(first), 0)
         self.assertEqual(self.store.count("comments"), 2)
 
+    def test_upsert_comments_backfills_parent_id_and_is_reply_without_clobbering(self) -> None:
+        # Older import stored reply r1 without parent_id / is_reply.
+        self.store.upsert_comments([
+            {"id": "p1", "content_id": "M1", "text": "parent", "smiles": 10},
+            {"id": "r1", "content_id": "M1", "text": "old reply", "smiles": 5, "parent_id": "", "is_reply": False},
+        ])
+        self.assertEqual({r["id"] for r in self.store.pending_reply_parents()}, {"p1", "r1"})
+        # Re-fetching r1 with its parent relationship must persist parent_id and is_reply=1.
+        self.assertEqual(self.store.upsert_comments([
+            {"id": "r1", "content_id": "M1", "text": "old reply", "smiles": 6, "parent_id": "p1", "is_reply": True},
+        ]), 0)
+        row = self.store._conn().execute("SELECT parent_id, is_reply, smiles FROM comments WHERE id = 'r1'").fetchone()
+        self.assertEqual((row["parent_id"], row["is_reply"], row["smiles"]), ("p1", 1, 6))
+        self.assertEqual([r["id"] for r in self.store.pending_reply_parents()], ["p1"],
+                         "corrected reply must no longer be treated as a pending top-level parent")
+        # A subsequent upsert lacking parent_id must not erase the known relationship.
+        self.store.upsert_comments([
+            {"id": "r1", "content_id": "M1", "text": "updated text", "smiles": 7, "parent_id": "", "is_reply": False},
+        ])
+        row2 = self.store._conn().execute("SELECT parent_id, is_reply, text FROM comments WHERE id = 'r1'").fetchone()
+        self.assertEqual((row2["parent_id"], row2["is_reply"], row2["text"]), ("p1", 1, "updated text"))
+
+    def test_pending_reply_parents_handles_over_33000_content_ids(self) -> None:
+        self.store.upsert_comments([
+            {"id": "p_low", "content_id": "M_00001", "text": "a", "smiles": 5},
+            {"id": "p_high", "content_id": "M_34999", "text": "b", "smiles": 99},
+            {"id": "p_mid", "content_id": "M_17000", "text": "c", "smiles": 40},
+            {"id": "p_other", "content_id": "OUTSIDE", "text": "d", "smiles": 500},
+        ])
+        many_ids = [f"M_{i:05d}" for i in range(35000)]
+        rows = self.store.pending_reply_parents(content_ids=many_ids, limit=2)
+        self.assertEqual([r["id"] for r in rows], ["p_high", "p_mid"],
+                         "must exceed SQLite 32,766 parameter cap while keeping global smiles DESC and limit")
+
     def test_a_comment_check_survives_and_updates_in_place(self) -> None:
         self.store.mark_comment_check("M1", "empty")
         self.assertEqual(self.store.comment_checked_ids(), {"M1"})

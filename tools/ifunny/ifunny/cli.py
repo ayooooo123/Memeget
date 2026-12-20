@@ -26,6 +26,7 @@ Commands
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import sys
@@ -243,6 +244,8 @@ def _crawl_comments(store: Store, args, log) -> dict:
         )
     except (comments_mod.CommentsUnavailable, Unauthorized) as err:
         return summary("unknown", str(err))
+    except (OSError, http.client.HTTPException, TransportError) as err:
+        return summary("unavailable", f"{type(err).__name__}: {err}")
     except RunStopped as err:
         return summary(robots, stopped=str(err))
     finally:
@@ -329,6 +332,23 @@ def _parse_id_args(args) -> list[str] | None:
 
 
 def _cmd_comments_replies(args, store: Store, log) -> int:
+    if args.source != "app":
+        _emit({
+            "mode": "replies",
+            "parents": 0,
+            "tried": 0,
+            "failed": 0,
+            "replies_fetched": 0,
+            "comments_new": 0,
+            "settled": 0,
+            "errors": [
+                f"--replies-only only supports --source app (got --source {args.source!r}); "
+                "the v1 token route has no reply endpoint"
+            ],
+            "source": args.source,
+            "robots": "not read",
+        })
+        return 2
     content_ids = _parse_id_args(args)
     parent_rows = store.pending_reply_parents(content_ids=content_ids, limit=int(args.limit))
     parents = [(row["content_id"], row["id"]) for row in parent_rows]
@@ -368,7 +388,7 @@ def _cmd_comments_replies(args, store: Store, log) -> int:
 
     robots = "not read" if args.ignore_robots else "allowed"
     try:
-        for content_id, comment_id, items, error in comments_mod.fetch_replies(
+        for content_id, comment_id, items, error, complete in comments_mod.fetch_replies(
             parents,
             client,
             limit=args.page_size,
@@ -376,18 +396,21 @@ def _cmd_comments_replies(args, store: Store, log) -> int:
             log=log,
         ):
             tried += 1
+            if items:
+                replies_fetched += len(items)
+                stored += comments_mod.store_comments(store, content_id, items)
             if error:
                 errors.append(f"{content_id}/{comment_id}: {error}")
                 if error.startswith("NotFound:"):
                     store.mark_reply_check(comment_id, "missing")
                     settled += 1
                 continue
-            replies_fetched += len(items)
+            if not complete:
+                continue
             if not items:
                 store.mark_reply_check(comment_id, "empty")
                 settled += 1
                 continue
-            stored += comments_mod.store_comments(store, content_id, items)
             store.mark_reply_check(comment_id, "fetched")
     except RobotsDisallowed as err:
         _emit(result("blocked", f"robots: {err}",

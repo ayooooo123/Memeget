@@ -458,7 +458,7 @@ class RepliesTest(unittest.TestCase):
             *(EmptyBody("empty") for _ in range(limit + 2)),
         )
         rows = []
-        with self.assertRaises(RunStopped):
+        with self.assertRaises(RunStopped) as ctx:
             for row in comments_mod.fetch_comments(["m1", "m2"], client):
                 rows.append(row)
         self.assertEqual(len(rows), 1, "gathered items for m1 are yielded before RunStopped")
@@ -466,6 +466,8 @@ class RepliesTest(unittest.TestCase):
         self.assertEqual(rows[0][2], "", "meme yields its gathered top-level items with empty error")
         self.assertEqual(len(rows[0][1]), limit + 2)
         self.assertEqual(len(client.paths), 1 + limit, "stops right when empty-body streak hits threshold")
+        self.assertIn("--replies-only", str(ctx.exception),
+                      "inline reply throttle must tell operator how to resume missed reply threads")
 
     def test_fetch_replies_yields_per_parent_handles_not_found_empty_and_throttle(self) -> None:
         from ifunny.client import EmptyBody, NotFound, RunStopped
@@ -477,21 +479,121 @@ class RepliesTest(unittest.TestCase):
             NotFound("404 gone"),
         )
         out = list(comments_mod.fetch_replies([("m1", "c1"), ("m1", "c2"), ("m2", "c3")], client))
-        self.assertEqual([(cid, pid, [r["id"] for r in rs], bool(err)) for cid, pid, rs, err in out], [
-            ("m1", "c1", ["r1", "r2"], False),
-            ("m1", "c2", [], False),
-            ("m2", "c3", [], True),
+        self.assertEqual([(cid, pid, [r["id"] for r in rs], bool(err), done) for cid, pid, rs, err, done in out], [
+            ("m1", "c1", ["r1", "r2"], False, True),
+            ("m1", "c2", [], False, True),
+            ("m2", "c3", [], True, False),
         ])
         self.assertTrue(out[2][3].startswith("NotFound:"))
 
         limit = comments_mod.EMPTY_BODIES_BEFORE_STOP
         client_stop = StubClient(*(EmptyBody("empty") for _ in range(limit + 2)))
         seen = []
-        with self.assertRaises(RunStopped):
+        with self.assertRaises(RunStopped) as ctx:
             for row in comments_mod.fetch_replies([("m1", f"p{i}") for i in range(limit + 2)], client_stop):
                 seen.append(row)
         self.assertEqual(len(seen), limit)
-        self.assertTrue(all(err for _cid, _pid, _rs, err in seen))
+        self.assertTrue(all(err and not done for _cid, _pid, _rs, err, done in seen))
+        self.assertIn("--replies-only", str(ctx.exception))
+
+    def test_reply_page_rejects_missing_or_non_list_items(self) -> None:
+        for bad in (
+            {"data": {"replies": {}}},
+            {"data": {"replies": {"items": None}}},
+            {"data": {"replies": {"items": "not-a-list"}}},
+            {"data": {"replies": {"items": [], "paging": "bad"}}},
+            {"data": {"replies": {"items": [], "paging": {"cursors": "bad"}}}},
+        ):
+            with self.assertRaises(comments_mod.CommentsUnavailable):
+                comments_mod.reply_page(bad, content_id="m1", parent_id="c1")
+        # In fetch_replies, malformed payload yields an error and complete=False (never empty).
+        client = StubClient({"data": {"replies": {}}})
+        out = list(comments_mod.fetch_replies([("m1", "c1")], client))
+        self.assertEqual(len(out), 1)
+        _cid, _pid, items, err, complete = out[0]
+        self.assertEqual(items, [])
+        self.assertTrue(err and not err.startswith("NotFound:"))
+        self.assertFalse(complete)
+
+    def test_fetch_replies_page_cap_sets_complete_false(self) -> None:
+        client = StubClient(
+            reply_body([{"id": "r1", "text": "p1", "parent_comm_id": "c1"}], next_cursor="cur1", has_next=True),
+            reply_body([{"id": "r2", "text": "p2", "parent_comm_id": "c1"}], next_cursor="", has_next=False),
+        )
+        out = list(comments_mod.fetch_replies([("m1", "c1")], client, pages=1))
+        self.assertEqual(len(client.paths), 1)
+        _cid, _pid, items, err, complete = out[0]
+        self.assertEqual([r["id"] for r in items], ["r1"])
+        self.assertEqual(err, "")
+        self.assertFalse(complete, "page-capped thread with hasNext=True must not be marked complete")
+
+    def test_fetch_replies_continuation_404_keeps_page1_and_is_not_missing(self) -> None:
+        from ifunny.client import NotFound
+
+        client = StubClient(
+            reply_body([{"id": "r1", "text": "p1", "parent_comm_id": "c1"}], next_cursor="cur1", has_next=True),
+            NotFound("404 cursor expired"),
+        )
+        out = list(comments_mod.fetch_replies([("m1", "c1")], client))
+        _cid, _pid, items, err, complete = out[0]
+        self.assertEqual([r["id"] for r in items], ["r1"], "page 1 replies must not be discarded")
+        self.assertTrue(err.startswith("ContinuationNotFound:"), f"got {err!r}")
+        self.assertFalse(err.startswith("NotFound:"), "must not look like a missing parent")
+        self.assertFalse(complete)
+
+    def test_fetch_replies_detects_repeated_cursor_cycle(self) -> None:
+        client = StubClient(
+            reply_body([{"id": "r1", "text": "p1", "parent_comm_id": "c1"}], next_cursor="same", has_next=True),
+            reply_body([{"id": "r1", "text": "p1", "parent_comm_id": "c1"}], next_cursor="same", has_next=True),
+            reply_body([{"id": "r9", "text": "never"}], next_cursor="", has_next=False),
+        )
+        out = list(comments_mod.fetch_replies([("m1", "c1")], client, pages=0))
+        self.assertEqual(len(client.paths), 2, "must stop as soon as cursor repeats")
+        _cid, _pid, items, err, complete = out[0]
+        self.assertIn("repeated cursor", err)
+        self.assertFalse(complete)
+        self.assertTrue(items)
+
+    def test_fetch_replies_follows_advancing_cursor_across_zero_record_page_and_flags_missing_cursor(self) -> None:
+        # Page 1 has only entries without id (squeezed to []), but hasNext=True with a valid cursor.
+        client = StubClient(
+            reply_body([{"text": "idless entry"}], next_cursor="cur2", has_next=True),
+            reply_body([{"id": "r2", "text": "real reply", "parent_comm_id": "c1"}], next_cursor="", has_next=False),
+        )
+        out = list(comments_mod.fetch_replies([("m1", "c1")], client))
+        self.assertEqual(client.paths, [
+            "/v4/content/m1/comments/c1/replies?limit=50",
+            "/v4/content/m1/comments/c1/replies?limit=50&next=cur2",
+        ])
+        _cid, _pid, items, err, complete = out[0]
+        self.assertEqual([r["id"] for r in items], ["r2"])
+        self.assertEqual((err, complete), ("", True))
+
+        # hasNext=True with empty next cursor must report an error and complete=False.
+        client_missing_cur = StubClient(
+            reply_body([{"id": "r1", "text": "p1"}], next_cursor="", has_next=True),
+        )
+        out2 = list(comments_mod.fetch_replies([("m1", "c1")], client_missing_cur))
+        self.assertIn("without next cursor", out2[0][3])
+        self.assertFalse(out2[0][4])
+
+    def test_fetch_replies_resets_empty_streak_on_not_found_and_transport_error(self) -> None:
+        from ifunny.client import EmptyBody, NotFound, TransportError
+
+        limit = comments_mod.EMPTY_BODIES_BEFORE_STOP
+        # (limit - 1) empties, then a NotFound, then (limit - 1) empties, then TransportError, then (limit - 1) empties:
+        # none are `limit` consecutive empty bodies, so RunStopped must NOT trigger.
+        seq = (
+            [EmptyBody("e")] * (limit - 1)
+            + [NotFound("404")]
+            + [EmptyBody("e")] * (limit - 1)
+            + [TransportError("timeout")]
+            + [EmptyBody("e")] * (limit - 1)
+        )
+        client = StubClient(*seq)
+        parents = [("m1", f"p{i}") for i in range(len(seq))]
+        out = list(comments_mod.fetch_replies(parents, client))
+        self.assertEqual(len(out), len(seq), "interleaved 404/TransportError must reset empty-body streak")
 
 if __name__ == "__main__":
     unittest.main()

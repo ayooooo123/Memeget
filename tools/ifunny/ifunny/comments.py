@@ -116,7 +116,8 @@ def reply_page(body, *, content_id: str, parent_id: str = "") -> tuple[list[dict
 
     The shape is `{data: {replies: {items: [...], paging: {cursors: {next},
     hasNext: bool}}}}`. Returns `(records, next_cursor, has_more)`. A body with
-    no replies object is an error, not an empty page.
+    no replies object or a missing/non-list `items` field is an error, not an
+    empty page.
     """
     page = None
     if isinstance(body, dict):
@@ -127,13 +128,26 @@ def reply_page(body, *, content_id: str, parent_id: str = "") -> tuple[list[dict
         raise CommentsUnavailable(
             f"reply body for {content_id}/{parent_id} is not the app shape: keys {sorted(body or {})[:8]}"
         )
+    items = page.get("items")
+    if not isinstance(items, list):
+        raise CommentsUnavailable(
+            f"reply body for {content_id}/{parent_id} missing items list: keys {sorted(page)[:8]}"
+        )
     records = squeeze_comments(
-        {"data": {"comments": page.get("items") or []}},
+        {"data": {"comments": items}},
         content_id=content_id,
         parent_id=parent_id,
     )
-    paging = page.get("paging") or {}
-    cursors = paging.get("cursors") or {}
+    paging = page.get("paging")
+    if paging is None:
+        paging = {}
+    elif not isinstance(paging, dict):
+        raise CommentsUnavailable(f"reply body for {content_id}/{parent_id} has non-dict paging")
+    cursors = paging.get("cursors")
+    if cursors is None:
+        cursors = {}
+    elif not isinstance(cursors, dict):
+        raise CommentsUnavailable(f"reply body for {content_id}/{parent_id} has non-dict cursors")
     return records, str(cursors.get("next") or ""), bool(paging.get("hasNext"))
 
 
@@ -179,11 +193,10 @@ def squeeze_comments(body, *, content_id: str, parent_id: str = "") -> list[dict
     return out
 
 
-def _empty_stop(count: int) -> RunStopped:
+def _empty_stop(count: int, *, hint: str = "--skip-done") -> RunStopped:
     return RunStopped(
         f"{count} requests in a row answered with an empty body: the comment route "
-        "is not serving, most likely a throttle. Stored rows are kept; resume later with "
-        "--skip-done"
+        f"is not serving, most likely a throttle. Stored rows are kept; resume later with {hint}"
     )
 
 
@@ -195,20 +208,25 @@ def _fetch_reply_thread(
     limit: int = 50,
     pages: int = 0,
     empty_in_a_row: int = 0,
+    stop_hint: str = "comments --replies-only",
     log=lambda _m: None,
-) -> tuple[list[dict], str, int, RunStopped | None, Exception | None]:
+) -> tuple[list[dict], str, bool, int, RunStopped | None, Exception | None]:
     """Fetch reply pages for one parent comment.
 
     `pages == 0` follows `hasNext` until the thread ends; `pages > 0` caps at
-    that many pages. Returns `(records, error, empty_in_a_row, stop, stop_from)`.
-    Policy and identity faults (`RobotsDisallowed`, `Unauthorized`, `RunStopped`)
-    propagate immediately.
+    that many pages. Returns `(records, error, complete, empty_in_a_row, stop, stop_from)`.
+    `complete` is true only when the final page reported `hasNext=False` with no
+    error; page-capped or errored threads return `complete=False`. Policy and
+    identity faults (`RobotsDisallowed`, `Unauthorized`, `RunStopped`) propagate
+    immediately.
     """
     found: list[dict] = []
     error = ""
+    complete = False
     stop: RunStopped | None = None
     stop_from: Exception | None = None
     cursor = ""
+    seen_cursors: set[str] = set()
     page_no = 0
     max_pages = max(0, int(pages))
     while max_pages == 0 or page_no < max_pages:
@@ -218,7 +236,13 @@ def _fetch_reply_thread(
         try:
             body = client.get_json(path)
         except NotFound as err:
-            error = f"{type(err).__name__}: {err}"
+            empty_in_a_row = 0
+            if page_no == 0:
+                error = f"{type(err).__name__}: {err}"
+            else:
+                # Page 1 already proved this parent exists; a 404 on a later
+                # cursor is retryable, not a missing parent.
+                error = f"ContinuationNotFound: page {page_no + 1}: {err}"
             break
         except (RobotsDisallowed, Unauthorized, RunStopped):
             raise
@@ -226,23 +250,34 @@ def _fetch_reply_thread(
             empty_in_a_row += 1
             error = f"{type(err).__name__}: {err}"
             if empty_in_a_row >= EMPTY_BODIES_BEFORE_STOP:
-                stop, stop_from = _empty_stop(empty_in_a_row), err
+                stop, stop_from = _empty_stop(empty_in_a_row, hint=stop_hint), err
             break
         except TransportError as err:
+            empty_in_a_row = 0
             error = f"{type(err).__name__}: {err}"
             break
         empty_in_a_row = 0
         try:
-            records, cursor, has_more = reply_page(body, content_id=content_id, parent_id=comment_id)
+            records, next_cursor, has_more = reply_page(body, content_id=content_id, parent_id=comment_id)
         except CommentsUnavailable as err:
             error = str(err)
             break
         found.extend(records)
         page_no += 1
-        if not has_more or not cursor or not records:
+        if not has_more:
+            complete = True
             break
-        log(f"replies: {content_id}/{comment_id} page {page_no + 1}")
-    return found, error, empty_in_a_row, stop, stop_from
+        if not next_cursor:
+            error = f"reply paging for {content_id}/{comment_id} reported hasNext without next cursor"
+            break
+        if next_cursor in seen_cursors:
+            error = f"reply paging for {content_id}/{comment_id} repeated cursor {next_cursor!r}"
+            break
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+        if max_pages == 0 or page_no < max_pages:
+            log(f"replies: {content_id}/{comment_id} page {page_no + 1}")
+    return found, error, complete, empty_in_a_row, stop, stop_from
 
 
 def fetch_comments(
@@ -296,6 +331,7 @@ def fetch_comments(
             try:
                 body = client.get_json(path, extra_headers=extra)
             except NotFound as err:
+                empty_in_a_row = 0
                 error = f"{type(err).__name__}: {err}"
                 break
             except (RobotsDisallowed, Unauthorized, RunStopped):
@@ -311,6 +347,7 @@ def fetch_comments(
                     stop, stop_from = _empty_stop(empty_in_a_row), err
                 break
             except TransportError as err:
+                empty_in_a_row = 0
                 error = f"{type(err).__name__}: {err}"
                 break
             empty_in_a_row = 0
@@ -338,13 +375,14 @@ def fetch_comments(
                 for parent in selected:
                     if _int(parent.get("reply_count")) <= 0:
                         continue
-                    thread, thread_err, empty_in_a_row, stop, stop_from = _fetch_reply_thread(
+                    thread, thread_err, _complete, empty_in_a_row, stop, stop_from = _fetch_reply_thread(
                         meme_id,
                         parent["id"],
                         client,
                         limit=limit,
                         pages=reply_pages,
                         empty_in_a_row=empty_in_a_row,
+                        stop_hint="comments --replies-only (for remaining reply threads) and --skip-done (for remaining memes)",
                         log=log,
                     )
                     if thread:
@@ -365,24 +403,28 @@ def fetch_replies(
     limit: int = 50,
     pages: int = 0,
     log=lambda _m: None,
-) -> Iterator[tuple[str, str, list[dict], str]]:
-    """Yield `(content_id, comment_id, replies, error)` for each parent pair.
+) -> Iterator[tuple[str, str, list[dict], str, bool]]:
+    """Yield `(content_id, comment_id, replies, error, complete)` for each parent.
 
-    Never raises per parent except on policy/identity faults or the empty-body
-    throttle stop (yielding the failing parent before raising `RunStopped`).
+    `replies` includes any pages fetched before a continuation error or page
+    cap; `complete` is true only when the thread reached `hasNext=False` with no
+    error. Never raises per parent except on policy/identity faults or the
+    empty-body throttle stop (yielding the failing parent before raising
+    `RunStopped`).
     """
     empty_in_a_row = 0
     for content_id, comment_id in parents:
-        found, error, empty_in_a_row, stop, stop_from = _fetch_reply_thread(
+        found, error, complete, empty_in_a_row, stop, stop_from = _fetch_reply_thread(
             content_id,
             comment_id,
             client,
             limit=limit,
             pages=pages,
             empty_in_a_row=empty_in_a_row,
+            stop_hint="comments --replies-only",
             log=log,
         )
-        yield content_id, comment_id, ([] if error else found), error
+        yield content_id, comment_id, found, error, complete
         if stop is not None:
             raise stop from stop_from
 

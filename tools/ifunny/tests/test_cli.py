@@ -193,6 +193,34 @@ class CrawlCliTest(CliTestCase):
             api_server.shutdown()
             api_server.server_close()
 
+    def test_crawl_keeps_results_when_comment_host_robots_connection_fails(self) -> None:
+        # Allocate a closed ephemeral port so connecting for /robots.txt raises ConnectionRefusedError (OSError).
+        import socket
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        dead_port = sock.getsockname()[1]
+        sock.close()
+
+        self.server.behaviour = lambda handler: _reply(handler, 200, "text/html", state_page(FEED_ITEMS))
+        code, payload = self.run_cli(
+            "crawl",
+            "--base", self.server.base,
+            "--comments-api-base", f"http://127.0.0.1:{dead_port}",
+            "--rate", "1000",
+            "--retries", "1",
+            "--timeout", "2",
+            "--no-cache",
+            "--categories", "gaming",
+            "--no-channels",
+            "--no-top",
+            "--no-tag-index",
+        )
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(payload["store"]["memes"], 2, "crawl results must be preserved")
+        self.assertEqual(payload["comments"]["robots"], "unavailable")
+        self.assertEqual(payload["comments"]["tried"], 0)
+        self.assertTrue(payload["comments"]["errors"])
+
     def test_routes_lists_what_a_crawl_would_do(self) -> None:
         code, payload = self.run_cli("routes", "--categories", "gaming,memes")
         self.assertEqual(code, 0)
@@ -481,6 +509,87 @@ class QueryCliTest(CliTestCase):
             checks = {r["comment_id"]: r["status"] for r in store.iter_reply_checks()}
             self.assertEqual(checks, {"p_hi": "fetched", "p_empty": "empty", "p_404": "missing"})
             self.assertEqual([r["id"] for r in store.pending_reply_parents()], ["p_other"])
+        finally:
+            store.close()
+
+    def test_comments_replies_only_rejects_token_source_without_requests(self) -> None:
+        mark = len(self.server.requests)
+        code, payload = self.run_cli(
+            "comments", "--replies-only", "--source", "token", "--api-token", "secret",
+            "--api-base", self.server.base, "--ignore-robots",
+        )
+        self.assertEqual(code, 2, payload)
+        self.assertEqual(payload["source"], "token")
+        self.assertIn("--source app", payload["errors"][0])
+        self.assertEqual(self.paths_since(mark), [], "no HTTP request may be sent")
+
+    def test_comments_replies_only_page_cap_and_continuation_404_remain_pending(self) -> None:
+        path = os.path.join(self.tmp, "seed_cap.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump([
+                {"id": "p_cap", "content_id": "AAA111", "text": "two pages", "smiles": 50},
+                {"id": "p_c404", "content_id": "AAA111", "text": "page2 404", "smiles": 40},
+            ], fh)
+        self.assertEqual(self.run_cli("import", path)[0], 0)
+
+        def behaviour(handler):
+            if handler.path == "/v4/content/AAA111/comments/p_cap/replies?limit=50":
+                return _reply(handler, 200, "application/json", json.dumps({
+                    "data": {"replies": {
+                        "items": [{"id": "r_cap_1", "text": "page 1", "parent_comm_id": "p_cap", "is_reply": True}],
+                        "paging": {"cursors": {"next": "cur2"}, "hasNext": True},
+                    }}
+                }))
+            if handler.path == "/v4/content/AAA111/comments/p_cap/replies?limit=50&next=cur2":
+                return _reply(handler, 200, "application/json", json.dumps({
+                    "data": {"replies": {
+                        "items": [{"id": "r_cap_2", "text": "page 2", "parent_comm_id": "p_cap", "is_reply": True}],
+                        "paging": {"cursors": {"next": ""}, "hasNext": False},
+                    }}
+                }))
+            if handler.path == "/v4/content/AAA111/comments/p_c404/replies?limit=50":
+                return _reply(handler, 200, "application/json", json.dumps({
+                    "data": {"replies": {
+                        "items": [{"id": "r_c404_1", "text": "p1 kept", "parent_comm_id": "p_c404", "is_reply": True}],
+                        "paging": {"cursors": {"next": "badcur"}, "hasNext": True},
+                    }}
+                }))
+            if handler.path == "/v4/content/AAA111/comments/p_c404/replies?limit=50&next=badcur":
+                return _reply(handler, 404, "text/plain", "cursor gone")
+            return _reply(handler, 404, "text/plain", f"unexpected {handler.path}")
+
+        self.server.behaviour = behaviour
+        # First run with --reply-pages 1: p_cap stores r_cap_1 but stays unchecked (not complete).
+        code1, p1 = self.run_cli(
+            "comments", "--replies-only", "--ids", "AAA111", "--limit", "1", "--reply-pages", "1",
+            "--api-base", self.server.base, "--ignore-robots", "--rate", "1000",
+        )
+        self.assertEqual(code1, 0, p1)
+        self.assertEqual((p1["replies_fetched"], p1["comments_new"]), (1, 1))
+
+        from ifunny.store import Store
+        store = Store(self.db)
+        try:
+            self.assertEqual(store.reply_checked_ids(), set(), "page-capped parent must stay unchecked")
+        finally:
+            store.close()
+
+        # Second uncapped run: p_cap finishes both pages and becomes 'fetched';
+        # p_c404 stores page 1 (r_c404_1), reports an error, and is NOT marked 'missing'.
+        code2, p2 = self.run_cli(
+            "comments", "--replies-only", "--ids", "AAA111", "--limit", "0", "--reply-pages", "0",
+            "--api-base", self.server.base, "--ignore-robots", "--rate", "1000", "--retries", "1",
+        )
+        self.assertEqual(code2, 1, p2)
+        self.assertEqual(p2["failed"], 1)
+        self.assertEqual(p2["settled"], 0, "continuation 404 must not settle parent as missing")
+        store = Store(self.db)
+        try:
+            checks = {r["comment_id"]: r["status"] for r in store.iter_reply_checks()}
+            self.assertEqual(checks, {"p_cap": "fetched"})
+            self.assertEqual([r["id"] for r in store.pending_reply_parents()], ["p_c404"])
+            ids_in_db = {r["id"] for r in store._conn().execute("SELECT id FROM comments").fetchall()}
+            self.assertTrue({"r_cap_1", "r_cap_2", "r_c404_1"} <= ids_in_db)
         finally:
             store.close()
 

@@ -381,7 +381,11 @@ class Store:
                                      is_reply, labels_json, collector, collected_at)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET
-                  text=excluded.text, smiles=excluded.smiles, labels_json=excluded.labels_json
+                  text=excluded.text,
+                  smiles=excluded.smiles,
+                  labels_json=excluded.labels_json,
+                  parent_id=CASE WHEN excluded.parent_id != '' THEN excluded.parent_id ELSE comments.parent_id END,
+                  is_reply=CASE WHEN excluded.is_reply = 1 OR excluded.parent_id != '' THEN 1 ELSE comments.is_reply END
                 """,
                 (
                     comment["id"],
@@ -463,24 +467,48 @@ class Store:
         content_ids: list[str] | None = None,
         limit: int = 0,
     ) -> list[sqlite3.Row]:
-        """Distinct top-level comments (`is_reply = 0`) with no `reply_checks` row."""
-        query = (
-            "SELECT DISTINCT id, content_id, smiles FROM comments c "
-            "WHERE c.is_reply = 0 "
-            "AND NOT EXISTS (SELECT 1 FROM reply_checks r WHERE r.comment_id = c.id)"
-        )
-        params: list = []
+        """Distinct top-level comments (`is_reply = 0`) with no `reply_checks` row.
+
+        When `content_ids` is supplied, stage ids in a temporary table so large
+        id files never hit SQLite's bound-parameter limit while preserving the
+        global `smiles DESC, id ASC` ordering and `LIMIT`.
+        """
+        conn = self._conn()
         if content_ids is not None:
             if not content_ids:
                 return []
-            placeholders = ",".join("?" for _ in content_ids)
-            query += f" AND c.content_id IN ({placeholders})"
-            params.extend(content_ids)
-        query += " ORDER BY c.smiles DESC, c.id ASC"
+            conn.execute("CREATE TEMP TABLE IF NOT EXISTS _filter_content_ids (id TEXT PRIMARY KEY)")
+            conn.execute("DELETE FROM _filter_content_ids")
+            conn.executemany(
+                "INSERT OR IGNORE INTO _filter_content_ids(id) VALUES(?)",
+                ((cid,) for cid in content_ids),
+            )
+            query = (
+                "SELECT DISTINCT c.id, c.content_id, c.smiles FROM comments c "
+                "JOIN _filter_content_ids f ON f.id = c.content_id "
+                "WHERE c.is_reply = 0 "
+                "AND NOT EXISTS (SELECT 1 FROM reply_checks r WHERE r.comment_id = c.id) "
+                "ORDER BY c.smiles DESC, c.id ASC"
+            )
+            params: list = []
+            if int(limit) > 0:
+                query += " LIMIT ?"
+                params.append(int(limit))
+            try:
+                return conn.execute(query, params).fetchall()
+            finally:
+                conn.execute("DELETE FROM _filter_content_ids")
+        query = (
+            "SELECT DISTINCT id, content_id, smiles FROM comments c "
+            "WHERE c.is_reply = 0 "
+            "AND NOT EXISTS (SELECT 1 FROM reply_checks r WHERE r.comment_id = c.id) "
+            "ORDER BY c.smiles DESC, c.id ASC"
+        )
+        params = []
         if int(limit) > 0:
             query += " LIMIT ?"
             params.append(int(limit))
-        return self._conn().execute(query, params).fetchall()
+        return conn.execute(query, params).fetchall()
 
     def record_source(self, path: str, route: str, items: int, next_cursor: str, etag: str = "") -> None:
         conn = self._conn()
