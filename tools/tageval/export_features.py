@@ -4,8 +4,9 @@
         --out features.npz [--tags-out tags.json] [--root-map OLD=NEW ...]
 
 features.npz: ids (str), X (float16 [n,d], L2-normalized), split (str), encoder (str scalar).
-tags.json:    compact {"ids":[...],"tags":[[...]],"split":[...],"comments":[[text,...]]} for the same rows, in the
-              same order. Comments are the iFunny post comments, most-smiled first, without author names.
+tags.json:    compact {"ids":[...],"tags":[[...]],"split":[...]} for the same rows, in the same order.
+comments.json (only with --comments-out): {"ids":[...],"comments":[[text,...]]}, the iFunny post comments. Raw
+              user text that can name people; it is not anonymized, so keep it local unless the data owner approves.
 Neither file contains images or paths. Rows whose image cannot be read are dropped (count printed).
 """
 from __future__ import annotations
@@ -52,6 +53,7 @@ def export(
     tags_out: str | Path | None = None,
     root_map: Sequence[tuple[str, str]] = (),
     batch: int = 32,
+    comments_out: str | Path | None = None,
 ) -> dict[str, Any]:
     """Embed rows via the sqlite cache and write features.npz (+ tags.json); returns a summary dict."""
     paths = [remap(r["path"], root_map) for r in rows]
@@ -66,9 +68,11 @@ def export(
         encoder=np.array(encoder.name),
     )
     if tags_out is not None:
-        doc = {"ids": ids, "tags": [list(rows[i].get("tags", [])) for i in kept], "split": split,
-               "comments": [[c["text"] for c in rows[i].get("comments", [])] for i in kept]}
+        doc = {"ids": ids, "tags": [list(rows[i].get("tags", [])) for i in kept], "split": split}
         Path(tags_out).write_text(json.dumps(doc, separators=(",", ":")), encoding="utf-8")
+    if comments_out is not None:
+        doc = {"ids": ids, "comments": [[c["text"] for c in rows[i].get("comments", [])] for i in kept]}
+        Path(comments_out).write_text(json.dumps(doc, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     return {"rows": len(rows), "kept": len(kept), "dropped": len(rows) - len(kept), "dim": int(vecs.shape[1])}
 
 
@@ -79,12 +83,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--cache", required=True, help="embedding cache dir (sqlite per encoder)")
     ap.add_argument("--out", required=True, help="features.npz path")
     ap.add_argument("--tags-out", help="also write path-free {ids,tags,split} JSON for Colab")
+    ap.add_argument("--comments-out", help="also write {ids,comments} JSON (raw user text; keep local)")
     ap.add_argument("--root-map", action="append", default=[], metavar="OLD=NEW", help="rewrite manifest path prefixes")
     ap.add_argument("--batch", type=int, default=32)
     args = ap.parse_args(argv)
     summary = export(
         load_manifest(args.manifest), encoders.get(args.encoder), args.cache, args.out,
-        args.tags_out, parse_root_map(args.root_map), args.batch,
+        args.tags_out, parse_root_map(args.root_map), args.batch, args.comments_out,
     )
     print(json.dumps(summary))
     return 0

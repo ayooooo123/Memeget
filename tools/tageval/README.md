@@ -21,7 +21,8 @@ rows a person judged for every predicted tag.
 Each iFunny row carries `comments`: the post comments from `export/comments.jsonl`, joined over every post of the
 same image, most-smiled first, at most 40, as `{text, smiles, reply}` without author names. Comments explain what
 a meme means, so they are context for text-aware taggers and training. A tagger that reads them is not an
-image-only tagger; report it separately. `tags.json` carries the comment texts for GPU training.
+image-only tagger; report it separately. Comments are raw user text and can name people (some hold @handles), so
+`tags.json` leaves them out; `export_features.py --comments-out` writes them to a separate local file.
 
 Tag filters live in `tag_filters.json`: `meta` (feature-bait and site words) are removed from the label space;
 `nsfw` tags stay but flag the row; `drop` removes junk.

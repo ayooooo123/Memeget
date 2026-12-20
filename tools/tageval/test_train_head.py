@@ -94,16 +94,18 @@ def test_export_writes_normalized_path_free_files(tmp_path):
     rows = []
     for i, name in enumerate(["a.img", "bad.img", "c.img"]):
         (img / name).write_bytes(b"x")
-        rows.append({"id": f"src:{i}", "path": f"/old/root/{name}", "split": "train", "tags": [f"t{i}"]})
+        rows.append({"id": f"src:{i}", "path": f"/old/root/{name}", "split": "train", "tags": [f"t{i}"],
+                     "comments": [{"text": f"comment {i}", "smiles": 1, "reply": False}]})
     summary = export_features.export(
         rows, _FakeEncoder(), tmp_path / "cache", tmp_path / "features.npz", tmp_path / "tags.json",
-        root_map=export_features.parse_root_map([f"/old/root={img}"]),
+        root_map=export_features.parse_root_map([f"/old/root={img}"]), comments_out=tmp_path / "comments.json",
     )
+    assert json.loads((tmp_path / "comments.json").read_text()) == {
+        "ids": ["src:0", "src:2"], "comments": [["comment 0"], ["comment 2"]]}
     assert summary == {"rows": 3, "kept": 2, "dropped": 1, "dim": 3}
     feats = train_head.load_features(tmp_path / "features.npz")
     assert feats["ids"] == ["src:0", "src:2"] and feats["encoder"] == "fake_enc"
     assert np.allclose(np.linalg.norm(feats["X"], axis=1), 1.0, atol=1e-3)
     text = (tmp_path / "tags.json").read_text()
     assert "img" not in text and "root" not in text
-    assert json.loads(text) == {"ids": ["src:0", "src:2"], "tags": [["t0"], ["t2"]], "split": ["train", "train"],
-                                "comments": [[], []]}
+    assert json.loads(text) == {"ids": ["src:0", "src:2"], "tags": [["t0"], ["t2"]], "split": ["train", "train"]}
