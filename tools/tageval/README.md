@@ -18,6 +18,11 @@ rows a person judged for every predicted tag.
 | head | `train_head.py` (CPU) or `colab_train_head.py` (GPU) | `head.pt`, `head.json`, predictions |
 | score | `score.py PRED` and `score.py compare A B` | recall@k, precision@k, mAP, per-category and per-source slices, bootstrap CI, label-shuffle control |
 
+Each iFunny row carries `comments`: the post comments from `export/comments.jsonl`, joined over every post of the
+same image, most-smiled first, at most 40, as `{text, smiles, reply}` without author names. Comments explain what
+a meme means, so they are context for text-aware taggers and training. A tagger that reads them is not an
+image-only tagger; report it separately. `tags.json` carries the comment texts for GPU training.
+
 Tag filters live in `tag_filters.json`: `meta` (feature-bait and site words) are removed from the label space;
 `nsfw` tags stay but flag the row; `drop` removes junk.
 

@@ -260,16 +260,58 @@ def embedding_groups(paths: Sequence[str], cache_dir: Path, encoder_name: str, t
     return groups
 
 
+MAX_COMMENTS = 40
+
+
+def load_ifunny_comments(root: Path, max_per_image: int = MAX_COMMENTS) -> dict[str, list[dict]]:
+    """{media file name: comments} from ``export/comments.jsonl``, joined through ``media/manifest.jsonl`` so every
+    post of one image contributes. Each comment keeps ``text``, ``smiles`` and ``reply``; author names and ids are
+    dropped. Most-smiled first, at most ``max_per_image``. A corpus without the comments file gives ``{}``."""
+    root = Path(root)
+    path = root / "export" / "comments.jsonl"
+    if not path.exists():
+        return {}
+    by_post: dict[str, list[dict]] = {}
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            c = json.loads(line)
+            text = (c.get("text") or "").strip()
+            if text:
+                by_post.setdefault(str(c["content_id"]), []).append(
+                    {"text": text, "smiles": int(c.get("smiles") or 0), "reply": bool(c.get("is_reply"))})
+    out: dict[str, list[dict]] = {}
+    seen: set[tuple[str, str]] = set()
+    with open(root / "media" / "manifest.jsonl", encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            mp, pid = row.get("media_path"), str(row.get("id"))
+            if mp and pid in by_post and (mp, pid) not in seen:
+                seen.add((mp, pid))
+                out.setdefault(mp, []).extend(by_post[pid])
+    for mp, cs in out.items():
+        cs.sort(key=lambda c: -c["smiles"])
+        del cs[max_per_image:]
+    return out
+
+
 def build(records: Sequence, vocab: vocab_mod.Vocab, filters: Filters, categories: Mapping[str, str] | None = None,
-          groups: Sequence[int] | None = None, min_train: int = 5, seed: int = 0) -> tuple[dict, list[dict], dict]:
-    """(vocab.json object, manifest rows, stats)."""
+          groups: Sequence[int] | None = None, min_train: int = 5, seed: int = 0,
+          comments: Mapping[str, list[dict]] | None = None) -> tuple[dict, list[dict], dict]:
+    """(vocab.json object, manifest rows, stats). ``comments`` maps an iFunny media file name to its post comments
+    (``load_ifunny_comments``); rows of other sources get an empty list."""
+    comments = comments or {}
     canon = canonicalize(records, vocab, filters, categories)
     if groups is None:
         groups = np.arange(len(records), dtype=np.int64)
     splits = assign_splits(records, groups, seed=seed)
     rows = [
         {"id": r.id, "source": r.source, "path": r.path, "split": s, "group": int(g), "raw_tags": list(r.labels),
-         "tags": list(t), "nsfw": bool(f)}
+         "tags": list(t), "nsfw": bool(f),
+         "comments": list(comments.get(os.path.basename(r.path), [])) if r.source == "ifunny" else []}
         for r, s, g, t, f in zip(records, splits, np.asarray(groups).tolist(), canon.tags, canon.nsfw)
     ]
     space = set(build_label_space(rows, min_train))
@@ -296,6 +338,8 @@ def build(records: Sequence, vocab: vocab_mod.Vocab, filters: Filters, categorie
         "labels_per_category": dict(sorted(Counter(canon.category[lab] for lab in order).items())),
         "nsfw_row_share": sum(r["nsfw"] for r in rows) / max(len(rows), 1),
         "rows_without_tags": sum(not r["tags"] for r in rows),
+        "ifunny_rows_with_comments": sum(bool(r["comments"]) for r in rows if r["source"] == "ifunny"),
+        "comments": sum(len(r["comments"]) for r in rows),
         "raw_tags": canon.raw_counts["total"],
         "raw_meta_share": canon.raw_counts["meta"] / total,
         "raw_drop_share": canon.raw_counts["drop"] / total,
@@ -322,6 +366,7 @@ def print_stats(stats: dict) -> None:
         print(f"  {src:<12} " + "  ".join(f"{s}={n}" for s, n in by.items()))
     print("labels per category: " + "  ".join(f"{c}={n}" for c, n in stats["labels_per_category"].items()))
     print(f"nsfw rows: {stats['nsfw_row_share']:.1%}")
+    print(f"ifunny rows with comments: {stats['ifunny_rows_with_comments']}  comments: {stats['comments']}")
     print(f"raw tags: {stats['raw_tags']}  dropped as meta: {stats['raw_meta_share']:.1%}  "
           f"dropped as drop: {stats['raw_drop_share']:.1%}  nsfw: {stats['raw_nsfw_share']:.1%}")
 
@@ -353,8 +398,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.emb_cache:
         groups = embedding_groups([r.path for r in records], args.emb_cache, args.emb_encoder, args.dedupe_cos)
         print(f"near-dup groups: {len(set(groups.tolist()))} for {len(records)} rows")
+    comments = {}
+    if any(r.source == "ifunny" for r in records):
+        comments = load_ifunny_comments(corpus.default_roots().ifunny)
+        if not comments:
+            print("warning: no iFunny comments found (export/comments.jsonl missing or empty)", file=sys.stderr)
     vocab_json, rows, stats = build(records, vocab, load_filters(args.filters), prompt_categories(prompt_rows),
-                                    groups, args.min_train, args.seed)
+                                    groups, args.min_train, args.seed, comments)
     write(args.out, vocab_json, rows)
     print_stats(stats)
 

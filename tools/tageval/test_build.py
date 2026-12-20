@@ -116,3 +116,26 @@ def test_build_writes_contract_files(tmp_path):
     assert lines[0]["tags"] == ["frog", "flagged term"] and lines[0]["nsfw"] is True
     assert lines[4]["tags"] == ["frog"] and lines[4]["nsfw"] is False
     assert stats["raw_meta_share"] == pytest.approx(3 / 13)
+
+
+def test_ifunny_comments_join_every_post_of_an_image(tmp_path):
+    (tmp_path / "media").mkdir()
+    (tmp_path / "export").mkdir()
+    manifest = [{"id": "p1", "media_path": "a.jpg"}, {"id": "p2", "media_path": "a.jpg"},
+                {"id": "p3", "media_path": "b.jpg"}, {"id": "p1", "media_path": "a.jpg"}]
+    comments = [{"content_id": "p1", "text": "low", "smiles": 1, "nick": "name1", "is_reply": False},
+                {"content_id": "p2", "text": "high", "smiles": 9, "nick": "name2", "is_reply": True},
+                {"content_id": "p1", "text": "  ", "smiles": 50},
+                {"content_id": "zz", "text": "orphan", "smiles": 3}]
+    (tmp_path / "media" / "manifest.jsonl").write_text("\n".join(json.dumps(r) for r in manifest) + "\n")
+    (tmp_path / "export" / "comments.jsonl").write_text("\n".join(json.dumps(c) for c in comments) + "\n")
+    got = build.load_ifunny_comments(tmp_path)
+    assert got == {"a.jpg": [{"text": "high", "smiles": 9, "reply": True}, {"text": "low", "smiles": 1, "reply": False}]}
+    assert build.load_ifunny_comments(tmp_path, max_per_image=1)["a.jpg"] == [{"text": "high", "smiles": 9, "reply": True}]
+
+    recs = [corpus.Record(id="ifunny:p1", source="ifunny", path="/c/media/a.jpg", labels=("frog",), title="", ocr="",
+                          split="train", license_tier="research_local"),
+            rec(1, ["frog"], source="kym")]
+    rows = build.build(recs, EMPTY_VOCAB, FILTERS, min_train=1, comments=got)[1]
+    assert [c["text"] for c in rows[0]["comments"]] == ["high", "low"]
+    assert rows[1]["comments"] == []

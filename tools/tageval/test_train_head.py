@@ -105,4 +105,5 @@ def test_export_writes_normalized_path_free_files(tmp_path):
     assert np.allclose(np.linalg.norm(feats["X"], axis=1), 1.0, atol=1e-3)
     text = (tmp_path / "tags.json").read_text()
     assert "img" not in text and "root" not in text
-    assert json.loads(text) == {"ids": ["src:0", "src:2"], "tags": [["t0"], ["t2"]], "split": ["train", "train"]}
+    assert json.loads(text) == {"ids": ["src:0", "src:2"], "tags": [["t0"], ["t2"]], "split": ["train", "train"],
+                                "comments": [[], []]}

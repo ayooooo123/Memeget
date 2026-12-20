@@ -4,7 +4,8 @@
         --out features.npz [--tags-out tags.json] [--root-map OLD=NEW ...]
 
 features.npz: ids (str), X (float16 [n,d], L2-normalized), split (str), encoder (str scalar).
-tags.json:    compact {"ids":[...],"tags":[[...]],"split":[...]} for the same rows, in the same order.
+tags.json:    compact {"ids":[...],"tags":[[...]],"split":[...],"comments":[[text,...]]} for the same rows, in the
+              same order. Comments are the iFunny post comments, most-smiled first, without author names.
 Neither file contains images or paths. Rows whose image cannot be read are dropped (count printed).
 """
 from __future__ import annotations
@@ -65,7 +66,8 @@ def export(
         encoder=np.array(encoder.name),
     )
     if tags_out is not None:
-        doc = {"ids": ids, "tags": [list(rows[i].get("tags", [])) for i in kept], "split": split}
+        doc = {"ids": ids, "tags": [list(rows[i].get("tags", [])) for i in kept], "split": split,
+               "comments": [[c["text"] for c in rows[i].get("comments", [])] for i in kept]}
         Path(tags_out).write_text(json.dumps(doc, separators=(",", ":")), encoding="utf-8")
     return {"rows": len(rows), "kept": len(kept), "dropped": len(rows) - len(kept), "dim": int(vecs.shape[1])}
 
