@@ -54,6 +54,25 @@ The first pass embeds every image once; the second build reuses the cache to gro
 `colab_train_head.py --dir D`. The features and tags derive from research-only corpora; get the data owner's
 approval before any upload.
 
+## Results (2026-12-20, build server, CPU, MobileCLIP-S2 features)
+
+68,407 images (iFunny 48,277, basedmemes 11,264, KYM 6,464, memedepot 2,402), 7,237 tags, 59,836 near-duplicate
+groups. Test split: 2,954 images; mAP covers the 418 labels with at least 5 test positives. Silver labels only, so
+`prec@1` is agreement with source tags. 95% intervals resample near-duplicate groups.
+
+| tagger | recall@1 | recall@5 (95% CI) | any tag right in top 5 | prec@1 (silver) | mAP (95% CI) |
+|---|---|---|---|---|---|
+| zero-shot, prompt only | 0.067 | 0.152 (0.141–0.162) | 0.349 | 0.176 | 0.112 (0.106–0.126) |
+| kNN-3 | 0.151 | 0.335 (0.321–0.351) | 0.560 | 0.373 | 0.208 (0.197–0.225) |
+| hybrid α=0.5 | 0.149 | 0.344 (0.330–0.359) | 0.598 | 0.373 | 0.224 (0.212–0.240) |
+| linear head | 0.160 | 0.351 (0.337–0.365) | 0.597 | 0.395 | 0.258 (0.248–0.277) |
+| MLP head | 0.160 | 0.346 (0.332–0.360) | 0.596 | 0.400 | 0.262 (0.252–0.281) |
+
+Every tagger scores near 0 on the label-shuffle control. MLP head minus hybrid, paired: recall@5 +0.001
+(−0.008 to 0.012), mAP +0.038 (0.027 to 0.055). A trained head ranks tags better than the hybrid at equal recall.
+MLP head recall@5 by category: character 0.64, work 0.42, topic 0.34, person 0.20, format 0.17, emotion 0.03.
+By source: iFunny 0.37, basedmemes 0.31, memedepot 0.26, KYM 0.16. No tagger here reads the comments.
+
 ## Not checked
 
 - Silver tags are noisy. There is no human gold set yet, so true precision is unmeasured.
