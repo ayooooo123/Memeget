@@ -12,10 +12,19 @@
     "shitposting", "shitposts", "memelord", "meme lord", "memer", "upvote", "follow", "follow me", "like", "likes",
     "share", "subscribe", "comment", "comments", "tag", "tags", "hashtag", "test", "testing", "collection",
     "blacklist", "kym special", "single topic blog", "participatory media", "participatory", "crowdsourcing", "pr",
+    "fpy", "fummymemes", "funnymeme", "funnyvideos", "funnyvideos2024", "funnyvideos2025", "funnyvideos2026",
+    "collective", "deepifunny", "ifunnypro", "ifunnycollective", "americasbestpicsandvideos",
+    "firstfeat", "firstfeature", "tagwhoring", "tagsarefuckingretarded", "popular", "entertainment",
+    "smile", "hilarious", "laugh", "laughs", "laughing", "best", "funniest", "reblog", "replying",
+    "poniesincollective",
     "* of [12][0-9][0-9][0-9]",
     "memes of [12][0-9][0-9][0-9]",
     "[12][0-9][0-9][0-9] memes",
-    "* memes [12][0-9][0-9][0-9]"
+    "* memes [12][0-9][0-9][0-9]",
+    "*memes202[0-9]",
+    "*memes[12][0-9][0-9][0-9]",
+    "januarymemes*", "februarymemes*", "marchmemes*", "aprilmemes*", "maymemes*", "junememes*",
+    "julymemes*", "augustmemes*", "septembermemes*", "octobermemes*", "novembermemes*", "decembermemes*"
   ],
   "nsfw": [
     "nsfw", "porn", "porno", "pornography", "xxx", "nude", "nudes", "nudity", "naked", "lewd", "lewds", "ecchi", "hentai",
@@ -28,7 +37,7 @@
     "sissy", "siss", "sissies", "sissification", "sissfication", "sissy chastity", "sissychastity", "feminization",
     "forced feminization", "femboy", "femboys", "crossdressing", "crossdresser", "petplay", "pet play", "hypno", "hypnosis", "hypnotized",
     "feet fetish", "feetfetish", "foot fetish", "footfetish", "littlespace", "littlspace", "ddlg", "horsesex",
-    "bestiality", "zoophilia"
+    "bestiality", "zoophilia", "goodboy", "smallboi", "humanatm", "clop", "oppai", "ecch1", "2lewd4you"
   ],
   "drop": [
     "a", "an", "the", "and", "or", "of", "in", "on", "at", "to", "by", "with", "from", "for", "is", "it", "its", "be",
@@ -40,7 +49,8 @@
     "life", "time", "work", "today", "now", "post", "posts", "pic", "pics", "picture", "pictures", "photo", "photos",
     "image", "images", "img", "gif", "gifs", "video", "videos", "vid", "text", "screenshot", "screenshots", "edit",
     "edits", "label", "caption", "background", "style", "media", "content", "untitled", "unknown", "none", "null",
-    "nan", "undefined", "anime (title", "manga (title", "video game (title", "cartoon (title", "* (title"
+    "nan", "undefined", "anime (title", "manga (title", "video game (title", "cartoon (title", "* (title",
+    "* (name", "* (name)", "*(title", "* (title)", "musician (name", "politician (name", "actor (name", "stoner(title"
   ],
   "no_fold": [
     "news", "physics", "mathematics", "politics", "economics", "series", "species", "sims", "olympics", "pens",

@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import unicodedata
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -69,6 +70,15 @@ _AI_RE = re.compile(
 _MENTIONED_STOP = frozenset({
     "someone", "anyone", "nobody", "everybody", "everyone", "he", "she", "they", "you", "i", "it",
     "already", "just", "also", "never", "ever", "not", "been", "was", "were", "no deaths", "nothing",
+})
+_AMBIGUOUS_1W_PROSE = frozenset({
+    "peter", "chris", "jake", "frank", "rich", "richard", "tails", "smoke",
+    "snake", "snakes", "frog", "frogs", "hurt", "hurts", "dream", "dreams",
+    "nope", "summer", "friday", "wednesday", "twilight", "community", "cancer",
+    "lean", "drank", "taco", "tacos", "stars", "skull", "skulls", "onion",
+    "onions", "pump", "pumps", "changes", "problems", "radiation", "christ",
+    "league", "smash", "paris", "santa", "trap", "drive", "chart", "reboot",
+    "frozen", "africa", "portal", "ninja", "cows", "fate",
 })
 
 
@@ -113,24 +123,33 @@ class ExtractorModel:
     min_words: int = 3
     min_chars: int = 12
     topic_min_lift: float = 30.0
+    identity_min_lift: float = 40.0
     max_n: int = 5
 
 
 def _tokenize_clean(text: str) -> tuple[str, ...]:
-    return tuple(_TOK_RE.findall(text.lower()))
+    folded = "".join(ch for ch in unicodedata.normalize("NFKD", text) if unicodedata.category(ch) != "Mn")
+    return tuple(_TOK_RE.findall(folded.lower()))
 
 
 def _scan_tokens(tokens: Sequence[str], surf_by_n: Mapping[int, Mapping[str, str]], max_n: int) -> set[str]:
     found: set[str] = set()
     n_toks = len(tokens)
-    for n in range(1, min(max_n, n_toks) + 1):
+    if not n_toks:
+        return found
+    used = [False] * n_toks
+    for n in range(min(max_n, n_toks), 0, -1):
         smap = surf_by_n.get(n)
         if not smap:
             continue
         for i in range(n_toks - n + 1):
+            if any(used[i : i + n]):
+                continue
             lab = smap.get(" ".join(tokens[i : i + n]))
             if lab:
                 found.add(lab)
+                for j in range(i, i + n):
+                    used[j] = True
     return found
 
 
@@ -141,11 +160,12 @@ def fit(
     train_split: str = "train",
     boilerplate_min_memes: int = 5,
     top_stop_n: int = 250,
-    max_1w_df: float = 0.0015,
+    max_1w_df: float = 0.0010,
     max_2w_df: float = 0.0005,
     min_words: int = 3,
     min_chars: int = 12,
     topic_min_lift: float = 30.0,
+    identity_min_lift: float = 40.0,
     max_n: int = 5,
 ) -> ExtractorModel:
     """Fit boilerplate, prose-frequency filters, and label burstiness on ``train_split`` rows only."""
@@ -227,7 +247,7 @@ def fit(
             if has_train_raw_tags and norm not in train_raw_norms and not (allow_kb_label and norm == lab_norm):
                 continue
             if len(toks) == 1:
-                if len(norm) < 4:
+                if len(norm) < 4 or norm in _AMBIGUOUS_1W_PROSE:
                     continue
                 if total_cmts >= 100 and (norm in top_stop or (word_df[norm] / denom > max_1w_df)):
                     continue
@@ -253,6 +273,18 @@ def fit(
                 multi_df[lab] += 1
     lift = {lab: (multi_df[lab] / df) / max(df / n_train, 1.0 / n_train) for lab, df in single_df.items()}
 
+    if len(train_rows) >= 50 and identity_min_lift > 0:
+        rejected_identities = {
+            lab for lab, df in single_df.items()
+            if category.get(lab, "topic") in IDENTITY_CATEGORIES and df >= 5 and lift[lab] < identity_min_lift
+        }
+        if rejected_identities:
+            surf_by_n = {
+                n: filtered
+                for n, smap in surf_by_n.items()
+                if (filtered := {s: lab for s, lab in smap.items() if lab not in rejected_identities})
+            }
+
     return ExtractorModel(
         boilerplate=boilerplate,
         surf_by_n=surf_by_n,
@@ -261,6 +293,7 @@ def fit(
         min_words=min_words,
         min_chars=min_chars,
         topic_min_lift=topic_min_lift,
+        identity_min_lift=identity_min_lift,
         max_n=max_n,
     )
 
@@ -422,9 +455,10 @@ def extract_dataset(
     all_rows: bool = False,
     min_comments: int = 2,
     topic_min_lift: float = 30.0,
+    identity_min_lift: float = 40.0,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Fit on train rows only, then extract comment intelligence for every row with comments (or all rows)."""
-    model = fit(rows, vocab, topic_min_lift=topic_min_lift)
+    model = fit(rows, vocab, topic_min_lift=topic_min_lift, identity_min_lift=identity_min_lift)
     out: list[dict[str, Any]] = []
     n_with_tags = 0
     n_tag_instances = 0
@@ -527,6 +561,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--min-comments", type=int, default=2, help="minimum distinct clean comments per extracted tag")
     ap.add_argument("--topic-min-lift", type=float, default=30.0,
                     help="train-fit burstiness lift cutoff for non-identity topic tags")
+    ap.add_argument("--identity-min-lift", type=float, default=40.0,
+                    help="train-fit burstiness lift cutoff for identity tags with >=5 train memes")
     ap.add_argument("--include-context", action="store_true",
                     help="include sanitized comment text and free-text pattern snippets (local-only, not anonymized)")
     ap.add_argument("--all-rows", action="store_true", help="emit rows even when they have no comments")
@@ -552,6 +588,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         all_rows=args.all_rows,
         min_comments=args.min_comments,
         topic_min_lift=args.topic_min_lift,
+        identity_min_lift=args.identity_min_lift,
     )
     if mode:
         stats["mode"] = mode

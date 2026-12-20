@@ -1,6 +1,7 @@
 import json
 from dataclasses import dataclass
 
+import labels
 import vocab
 
 
@@ -111,3 +112,75 @@ def test_compact_ambiguity_and_name_priority():
     assert vocab.match_label("trollface", v) == "trollface"
     f = vocab.filter_kinds(v, ["format"])
     assert f.compact == {}
+
+
+def test_norm_label_balanced_parens_and_typography():
+    assert labels.norm_label("Chris (Simpsons artist)") == "chris (simpsons artist)"
+    assert labels.norm_label("Chris (Simpsons artist)!!") == "chris (simpsons artist)"
+    assert labels.norm_label("Chris (Simpsons artist))") == "chris (simpsons artist)"
+    assert labels.norm_label("unmatched trailing)") == "unmatched trailing"
+    assert labels.norm_label("(unmatched leading") == "unmatched leading"
+    assert labels.norm_label("Let\u2019s Play") == "let's play"
+    assert labels.norm_label("TYPE\u2010MOON") == "type-moon"
+    assert labels.norm_label("A\u2013B\u2014C") == "a-b-c"
+    assert labels.norm_label("\u201cquoted\u201d") == "quoted"
+
+
+def test_ascii_fold_and_compact_form_diacritics():
+    assert labels.ascii_fold("Pok\u00e9mon") == "Pokemon"
+    assert labels.ascii_fold("Spurdo Sp\u00e4rde") == "Spurdo Sparde"
+    assert vocab.compact_form("Pok\u00e9mon") == "pokemon"
+    assert vocab.compact_form("Pok\u00e8mon") == "pokemon"
+    assert vocab.compact_form("pokemon") == "pokemon"
+    assert vocab.compact_form("Anim\u00e9") == "anime"
+    assert vocab.compact_form("Beyonc\u00e9") == "beyonce"
+    v = vocab.build_vocab([E("Pok\u00e9mon", (), "work")])
+    assert vocab.match_label("pokemon", v) == "pok\u00e9mon"
+    assert vocab.match_label("pok\u00e8mon", v) == "pok\u00e9mon"
+
+
+def test_pure_emoji_canonical_dropped():
+    v = vocab.build_vocab([
+        E("\U0001fa91", ("Chair",), "other"),
+        E("\U0001f351", ("Peach",), "other"),
+    ])
+    assert v.canonical == {}
+    assert v.kind == {}
+    assert "chair" not in v.canonical
+    assert "peach" not in v.canonical
+
+
+def test_ambiguous_aliases_blocked_and_legitimate_aliases_kept():
+    v = vocab.build_vocab([
+        E("Peter Griffin", ("Peter", "Peter Griffin"), "character"),
+        E('Miles "Tails" Prower', ("Tails",), "character"),
+        E("Anura", ("Frog",), "other"),
+        E("Trump Always Chickens Out", ("Taco", "Tacos"), "other"),
+        E("The Muppet Joker", ("Kermit",), "character"),
+        E("Dream", ("Clay", "Dreams"), "person"),
+        E("Frog", (), "other"),
+        E("Pepe the Frog", ("Pepe",), "character"),
+        E("Feels Guy", ("Wojak",), "character"),
+        E("The Legend of Zelda", ("Zelda",), "work"),
+        E("Squidward Tentacles", ("Squidward",), "character"),
+        E("The Lord of the Rings", ("LOTR",), "work"),
+    ])
+    for blocked in ("peter", "tails", "taco", "tacos", "kermit", "clay", "dreams"):
+        assert blocked not in v.canonical
+    # Entries literally named an ambiguous word remain their own canonical, not hijacked
+    assert v.canonical["frog"] == "frog"
+    assert v.canonical["dream"] == "dream"
+    # Legitimate aliases and full names still resolve
+    assert v.canonical["peter griffin"] == "peter griffin"
+    assert v.canonical["pepe"] == "pepe the frog"
+    assert v.canonical["wojak"] == "feels guy"
+    assert v.canonical["zelda"] == "the legend of zelda"
+    assert v.canonical["squidward"] == "squidward tentacles"
+    assert v.canonical["lotr"] == "the lord of the rings"
+
+
+def test_short_compact_alias_dropped():
+    v = vocab.build_vocab([E("Test Entry", ("A.B.", "a-b", "valid"), "other")], min_alias_len=3)
+    assert "a.b" not in v.canonical
+    assert "a-b" not in v.canonical
+    assert v.canonical["valid"] == "test entry"

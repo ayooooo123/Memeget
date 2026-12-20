@@ -34,6 +34,11 @@ def test_shipped_filter_file_loads_and_classifies_basics():
     assert f.classify("funnymemes") == "meta"
     assert f.classify("the new 10") == "meta"
     assert f.classify("people of 2012") == "meta"
+    assert f.classify("fpy") == "meta"
+    assert f.classify("fummymemes") == "meta"
+    assert f.classify("octobermemes2026") == "meta"
+    assert f.classify("musician (name") == "drop"
+    assert f.classify("smallboi") == "nsfw"
     assert f.classify("frog") is None
 
 
@@ -176,3 +181,182 @@ def test_ifunny_comments_join_every_post_of_an_image(tmp_path):
     rows = build.build(recs, EMPTY_VOCAB, FILTERS, min_train=1, comments=got)[1]
     assert [c["text"] for c in rows[0]["comments"]] == ["high", "low"]
     assert rows[1]["comments"] == []
+
+
+def test_dedupe_cross_source_merges_exact_basename_matches():
+    kym_dup = corpus.Record(id="kym:1", source="kym", path="/kym/Meme_A.jpg", labels=("alpha", "beta"),
+                            title="Meme A", ocr="", split="train", license_tier="research_local")
+    bm_dup = corpus.Record(id="basedmemes:1", source="basedmemes", path="/bm/Meme_A.jpg",
+                           labels=("beta", "gamma", "alpha"), title="", ocr="", split="eval",
+                           license_tier="research_local")
+    bm_unique = corpus.Record(id="basedmemes:2", source="basedmemes", path="/bm/unique123.webp",
+                              labels=("delta",), title="", ocr="", split="train", license_tier="research_local")
+    other = corpus.Record(id="ifunny:1", source="ifunny", path="/if/Meme_A.jpg", labels=("epsilon",),
+                          title="", ocr="", split="train", license_tier="research_local")
+    out, merged = build.dedupe_cross_source([bm_dup, kym_dup, bm_unique, other])
+    assert merged == 1
+    assert [r.id for r in out] == ["kym:1", "basedmemes:2", "ifunny:1"]
+    assert out[0].source == "kym"
+    assert out[0].title == "Meme A"
+    assert out[0].split == "train"
+    assert out[0].labels == ("alpha", "beta", "gamma")
+    assert out[1].labels == ("delta",)
+    assert out[2].labels == ("epsilon",)
+
+
+def test_load_ifunny_creators_joins_and_handles_missing(tmp_path):
+    assert build.load_ifunny_creators(tmp_path) == {}
+    (tmp_path / "media").mkdir()
+    (tmp_path / "export").mkdir()
+    manifest = [
+        {"id": "p1", "media_path": "sub/a.jpg"},
+        {"id": "p2", "media_path": "sub/a.jpg"},
+        {"id": "p3", "media_path": "b.jpg"},
+    ]
+    memes = [
+        {"id": "p1", "creator": {"id": "u1", "nick": "creator_one"}},
+        {"id": "p2", "creator": {"id": "u2", "nick": "creator_two"}},
+        {"id": "p3", "creator": {"id": "", "nick": "empty_id"}},
+    ]
+    (tmp_path / "media" / "manifest.jsonl").write_text("\n".join(json.dumps(r) for r in manifest) + "\n")
+    (tmp_path / "export" / "memes.jsonl").write_text("\n".join(json.dumps(r) for r in memes) + "\n")
+    assert build.load_ifunny_creators(tmp_path) == {"a.jpg": ("u1", "creator_one")}
+
+
+def _ifunny_rec(i, tags, split="train"):
+    return corpus.Record(id=f"ifunny:{i:04d}", source="ifunny", path=f"/if/img_{i}.jpg", labels=tuple(tags),
+                         title="", ocr="", split=split, license_tier="research_local")
+
+
+def test_clean_creator_spam_rule1_vanity_vs_shared():
+    recs = []
+    splits = []
+    creators = {}
+    # Creator u1 uses vanity tag matching nick on 6 train rows + 1 test row (100% share -> dropped everywhere).
+    for i in range(6):
+        recs.append(_ifunny_rec(i, ["vanityuser", "cat"]))
+        splits.append("train")
+        creators[f"img_{i}.jpg"] = ("u1", "Vanity_User")
+    recs.append(_ifunny_rec(6, ["vanityuser", "dog"], split="eval"))
+    splits.append("test")
+    creators["img_6.jpg"] = ("u1", "Vanity_User")
+    # Creator u2 has nick "cars" and uses "cars" on 5 train rows, but u3 also uses "cars" on 3 train rows
+    # (5/8 = 62.5% < 80% -> preserved).
+    for i in range(7, 12):
+        recs.append(_ifunny_rec(i, ["cars"]))
+        splits.append("train")
+        creators[f"img_{i}.jpg"] = ("u2", "cars")
+    for i in range(12, 15):
+        recs.append(_ifunny_rec(i, ["cars"]))
+        splits.append("train")
+        creators[f"img_{i}.jpg"] = ("u3", "other_user")
+
+    cleaned, summary = build.clean_creator_spam(recs, splits, FILTERS, creators)
+    assert summary["vanity_tags"] == 1
+    assert summary["tag_instances_removed"] == 7
+    assert all("vanityuser" not in r.labels for r in cleaned[:7])
+    assert cleaned[6].labels == ("dog",)
+    assert all(r.labels == ("cars",) for r in cleaned[7:15])
+
+
+def test_clean_creator_spam_rule2_meta_dominated_bot():
+    recs = []
+    splits = []
+    creators = {}
+    # Bot u_bot: 40 train rows + 2 test rows, mostly meta tags + constant "celebrity" on every row.
+    for i in range(42):
+        recs.append(_ifunny_rec(i, ["daily posts", "site word", "celebrity"], split="train" if i < 40 else "eval"))
+        splits.append("train" if i < 40 else "test")
+        creators[f"img_{i}.jpg"] = ("u_bot", "bot_acc")
+    # Normal user u_ok: uses "celebrity" genuinely.
+    recs.append(_ifunny_rec(100, ["celebrity", "cat"]))
+    splits.append("train")
+    creators["img_100.jpg"] = ("u_ok", "normal_acc")
+
+    cleaned, summary = build.clean_creator_spam(recs, splits, FILTERS, creators)
+    assert summary["spam_pairs"] == 1
+    assert summary["tag_instances_removed"] == 42
+    assert all("celebrity" not in r.labels for r in cleaned[:42])
+    assert cleaned[42].labels == ("celebrity", "cat")
+
+
+def test_clean_creator_spam_rule3_visual_alignment():
+    rng = np.random.default_rng(7)
+    dim = 16
+    recs = []
+    splits = []
+    creators = {}
+    vecs = {}
+    idx = 0
+
+    def unit(v):
+        v = np.asarray(v, dtype=np.float32)
+        return v / np.linalg.norm(v)
+
+    # 3 distinct visual directions for genuine topics t0, t1, t2.
+    dirs = [np.eye(dim, dtype=np.float32)[k] for k in range(3)]
+    noise_dir = np.eye(dim, dtype=np.float32)[8]
+
+    # Genuine creators: 20 train rows per topic clustered around dirs[k].
+    for k, tag in enumerate(("topic0", "topic1", "topic2")):
+        for j in range(20):
+            recs.append(_ifunny_rec(idx, [tag]))
+            splits.append("train")
+            creators[f"img_{idx}.jpg"] = (f"u_gen_{j % 4}", f"gen_{j % 4}")
+            vecs[idx] = unit(dirs[k] + 0.05 * rng.normal(size=dim))
+            idx += 1
+
+    # Background random iFunny rows so rand_score is low.
+    for j in range(60):
+        recs.append(_ifunny_rec(idx, ["misc_bg"]))
+        splits.append("train")
+        creators[f"img_{idx}.jpg"] = (f"u_bg_{j % 5}", f"bg_{j % 5}")
+        vecs[idx] = unit(rng.normal(size=dim))
+        idx += 1
+
+    # Coherent creator u_good: 35 train rows tagged topic0, visually aligned with dirs[0].
+    good_start = idx
+    for j in range(35):
+        recs.append(_ifunny_rec(idx, ["topic0"]))
+        splits.append("train")
+        creators[f"img_{idx}.jpg"] = ("u_good", "good_creator")
+        vecs[idx] = unit(dirs[0] + 0.05 * rng.normal(size=dim))
+        idx += 1
+
+    # Tag-stuffer u_spam: 35 train rows tagged topic0, topic1, topic2, AND unique_spam,
+    # but all images point along orthogonal noise_dir -> all 3 unaligned -> triggers stripping of all heavy tags!
+    spam_start = idx
+    for j in range(35):
+        recs.append(_ifunny_rec(idx, ["topic0", "topic1", "topic2", "unique_spam"]))
+        splits.append("train")
+        creators[f"img_{idx}.jpg"] = ("u_spam", "spam_creator")
+        vecs[idx] = unit(noise_dir + 0.05 * rng.normal(size=dim))
+        idx += 1
+
+    cleaned, summary = build.clean_creator_spam(recs, splits, FILTERS, creators, embeddings=vecs, seed=0)
+    assert summary["spam_pairs"] == 4
+    # Coherent creator keeps topic0.
+    assert all(r.labels == ("topic0",) for r in cleaned[good_start:spam_start])
+    # Tag-stuffer has all 4 heavy tags stripped (rows kept even with empty labels).
+    assert all(r.labels == () for r in cleaned[spam_start:])
+
+
+def test_clean_creator_spam_fits_strictly_on_train():
+    recs = []
+    splits = []
+    creators = {}
+    # Vanity tag appears 10 times ONLY in test, 0 times in train -> must NOT trigger stripping.
+    for i in range(10):
+        recs.append(_ifunny_rec(i, ["testonlynick"], split="eval"))
+        splits.append("test")
+        creators[f"img_{i}.jpg"] = ("u_test", "testonlynick")
+    # Meta-dominated bot has 45 rows ONLY in val -> must NOT trigger Rule 2.
+    for i in range(10, 55):
+        recs.append(_ifunny_rec(i, ["daily posts", "site word", "celebrity"], split="eval"))
+        splits.append("val")
+        creators[f"img_{i}.jpg"] = ("u_valbot", "valbot")
+
+    cleaned, summary = build.clean_creator_spam(recs, splits, FILTERS, creators)
+    assert summary == {"vanity_tags": 0, "spam_pairs": 0, "tag_instances_removed": 0}
+    assert cleaned[0].labels == ("testonlynick",)
+    assert cleaned[10].labels == ("daily posts", "site word", "celebrity")

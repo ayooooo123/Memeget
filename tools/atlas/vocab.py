@@ -22,6 +22,20 @@ PROMPT_KINDS: dict[str, str] = {
 _NUMERIC = re.compile(r"[\d\s.,]+")
 COMPACT_MIN_LEN = 6
 
+# Normalized surfaces that must not act as aliases of another canonical (common English words and
+# first names that hijack unrelated tags in Wikidata). An entry literally named one of these can
+# still be its own canonical.
+AMBIGUOUS_ALIASES: frozenset[str] = frozenset({
+    "frog", "baby", "babies", "dance", "chair", "peach", "skull", "can", "one", "doctor",
+    "glass", "stars", "smoke", "paint", "peter", "chris", "rich", "richard", "jake", "frank",
+    "snake", "snakes", "tails", "taco", "tacos", "onion", "onions", "pump", "pumps", "change",
+    "changes", "cracked", "paris", "radiation", "problem", "problems", "kermit", "map", "bot",
+    "now", "inside", "trick", "gag", "prank", "sheep", "transformation", "surprise", "bomb",
+    "knockout", "blurry", "socks", "place", "snap", "wanda", "dorothy", "post", "spam", "white",
+    "christ", "league", "smash", "fate", "drank", "syrup", "the boy", "the boys", "theboys",
+    "santa", "dream", "dreams", "clay",
+})
+
 
 @dataclass(frozen=True)
 class Vocab:
@@ -31,8 +45,8 @@ class Vocab:
 
 
 def compact_form(s: str) -> str:
-    """Lowercase with every non-alphanumeric removed: 'Jake Paul' -> 'jakepaul'."""
-    return "".join(ch for ch in s.casefold() if ch.isalnum())
+    """ASCII-folded lowercase with every non-alphanumeric removed: 'Pokémon' -> 'pokemon'."""
+    return "".join(ch for ch in labels.ascii_fold(s).casefold() if ch.isalnum())
 
 
 def _usable(surface: str, min_len: int) -> bool:
@@ -55,18 +69,18 @@ def build_vocab(entries: Iterable, prompt_labels: Iterable[tuple[str, str]] = ()
     aliases: dict[str, set[str]] = {}
     for e in entries:
         canon = labels.norm_label(e.name)
-        if not canon or canon in labels.GENERIC_LABELS:
+        if not canon or canon in labels.GENERIC_LABELS or not compact_form(canon):
             continue
         kind.setdefault(canon, e.kind)
         names.add(canon)
         for a in e.aliases:
             s = labels.norm_label(a)
-            if s and s != canon:
+            if s and s != canon and s not in AMBIGUOUS_ALIASES and len(compact_form(s)) >= min_alias_len:
                 aliases.setdefault(s, set()).add(canon)
     for label, category in prompt_labels:
         k = PROMPT_KINDS.get(category)
         s = labels.norm_label(label)
-        if k is None or not s or s in names or s in aliases or s in labels.GENERIC_LABELS:
+        if k is None or not s or s in names or s in aliases or s in labels.GENERIC_LABELS or not compact_form(s):
             continue
         kind[s] = k
         names.add(s)

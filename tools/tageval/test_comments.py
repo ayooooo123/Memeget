@@ -386,3 +386,129 @@ def test_reversed_split_canonical_spelling_does_not_leak_into_comments(tmp_path)
                           "--out", str(out_path), "--topic-min-lift", "0"]) == 0
     out_rows = [json.loads(l) for l in out_path.read_text(encoding="utf-8").splitlines()]
     assert out_rows[0]["tags"] == []
+
+
+def test_diacritic_folding_matches_ascii_surface():
+    train_rows = [
+        {"id": "ifunny:t0", "split": "train", "group": 0, "tags": [],
+         "comments": [_cmt("Pokémon Emerald is still a classic"), _cmt("I played Pokémon yesterday night")]},
+    ]
+    model = comments.fit(train_rows, _vocab())
+    rec = comments.extract_row(train_rows[0], model)
+    assert [t["label"] for t in rec["tags"]] == ["pokemon"]
+    assert rec["tags"][0]["evidence"] == [0, 1]
+
+
+def test_longest_match_span_consumption_prevents_subtoken_echoes():
+    vocab = {
+        "format": "memeget-tag-vocab",
+        "version": 1,
+        "labels": [
+            {"label": "spider-man", "category": "work", "surfaces": ["spider-man", "spider man"]},
+            {"label": "spider", "category": "topic", "surfaces": ["spider"]},
+            {"label": "harry potter", "category": "work", "surfaces": ["harry potter"]},
+            {"label": "harry", "category": "topic", "surfaces": ["harry"]},
+        ],
+    }
+    row = {
+        "id": "ifunny:span1", "split": "test", "group": 1, "tags": [],
+        "comments": [
+            _cmt("Spider Man was the best superhero movie"),
+            _cmt("classic spider-man swing scene right there"),
+            _cmt("Harry Potter books were huge growing up"),
+            _cmt("this looks like a Harry Potter spell"),
+        ],
+    }
+    model = comments.fit([], vocab, topic_min_lift=0.0)
+    rec = comments.extract_row(row, model)
+    assert sorted(t["label"] for t in rec["tags"]) == ["harry potter", "spider-man"]
+
+
+def test_ambiguous_1w_prose_rejected_while_multiword_and_unambiguous_match():
+    vocab = {
+        "format": "memeget-tag-vocab",
+        "version": 1,
+        "labels": [
+            {"label": "peter griffin", "category": "character", "surfaces": ["peter griffin", "peter"]},
+            {"label": "tails the fox", "category": "character", "surfaces": ["tails the fox", "tails"]},
+            {"label": "hurt", "category": "work", "surfaces": ["hurt"]},
+            {"label": "frank", "category": "person", "surfaces": ["frank"]},
+            {"label": "the legend of zelda", "category": "work", "surfaces": ["the legend of zelda", "zelda", "botw"]},
+        ],
+    }
+    model = comments.fit([], vocab)
+    ambiguous_row = {
+        "id": "ifunny:amb1", "split": "test", "group": 1, "tags": [],
+        "comments": [
+            _cmt("to be frank peter hurt his tails chasing the dog"),
+            _cmt("frank said peter and tails really hurt themselves"),
+        ],
+    }
+    assert comments.extract_row(ambiguous_row, model)["tags"] == []
+
+    clear_row = {
+        "id": "ifunny:amb2", "split": "test", "group": 2, "tags": [],
+        "comments": [
+            _cmt("Peter Griffin and Tails the Fox playing BotW together"),
+            _cmt("love Peter Griffin plus Tails the Fox in Zelda"),
+        ],
+    }
+    rec = comments.extract_row(clear_row, model)
+    assert sorted(t["label"] for t in rec["tags"]) == [
+        "peter griffin", "tails the fox", "the legend of zelda",
+    ]
+
+
+def test_identity_min_lift_filters_high_df_low_lift_but_keeps_high_lift_and_rare():
+    vocab = {
+        "format": "memeget-tag-vocab",
+        "version": 1,
+        "labels": [
+            {"label": "noisy entity", "category": "work", "surfaces": ["noisy entity"]},
+            {"label": "bursty entity", "category": "work", "surfaces": ["bursty entity"]},
+            {"label": "rare entity", "category": "character", "surfaces": ["rare entity"]},
+        ],
+    }
+    # 210 train rows (>= 50 gate):
+    # - "noisy entity" appears in 1 comment on 10 train memes (df=10, multi_df=0 -> lift=0.0 < 40.0) -> rejected
+    # - "bursty entity" appears in 2 comments on 5 train memes (df=5, multi_df=5 -> lift=42.0 >= 40.0) -> kept
+    # - "rare entity" appears on 2 train memes (df=2 < 5, multi_df=0 -> lift=0.0) -> kept because df < 5
+    train_rows = []
+    for i in range(10):
+        train_rows.append({
+            "id": f"ifunny:noisy{i}", "split": "train", "group": i, "tags": [],
+            "comments": [_cmt(f"mentioning noisy entity once in meme {i}")],
+        })
+    for i in range(5):
+        train_rows.append({
+            "id": f"ifunny:burst{i}", "split": "train", "group": 100 + i, "tags": [],
+            "comments": [
+                _cmt(f"bursty entity shows up first in meme {i}"),
+                _cmt(f"yeah bursty entity shows up again in meme {i}"),
+            ],
+        })
+    for i in range(2):
+        train_rows.append({
+            "id": f"ifunny:rare{i}", "split": "train", "group": 200 + i, "tags": [],
+            "comments": [_cmt(f"rare entity appears once in meme {i}")],
+        })
+    for i in range(193):
+        train_rows.append({
+            "id": f"ifunny:bg{i}", "split": "train", "group": 300 + i, "tags": [],
+            "comments": [_cmt(f"ordinary background discussion number {i} here")],
+        })
+
+    model = comments.fit(train_rows, vocab, top_stop_n=0, max_2w_df=1.0, identity_min_lift=40.0)
+    assert model.lift["noisy entity"] == 0.0
+    assert model.lift["bursty entity"] >= 40.0
+    assert model.lift["rare entity"] == 0.0
+
+    test_row = {
+        "id": "ifunny:eval1", "split": "test", "group": 999, "tags": [],
+        "comments": [
+            _cmt("noisy entity and bursty entity and rare entity first"),
+            _cmt("noisy entity and bursty entity and rare entity second"),
+        ],
+    }
+    rec = comments.extract_row(test_row, model)
+    assert sorted(t["label"] for t in rec["tags"]) == ["bursty entity", "rare entity"]
