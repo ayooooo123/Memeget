@@ -1,0 +1,363 @@
+"""Build the tag-eval dataset: canonical tags per image, leak-free splits and a min-train label space.
+
+Writes OUT/vocab.json and OUT/manifest.jsonl (formats in the tag-eval contract, section 1).
+
+Raw corpus tags are filtered (tag_filters.json: meta words are excluded, junk is dropped, adult tags stay
+but flag the row nsfw), resolved onto identity labels (app label-prompts + optional Wikidata entries via
+vocab.build_vocab), and every other surviving tag becomes its own canonical label after merging surface
+forms that share a compact form ('reaction image' / 'reactionimage') or differ by a trailing plural 's'.
+"""
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import hashlib
+import json
+import os
+import sys
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+_HERE = Path(__file__).resolve().parent
+for _d in ("atlas", "finetune"):
+    _p = str(_HERE.parent / _d)
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import bench  # noqa: E402
+import corpus  # noqa: E402
+import labels  # noqa: E402
+import vocab as vocab_mod  # noqa: E402
+
+DEFAULT_FILTERS = _HERE / "tag_filters.json"
+DEFAULT_PROMPTS = (_HERE.parent.parent / "native" / "app" / "src" / "main" / "assets" / "knowledge"
+                   / "label-prompts.json")
+CATEGORIES = ("format", "character", "person", "work", "brand", "topic", "emotion", "action", "situation",
+              "object", "setting", "tone")
+# Wikidata entry kinds that are categories as-is; other kinds (event, phrase, other) are topics.
+KIND_CATEGORY = {k: k for k in ("format", "person", "character", "work", "brand")}
+# label-prompts.json categories that are renamed; other known categories pass through.
+PROMPT_CATEGORY = {"tv": "work", "movie": "work", "meme": "format"}
+_PATTERN_CHARS = frozenset("*?[")
+
+
+@dataclass(frozen=True)
+class Filters:
+    """Term lists matched on normalized and compact forms; patterns are fnmatch on the normalized form."""
+    exact: dict[str, str]  # normalized term -> class
+    compact: dict[str, str]  # compact term -> class
+    patterns: tuple[tuple[str, str], ...]  # (pattern, class)
+    no_fold: frozenset[str] = frozenset()  # compact plural forms that never fold
+
+    def classify(self, tag: str) -> str | None:
+        """'nsfw', 'meta', 'drop' or None. Junk (no letters/digits, numbers, one character) is 'drop'."""
+        n = labels.norm_label(tag)
+        c = vocab_mod.compact_form(n)
+        if len(c) < 2 or c.isdigit():
+            return "drop"
+        hit = self.exact.get(n) or self.compact.get(c)
+        if hit:
+            return hit
+        for pat, cls in self.patterns:
+            if fnmatch.fnmatchcase(n, pat):
+                return cls
+        return None
+
+
+def make_filters(meta: Iterable[str] = (), nsfw: Iterable[str] = (), drop: Iterable[str] = (),
+                 no_fold: Iterable[str] = ()) -> Filters:
+    """On a term in several lists the first class wins in the order nsfw, meta, drop (rows keep their nsfw flag)."""
+    exact: dict[str, str] = {}
+    compact: dict[str, str] = {}
+    patterns: list[tuple[str, str]] = []
+    for cls, terms in (("nsfw", nsfw), ("meta", meta), ("drop", drop)):
+        for t in terms:
+            if _PATTERN_CHARS & set(t):  # before norm_label, which strips edge '*' and '['
+                patterns.append((" ".join(t.casefold().split()), cls))
+                continue
+            n = labels.norm_label(t)
+            if not n:
+                continue
+            exact.setdefault(n, cls)
+            c = vocab_mod.compact_form(n)
+            if c:
+                compact.setdefault(c, cls)
+    return Filters(exact=exact, compact=compact, patterns=tuple(patterns),
+                   no_fold=frozenset(vocab_mod.compact_form(labels.norm_label(t)) for t in no_fold))
+
+
+def load_filters(path: Path | str = DEFAULT_FILTERS) -> Filters:
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    return make_filters(data.get("meta", ()), data.get("nsfw", ()), data.get("drop", ()), data.get("no_fold", ()))
+
+
+def prompt_categories(prompt_rows: Iterable[tuple[str, str]]) -> dict[str, str]:
+    """Normalized prompt label -> tag-eval category (tv/movie -> work); unknown categories are skipped."""
+    out: dict[str, str] = {}
+    for label, cat in prompt_rows:
+        n = labels.norm_label(label)
+        c = PROMPT_CATEGORY.get(cat, cat)
+        if n and c in CATEGORIES:
+            out.setdefault(n, c)
+    return out
+
+
+@dataclass
+class Canonical:
+    tags: list[tuple[str, ...]]  # per record: canonical labels (meta/drop removed), first-seen order
+    nsfw: list[bool]  # per record: any raw tag (or its canonical) is nsfw
+    surfaces: dict[str, set[str]]  # canonical -> normalized raw surfaces mapped onto it
+    nsfw_labels: set[str]
+    category: dict[str, str]  # canonical -> category
+    raw_counts: Counter = field(default_factory=Counter)  # 'total' and per filter class, over raw tag occurrences
+
+
+def _fold_target(key: str, keys: Mapping[str, str], no_fold: frozenset[str]) -> str | None:
+    if len(key) > 3 and key.endswith("s") and not key.endswith("ss") and key not in no_fold:
+        return keys.get(key[:-1])
+    return None
+
+
+def canonicalize(records: Sequence, vocab: vocab_mod.Vocab, filters: Filters,
+                 categories: Mapping[str, str] | None = None) -> Canonical:
+    """Per-record canonical tags.
+
+    1. Each raw tag is classified by `filters`; meta and drop tags are removed, nsfw tags flag the row.
+    2. A surviving tag matching `vocab` (exact surface, else compact form) takes its identity canonical.
+    3. Other tags group by compact form; the group label is its prompt-label surface if any, else the most
+       frequent surface (ties: with spaces, then alphabetical). Compact forms identical to an identity
+       surface seen in the corpus join that identity.
+    4. A group whose compact form is another seen form plus a trailing 's' folds into it (filters.no_fold
+       excepted). Canonicals that are themselves meta/drop are removed.
+    Category: prompt category of the canonical, else Wikidata kind (format/person/character/work/brand),
+    else 'topic'. `categories` is `prompt_categories(...)` output (prompt labels joined onto an identity
+    give it their category).
+    """
+    categories = categories or {}
+    raw_counts: Counter = Counter()
+    nsfw_rows = [False] * len(records)
+    nsfw_surfaces: set[str] = set()
+    kept: list[list[str]] = []
+    identity: dict[str, str] = {}  # surface -> identity canonical
+    free: Counter = Counter()  # surface -> occurrences (no identity match)
+    for i, r in enumerate(records):
+        row: list[str] = []
+        for raw in r.labels:
+            n = labels.norm_label(raw)
+            raw_counts["total"] += 1
+            cls = filters.classify(n)
+            if cls is not None:
+                raw_counts[cls] += 1
+            if cls in ("meta", "drop"):
+                continue
+            if cls == "nsfw":
+                nsfw_rows[i] = True
+                nsfw_surfaces.add(n)
+            if n not in identity and n not in free:
+                c = vocab_mod.match_label(n, vocab)
+                if c is not None:
+                    identity[n] = c
+            if n not in identity:
+                free[n] += 1
+            row.append(n)
+        kept.append(row)
+
+    # compact key -> canonical: identity surfaces first, then free groups.
+    keys: dict[str, str] = {}
+    for s, c in identity.items():
+        keys.setdefault(vocab_mod.compact_form(s), c)
+    identity_keys = set(keys)
+    groups: dict[str, list[str]] = {}
+    for s in free:
+        groups.setdefault(vocab_mod.compact_form(s), []).append(s)
+    for k, members in groups.items():
+        if k in keys:
+            continue
+        keys[k] = min(members, key=lambda s: (s not in categories, -free[s], " " not in s, s))
+    folded = {k: t for k in groups.keys() - identity_keys
+              if (t := _fold_target(k, keys, filters.no_fold)) is not None}
+
+    resolve: dict[str, str] = dict(identity)
+    for k, members in groups.items():
+        target = folded.get(k, keys[k])
+        for s in members:
+            resolve[s] = target
+    removed = {c for c in set(resolve.values()) if filters.classify(c) in ("meta", "drop")}
+
+    surfaces: dict[str, set[str]] = {}
+    for s, c in resolve.items():
+        if c not in removed:
+            surfaces.setdefault(c, set()).add(s)
+    nsfw_labels = {c for c, ss in surfaces.items() if ss & nsfw_surfaces or filters.classify(c) == "nsfw"}
+
+    tags: list[tuple[str, ...]] = []
+    for i, row in enumerate(kept):
+        canon = tuple(dict.fromkeys(c for c in (resolve[s] for s in row) if c not in removed))
+        if any(c in nsfw_labels for c in canon):
+            nsfw_rows[i] = True
+        tags.append(canon)
+
+    prompt_cat: dict[str, str] = {}
+    for n, cat in categories.items():
+        prompt_cat.setdefault(vocab_mod.match_label(n, vocab) or n, cat)
+    category: dict[str, str] = {}
+    for c in surfaces:
+        cat = prompt_cat.get(c)
+        if cat is None and c in vocab.kind:
+            cat = KIND_CATEGORY.get(vocab.kind[c], "topic")
+        category[c] = cat or "topic"
+    return Canonical(tags=tags, nsfw=nsfw_rows, surfaces=surfaces, nsfw_labels=nsfw_labels,
+                     category=category, raw_counts=raw_counts)
+
+
+def _unit_hash(*parts) -> float:
+    digest = hashlib.sha1(":".join(map(str, parts)).encode("utf-8")).hexdigest()
+    return int(digest[:15], 16) / float(16 ** 15)
+
+
+def assign_splits(records: Sequence, groups: Sequence[int], seed: int = 0, val_frac: float = 0.5) -> list[str]:
+    """'train'|'val'|'test' per record; every group lands in one split.
+
+    Groups take bench.group_split semantics over the corpus split (train/eval); each eval group then goes
+    to 'val' when a hash of (seed, smallest member id) falls under `val_frac`, else to 'test'.
+    """
+    base = bench.group_split(groups, [r.split for r in records], seed=seed)
+    first: dict[int, str] = {}
+    for g, r in zip(np.asarray(groups).tolist(), records):
+        if g not in first or r.id < first[g]:
+            first[g] = r.id
+    out = []
+    for g, s in zip(np.asarray(groups).tolist(), base):
+        if s == "eval":
+            s = "val" if _unit_hash(seed, "val", first[g]) < val_frac else "test"
+        out.append(s)
+    return out
+
+
+def build_label_space(rows: Iterable[Mapping], min_train: int = 5) -> list[str]:
+    """Labels tagged on >= min_train train rows (rows: {'split', 'tags'}), sorted."""
+    counts: Counter = Counter()
+    for row in rows:
+        if row["split"] == "train":
+            counts.update(set(row["tags"]))
+    return sorted(lab for lab, n in counts.items() if n >= min_train)
+
+
+def embedding_groups(paths: Sequence[str], cache_dir: Path, encoder_name: str, threshold: float) -> np.ndarray:
+    """Near-duplicate group per row (smallest member index); rows without an embedding stay alone."""
+    import encoders
+
+    enc = encoders.get(encoder_name)
+    vecs, kept = encoders.cached_image_embeddings(enc, paths, Path(cache_dir))
+    groups = np.arange(len(paths), dtype=np.int64)
+    if kept:
+        idx = np.asarray(kept, dtype=np.int64)
+        groups[idx] = idx[bench.near_dup_groups(encoders.l2_normalize(vecs), threshold)]
+    return groups
+
+
+def build(records: Sequence, vocab: vocab_mod.Vocab, filters: Filters, categories: Mapping[str, str] | None = None,
+          groups: Sequence[int] | None = None, min_train: int = 5, seed: int = 0) -> tuple[dict, list[dict], dict]:
+    """(vocab.json object, manifest rows, stats)."""
+    canon = canonicalize(records, vocab, filters, categories)
+    if groups is None:
+        groups = np.arange(len(records), dtype=np.int64)
+    splits = assign_splits(records, groups, seed=seed)
+    rows = [
+        {"id": r.id, "source": r.source, "path": r.path, "split": s, "group": int(g), "raw_tags": list(r.labels),
+         "tags": list(t), "nsfw": bool(f)}
+        for r, s, g, t, f in zip(records, splits, np.asarray(groups).tolist(), canon.tags, canon.nsfw)
+    ]
+    space = set(build_label_space(rows, min_train))
+    counts: dict[str, Counter] = {}
+    for row in rows:
+        row["tags"] = [t for t in row["tags"] if t in space]
+        for t in row["tags"]:
+            counts.setdefault(t, Counter())[row["source"]] += 1
+    order = sorted(space, key=lambda lab: (-sum(counts[lab].values()), lab))
+    vocab_json = {
+        "format": "memeget-tag-vocab", "version": 1,
+        "labels": [
+            {"label": lab, "category": canon.category[lab], "surfaces": sorted(canon.surfaces[lab]),
+             "count": dict(sorted(counts[lab].items())), "flags": ["nsfw"] if lab in canon.nsfw_labels else []}
+            for lab in order
+        ],
+    }
+    total = canon.raw_counts["total"] or 1
+    stats = {
+        "rows": len(rows),
+        "per_source_split": {src: dict(sorted(Counter(r["split"] for r in rows if r["source"] == src).items()))
+                             for src in sorted({r["source"] for r in rows})},
+        "labels": len(order),
+        "labels_per_category": dict(sorted(Counter(canon.category[lab] for lab in order).items())),
+        "nsfw_row_share": sum(r["nsfw"] for r in rows) / max(len(rows), 1),
+        "rows_without_tags": sum(not r["tags"] for r in rows),
+        "raw_tags": canon.raw_counts["total"],
+        "raw_meta_share": canon.raw_counts["meta"] / total,
+        "raw_drop_share": canon.raw_counts["drop"] / total,
+        "raw_nsfw_share": canon.raw_counts["nsfw"] / total,
+    }
+    return vocab_json, rows, stats
+
+
+def write(out: Path, vocab_json: dict, rows: Iterable[dict]) -> None:
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "vocab.json").write_text(json.dumps(vocab_json, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    tmp = out / "manifest.jsonl.tmp"
+    with tmp.open("w", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    os.replace(tmp, out / "manifest.jsonl")
+
+
+def print_stats(stats: dict) -> None:
+    print(f"rows: {stats['rows']}  labels: {stats['labels']}  rows without tags: {stats['rows_without_tags']}")
+    print("per source / split:")
+    for src, by in stats["per_source_split"].items():
+        print(f"  {src:<12} " + "  ".join(f"{s}={n}" for s, n in by.items()))
+    print("labels per category: " + "  ".join(f"{c}={n}" for c, n in stats["labels_per_category"].items()))
+    print(f"nsfw rows: {stats['nsfw_row_share']:.1%}")
+    print(f"raw tags: {stats['raw_tags']}  dropped as meta: {stats['raw_meta_share']:.1%}  "
+          f"dropped as drop: {stats['raw_drop_share']:.1%}  nsfw: {stats['raw_nsfw_share']:.1%}")
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--sources", nargs="+", default=None, choices=corpus.SOURCES)
+    ap.add_argument("--entries", type=Path, default=None, help="Wikidata entries.jsonl (wikidata.save_entries)")
+    ap.add_argument("--prompts", type=Path, default=DEFAULT_PROMPTS, help="app label-prompts.json")
+    ap.add_argument("--filters", type=Path, default=DEFAULT_FILTERS)
+    ap.add_argument("--emb-cache", type=Path, default=None, help="embedding cache dir; enables near-dup grouping")
+    ap.add_argument("--emb-encoder", default="mobileclip_s2")
+    ap.add_argument("--dedupe-cos", type=float, default=0.95)
+    ap.add_argument("--min-train", type=int, default=5)
+    ap.add_argument("--max-per-source", type=int, default=None)
+    ap.add_argument("--seed", type=int, default=0)
+    args = ap.parse_args(argv)
+
+    records = corpus.load_all(corpus.default_roots(), args.sources, args.max_per_source)
+    prompt_rows = vocab_mod.load_prompt_labels(args.prompts)
+    entries = []
+    if args.entries:
+        import wikidata
+
+        entries = wikidata.load_entries(args.entries)
+    vocab = vocab_mod.build_vocab(entries, prompt_rows)
+    groups = None
+    if args.emb_cache:
+        groups = embedding_groups([r.path for r in records], args.emb_cache, args.emb_encoder, args.dedupe_cos)
+        print(f"near-dup groups: {len(set(groups.tolist()))} for {len(records)} rows")
+    vocab_json, rows, stats = build(records, vocab, load_filters(args.filters), prompt_categories(prompt_rows),
+                                    groups, args.min_train, args.seed)
+    write(args.out, vocab_json, rows)
+    print_stats(stats)
+
+
+if __name__ == "__main__":
+    main()
