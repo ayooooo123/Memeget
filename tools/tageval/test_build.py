@@ -118,6 +118,21 @@ def test_build_writes_contract_files(tmp_path):
     assert stats["raw_meta_share"] == pytest.approx(3 / 13)
 
 
+def test_vocab_surfaces_exclude_held_out_only_aliases():
+    # "reaction image" appears in train; compact alias "reactionimage" appears ONLY in a test record.
+    recs = [
+        rec(0, ["reaction image"], split="train", source="s1"),
+        rec(1, ["reaction image"], split="train", source="s1"),
+        rec(2, ["reactionimage"], split="eval", source="s1"),
+    ]
+    vj, rows, _ = build.build(recs, EMPTY_VOCAB, FILTERS, min_train=2)
+    assert rows[2]["split"] in ("val", "test")
+    assert rows[2]["tags"] == ["reaction image"]
+    entry = next(e for e in vj["labels"] if e["label"] == "reaction image")
+    assert entry["surfaces"] == ["reaction image"]
+    assert "reactionimage" not in entry["surfaces"]
+
+
 def test_ifunny_comments_join_every_post_of_an_image(tmp_path):
     (tmp_path / "media").mkdir()
     (tmp_path / "export").mkdir()

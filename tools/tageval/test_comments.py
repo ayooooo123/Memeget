@@ -282,3 +282,46 @@ def test_per_post_train_only_fit_and_cli_with_replies(tmp_path, capsys):
     assert "secret_user" not in json.dumps(p1)
     # Test-only bursty topic ("gamefreak") must not fire on test posts (no test leakage).
     assert out_rows["ifunny:POST_GF_0"]["tags"] == []
+
+
+def test_per_post_mode_excludes_held_out_alias_via_build_vocab(tmp_path):
+    # End-to-end leak check: build.py produces vocab.json with train-only surfaces, so even per-post mode
+    # (where rows carry no raw_tags) never matches an alias that only appeared in val/test raw_tags.
+    from types import SimpleNamespace
+    import build as build_mod
+    import corpus as corpus_mod
+    import vocab as vocab_mod
+
+    recs = [
+        corpus_mod.Record(id="s1:0", source="s1", path="/data/0.jpg", labels=("cyberpunk",),
+                          title="", ocr="", split="train", license_tier="research_local"),
+        corpus_mod.Record(id="s1:1", source="s1", path="/data/1.jpg", labels=("cyberpunk",),
+                          title="", ocr="", split="train", license_tier="research_local"),
+        corpus_mod.Record(id="s1:2", source="s1", path="/data/2.jpg", labels=("cyberpunks",),
+                          title="", ocr="", split="eval", license_tier="research_local"),
+    ]
+    filters = build_mod.make_filters(meta=[], nsfw=[], drop=[])
+    v = vocab_mod.build_vocab([SimpleNamespace(name="cyberpunk", kind="work", aliases=())], [])
+    vj, _, _ = build_mod.build(recs, v, filters, min_train=2)
+    vocab_path = tmp_path / "vocab.json"
+    vocab_path.write_text(json.dumps(vj), encoding="utf-8")
+
+    export_path = tmp_path / "comments.jsonl"
+    lines = [
+        {"id": "c1", "content_id": "POST_HELD", "text": "cyberpunks are everywhere now",
+         "smiles": 10, "is_reply": False, "split": "test"},
+        {"id": "r1", "content_id": "POST_HELD", "text": "those cyberpunks look wild",
+         "smiles": 8, "is_reply": True, "split": "test"},
+        {"id": "c2", "content_id": "POST_TRAIN", "text": "cyberpunk looks great today",
+         "smiles": 10, "is_reply": False, "split": "test"},
+        {"id": "r2", "content_id": "POST_TRAIN", "text": "cyberpunk world design rules",
+         "smiles": 8, "is_reply": True, "split": "test"},
+    ]
+    export_path.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+
+    out_path = tmp_path / "post_intel.jsonl"
+    assert comments.main(["--comments-export", str(export_path), "--vocab", str(vocab_path),
+                          "--out", str(out_path)]) == 0
+    out_rows = {r["id"]: r for r in (json.loads(l) for l in out_path.read_text(encoding="utf-8").splitlines())}
+    assert out_rows["ifunny:POST_HELD"]["tags"] == []
+    assert [t["label"] for t in out_rows["ifunny:POST_TRAIN"]["tags"]] == ["cyberpunk"]

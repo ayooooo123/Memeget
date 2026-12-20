@@ -320,11 +320,17 @@ def build(records: Sequence, vocab: vocab_mod.Vocab, filters: Filters, categorie
         row["tags"] = [t for t in row["tags"] if t in space]
         for t in row["tags"]:
             counts.setdefault(t, Counter())[row["source"]] += 1
+    train_surfaces: set[str] = set()
+    for row in rows:
+        if row["split"] == "train":
+            for raw in row["raw_tags"]:
+                train_surfaces.add(labels.norm_label(raw))
     order = sorted(space, key=lambda lab: (-sum(counts[lab].values()), lab))
     vocab_json = {
         "format": "memeget-tag-vocab", "version": 1,
         "labels": [
-            {"label": lab, "category": canon.category[lab], "surfaces": sorted(canon.surfaces[lab]),
+            {"label": lab, "category": canon.category[lab],
+             "surfaces": sorted((canon.surfaces[lab] & train_surfaces) or {lab}),
              "count": dict(sorted(counts[lab].items())), "flags": ["nsfw"] if lab in canon.nsfw_labels else []}
             for lab in order
         ],
