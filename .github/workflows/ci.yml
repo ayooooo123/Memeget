@@ -1,6 +1,8 @@
 name: CI
 
-# Native Android host tests, Detekt Kotlin lint, and ast-grep code rules.
+# Native Android host tests, Detekt Kotlin lint, ast-grep code rules, and the
+# Python tests for the iFunny collector in tools/ifunny. The collector job does
+# not touch the network; its transport tests start their own local server.
 
 on:
   pull_request:
@@ -15,6 +17,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  ifunny-collector:
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install pyarrow boto3
+      - run: python -m unittest discover -s tests -p 'test_*.py'
+        working-directory: tools/ifunny
+
   code-rules:
     name: ast-grep rules
     runs-on: ubuntu-latest
