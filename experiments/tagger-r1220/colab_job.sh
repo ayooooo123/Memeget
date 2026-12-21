@@ -26,5 +26,8 @@ want=$(( $(wc -l < "$STAGE/SHA256SUMS") ))
 [ "$(grep -c ': OK$' <<<"$check")" -eq "$want" ] && grep -q "SHA_RC 0" <<<"$check" || { echo "ABORT: checksum"; exit 1; }
 perl -e 'alarm 3300; exec @ARGV' "$COLAB" exec -s "$S" -f "$JOB" --timeout 300 </dev/null > "$RES/job.log" 2>&1
 grep -q "$DONE" "$RES/job.log" || { echo "ABORT: job"; tail -n 30 "$RES/job.log"; exit 1; }
-C 900 download -s "$S" "$OUT" "$RES/$(basename "$OUT")" 2>&1 | tail -n 1
-ls -la "$RES/$(basename "$OUT")"
+LOCAL="$RES/$(basename "$OUT")"
+rm -f "$LOCAL"
+C 900 download -s "$S" "$OUT" "$LOCAL" 2>&1 | tail -n 1
+tar -tzf "$LOCAL" > /dev/null || { echo "ABORT: download"; exit 1; }
+ls -la "$LOCAL"
