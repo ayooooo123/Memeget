@@ -41,6 +41,9 @@ def trials(half, data, out):
     t["gate_meme_not_rejected"] = {i: float(gate[i]["verdict"] != 0) for i in ids_meme}
     t["gate_photo_reject"] = {i: float(gate[i]["verdict"] == 0) for i in ids_photo}
     t["gate_photo_not_accepted"] = {i: float(gate[i]["verdict"] != 1) for i in ids_photo}
+    # Verdict rates saturate on host (no OCR, ~95% uncertain); the meme probability still separates memes from photos.
+    t["gate_meme_p"] = {i: float(gate[i]["p"]) for i in ids_meme}
+    t["gate_photo_1mp"] = {i: 1.0 - float(gate[i]["p"]) for i in ids_photo}
     index = {r["id"]: r for r in jl(out / "index.jsonl")}
     shown = {i: {norm(x[0]) for x in index[i]["tags"]} for i in index}
     t["tag_gold_recall"] = {i: len(gold[i] & shown[i]) / len(gold[i]) for i in ids_meme if gold[i]}
@@ -76,6 +79,24 @@ def trials(half, data, out):
         mates = members[group[r["id"]]] - {r["id"]}
         t["similar_R@24"][r["id"]] = len(mates & set(r["hits"])) / len(mates)
     return t
+
+
+def gate_auc(t):
+    """Probability that a random meme gets a higher gate p than a random photo (ties count half)."""
+    m = np.array(list(t["gate_meme_p"].values()))
+    p = 1.0 - np.array(list(t["gate_photo_1mp"].values()))
+    allv = np.concatenate([m, p])
+    order = allv.argsort(kind="mergesort")
+    ranks = np.empty(len(allv))
+    sv = allv[order]
+    i = 0
+    while i < len(sv):  # average ranks over ties
+        j = i
+        while j + 1 < len(sv) and sv[j + 1] == sv[i]:
+            j += 1
+        ranks[order[i:j + 1]] = (i + j) / 2 + 1
+        i = j + 1
+    return float((ranks[:len(m)].sum() - len(m) * (len(m) + 1) / 2) / (len(m) * len(p)))
 
 
 def boot(diff, n_boot=2000, seed=0):
@@ -121,10 +142,12 @@ def main():
     a = ap.parse_args()
     tb = trials(a.half, a.data, a.base)
     rep = {"half": a.half, "base": {k: {"n": len(v), "mean": float(np.mean(list(v.values()))) if v else None} for k, v in tb.items()}}
+    rep["base"]["gate_auc"] = {"n": len(tb["gate_meme_p"]) + len(tb["gate_photo_1mp"]), "mean": gate_auc(tb)}
     if a.cand:
         rules = json.load(open(a.rules))
         tc = trials(a.half, a.data, a.cand)
         rep["cand"] = {k: {"n": len(v), "mean": float(np.mean(list(v.values()))) if v else None} for k, v in tc.items()}
+        rep["cand"]["gate_auc"] = {"n": rep["base"]["gate_auc"]["n"], "mean": gate_auc(tc)}
         rep["delta"] = {}
         for k in tb:
             keys = sorted(set(tb[k]) & set(tc[k]))

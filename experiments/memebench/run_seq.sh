@@ -16,5 +16,6 @@ for arm in "$@"; do
     > "$ROOT/runs/$arm/gradle.log" 2>&1
   rc=$?
   cp app/build/memebench/out/*.jsonl "$ROOT/runs/$arm/" 2>/dev/null
-  echo "arm=$arm rc=$rc secs=$(( $(date +%s) - start ))" | tee "$ROOT/runs/$arm/status"
+  echo "arm=$arm rc=$rc secs=$(( $(date +%s) - start ))" > "$ROOT/runs/$arm/status"
+  cat "$ROOT/runs/$arm/status"
 done

@@ -1,9 +1,9 @@
 {
- "fixed": "2026-12-21, before any candidate run",
+ "fixed": "2026-12-21, before any candidate run (gate primaries switched from saturated verdict rates to meme probability after the control runs, still before any candidate)",
  "margin": 0.01,
  "primary": [
-  "gate_meme_not_rejected",
-  "gate_photo_not_accepted",
+  "gate_meme_p",
+  "gate_photo_1mp",
   "tag_gold_recall",
   "cap_R@5",
   "cap_MRR",
