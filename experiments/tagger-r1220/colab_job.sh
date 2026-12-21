@@ -29,5 +29,8 @@ grep -q "$DONE" "$RES/job.log" || { echo "ABORT: job"; tail -n 30 "$RES/job.log"
 LOCAL="$RES/$(basename "$OUT")"
 rm -f "$LOCAL"
 C 900 download -s "$S" "$OUT" "$LOCAL" 2>&1 | tail -n 1
-tar -tzf "$LOCAL" > /dev/null || { echo "ABORT: download"; exit 1; }
+case "$LOCAL" in
+  *.tgz | *.tar.gz) tar -tzf "$LOCAL" > /dev/null || { echo "ABORT: download"; exit 1; } ;;
+  *) [ -s "$LOCAL" ] || { echo "ABORT: download"; exit 1; } ;;
+esac
 ls -la "$LOCAL"
