@@ -92,10 +92,16 @@ def write_jsonl(store: Store, path: str, *, kind: str = "memes", since: int = 0,
             # A meme with `comment_count > 0` but no rows needs an explanation:
             # this file names every id that was fetched and settled with none,
             # so a reader can tell a failed fetch from an empty page.
+            urls = {record["id"]: record.get("url") or "" for record in store.iter_records(kind="memes")}
             for row in store.iter_comment_checks():
                 fh.write(
                     json.dumps(
-                        {"content_id": row["content_id"], "status": row["status"], "checked_at": row["checked_at"]},
+                        {
+                            "content_id": row["content_id"],
+                            "url": urls.get(row["content_id"], ""),
+                            "status": row["status"],
+                            "checked_at": row["checked_at"],
+                        },
                         ensure_ascii=False,
                         separators=(",", ":"),
                     )
@@ -127,6 +133,7 @@ def _write_tagging_pairs(store: Store, fh) -> int:
             json.dumps(
                 {
                     "id": record["id"],
+                    "url": record.get("url") or "",
                     "split": split_of(record),
                     "views": views,
                     "targets": record["tags"],

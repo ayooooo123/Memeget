@@ -117,7 +117,7 @@ def write_recall_pairs(
     per_tag: int = 0,
     dedupe_media: bool = True,
 ) -> dict:
-    """Write one JSONL of `{id, kind, query, targets, split}` and a summary."""
+    """Write one JSONL of `{id, kind, query, targets, url, split, smiles}` and a summary."""
     records = attach_tags(store, list(store.iter_records(kind="memes")))
     if dedupe_media:
         records = dedupe(records)
@@ -135,7 +135,7 @@ def write_recall_pairs(
                 kinds[pair["kind"]] += 1
                 fh.write(
                     json.dumps(
-                        {**pair, "split": split, "smiles": record.get("smiles") or 0},
+                        {**pair, "url": record.get("url") or "", "split": split, "smiles": record.get("smiles") or 0},
                         ensure_ascii=False,
                         separators=(",", ":"),
                     )

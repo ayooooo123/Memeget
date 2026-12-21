@@ -14,6 +14,7 @@ from ifunny.store import Store
 def item(meme_id: str, **overrides) -> dict:
     base = {
         "id": meme_id,
+        "link": f"https://ifunny.co/picture/{meme_id}",
         "url": "https://img.getfn.io/images/" + ("ab" * 20) + "_1.jpg",
         "type": "picture",
         "title": "a crying wojak in the rain",
@@ -113,6 +114,7 @@ class DatasetFileTest(unittest.TestCase):
             rows = [json.loads(line) for line in fh if line.strip()]
         self.assertEqual(len(rows), summary["pairs"])
         self.assertTrue(all(row["split"] in ("train", "validation", "test") for row in rows))
+        self.assertTrue(all(row["url"] == f"https://ifunny.co/picture/{row['id']}" for row in rows), "each pair keeps its meme's source URL")
 
     def test_repeat_builds_are_byte_identical(self) -> None:
         first = os.path.join(self.tmp, "a.jsonl")

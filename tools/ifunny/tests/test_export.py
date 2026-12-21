@@ -76,6 +76,7 @@ class ExportTest(unittest.TestCase):
         with open(path, encoding="utf-8") as fh:
             row = json.loads(fh.readline())
         self.assertEqual(row["targets"], ["wojak", "crying"])
+        self.assertEqual(row["url"], f"https://ifunny.co/picture/{row['id']}")
         fields = {view["field"] for view in row["views"]}
         self.assertEqual(fields, {"title", "ocr"})
 
@@ -125,6 +126,7 @@ class ExportTest(unittest.TestCase):
             "the file names each settled id and its status, sorted by id",
         )
         self.assertTrue(all(row["checked_at"] for row in rows))
+        self.assertEqual([row["url"] for row in rows], ["https://ifunny.co/picture/M0", "https://ifunny.co/picture/M2"])
 
     def test_an_unknown_kind_is_rejected(self) -> None:
         with self.assertRaises(ValueError):
