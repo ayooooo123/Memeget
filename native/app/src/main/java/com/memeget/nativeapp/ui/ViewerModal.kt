@@ -85,6 +85,7 @@ import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
 import com.memeget.nativeapp.data.TagMerge
 import com.memeget.nativeapp.knowledge.Titles
+import com.memeget.nativeapp.knowledge.DisplayTagHead
 import com.memeget.nativeapp.storage.MediaIoUtils
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
@@ -138,6 +139,12 @@ internal fun ViewerModal(
     var loadingSimilar by remember { mutableStateOf(false) }
     var currentMeme by remember(meme.id) { mutableStateOf(meme) }
     var copying by remember(meme.id) { mutableStateOf(false) }
+    var displayTags by remember(currentMeme.id, currentMeme.tags, currentMeme.rejectedLabels) {
+        mutableStateOf(currentMeme.tags)
+    }
+    LaunchedEffect(currentMeme.id, currentMeme.tags, currentMeme.rejectedLabels) {
+        displayTags = DisplayTagHead.displayTagsFor(context, store, currentMeme)
+    }
 
     val dateFormat = remember {
         DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
@@ -325,6 +332,7 @@ internal fun ViewerModal(
         }
     }
     val dockTitle = currentMeme.tags.maxByOrNull { it.score }?.label
+        ?: displayTags.maxByOrNull { it.score }?.label
         ?: currentMeme.caption.takeIf { it.isNotBlank() }?.substringBefore(',')?.take(40)
         ?: if (currentMeme.kind == "video") "Video" else "Meme"
     val dockSubtitle = currentMeme.modifiedAt.takeIf { it > 0 }?.let { DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(it)) }.orEmpty()
@@ -750,7 +758,7 @@ internal fun ViewerModal(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                currentMeme.tags.forEach { tag ->
+                                displayTags.forEach { tag ->
                                     TagChip(
                                         tag = tag,
                                         onClick = {
@@ -762,7 +770,7 @@ internal fun ViewerModal(
                                         },
                                         onRemove = {
                                             scope.launch {
-                                                store.removeTag(currentMeme.id, tag.label)
+                                                removeViewerTag(store, cloud, currentMeme.id, tag)
                                                 val fresh = store.meme(currentMeme.id)
                                                 if (fresh != null) currentMeme = fresh
                                             }
@@ -1371,6 +1379,14 @@ private fun DetailSection(
             }
         }
         content()
+    }
+}
+
+private suspend fun removeViewerTag(store: LibraryStore, cloud: CloudAssistant, memeId: Long, tag: Tag) {
+    if (tag.source == DisplayTagHead.SOURCE) {
+        cloud.recordTeaching(memeId, tag.label, tag.category, false, emptyList())
+    } else {
+        store.removeTag(memeId, tag.label)
     }
 }
 

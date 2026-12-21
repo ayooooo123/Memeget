@@ -19,6 +19,7 @@ import com.memeget.nativeapp.knowledge.OnDeviceDecisionHead
 import com.memeget.nativeapp.knowledge.PairwiseVisualVerifier
 import java.io.File
 import com.memeget.nativeapp.knowledge.OpenVocabConcepts
+import com.memeget.nativeapp.knowledge.DisplayTagHead
 import com.memeget.nativeapp.knowledge.LookalikeKernels
 import com.memeget.nativeapp.storage.TeachingPackIo
 import kotlinx.coroutines.async
@@ -54,6 +55,45 @@ internal class LocalKnowledge(
         private const val RETAG_SAVE_NANOS = 10_000_000_000L
         /** Broader template/character cluster cosine once 0.80 near-copy clusters are covered. */
         const val CLUSTER_MIN_COS = 0.68f
+        @Volatile private var bundledGateAnchorsCache: Pair<List<CuratedLabelDef>, List<NegativeAnchorDef>>? = null
+
+        internal suspend fun loadBundledGateAnchors(
+            context: Context?,
+        ): Pair<List<CuratedLabelDef>, List<NegativeAnchorDef>>? {
+            bundledGateAnchorsCache?.let { return it }
+            val app = context ?: return null
+            val loaded = withContext(Dispatchers.IO) {
+                runCatching { parseBundledGateAnchors(app) }.getOrNull()
+            }
+            if (loaded != null) bundledGateAnchorsCache = loaded
+            return loaded
+        }
+
+        private fun parseBundledGateAnchors(app: Context): Pair<List<CuratedLabelDef>, List<NegativeAnchorDef>>? {
+            return app.assets.open("knowledge/meme_gate_anchors.bin").use { raw ->
+                val bytes = raw.readBytes()
+                if (bytes.size < 16) return@use null
+                val buf = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                val magic = buf.int
+                val version = buf.int
+                val nPos = buf.int
+                val nNeg = buf.int
+                val expectedBytes = 16 + (nPos + nNeg) * VECTOR_DIM * 4
+                if (magic != 0x4D474741 || version != 1) return@use null
+                if (nPos !in 1..256 || nNeg !in 1..256 || bytes.size != expectedBytes) return@use null
+                val posList = ArrayList<CuratedLabelDef>(nPos)
+                for (i in 0 until nPos) {
+                    val v = FloatArray(VECTOR_DIM) { buf.float }
+                    posList += CuratedLabelDef("meme_anchor_$i", "meme anchor $i", "Format", emptyList(), v, emptyList())
+                }
+                val negList = ArrayList<NegativeAnchorDef>(nNeg)
+                for (i in 0 until nNeg) {
+                    val v = FloatArray(VECTOR_DIM) { buf.float }
+                    negList += NegativeAnchorDef("ordinary_anchor_$i", v)
+                }
+                posList to negList
+            }
+        }
         /**
          * The queue after its first card was dealt with: [yes] true for "Yes" to an ask card's label,
          * false for "Not this", null for a skip or any other answer. A "Yes" leaves one fewer needed; once
@@ -136,46 +176,24 @@ internal class LocalKnowledge(
         }
     }
 
-    @Volatile private var bundledGateAnchors: Pair<List<CuratedLabelDef>, List<NegativeAnchorDef>>? = null
-
     internal suspend fun curatedForGate(): Pair<List<CuratedLabelDef>, List<NegativeAnchorDef>>? {
-        bundledGateAnchors?.let { return it }
-        val app = context
-        if (app != null) {
-            val loaded = withContext(Dispatchers.IO) {
-                runCatching {
-                    app.assets.open("knowledge/meme_gate_anchors.bin").use { raw ->
-                        val bytes = raw.readBytes()
-                        if (bytes.size >= 16) {
-                            val buf = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-                            val magic = buf.int
-                            val version = buf.int
-                            val nPos = buf.int
-                            val nNeg = buf.int
-                            val expectedBytes = 16 + (nPos + nNeg) * 512 * 4
-                            if (magic == 0x4D474741 && version == 1 && nPos in 1..256 && nNeg in 1..256 && bytes.size == expectedBytes) {
-                                val posList = ArrayList<CuratedLabelDef>(nPos)
-                                for (i in 0 until nPos) {
-                                    val v = FloatArray(512) { buf.float }
-                                    posList += CuratedLabelDef("meme_anchor_$i", "meme anchor $i", "Format", emptyList(), v, emptyList())
-                                }
-                                val negList = ArrayList<NegativeAnchorDef>(nNeg)
-                                for (i in 0 until nNeg) {
-                                    val v = FloatArray(512) { buf.float }
-                                    negList += NegativeAnchorDef("ordinary_anchor_$i", v)
-                                }
-                                posList to negList
-                            } else null
-                        } else null
-                    }
-                }.getOrNull()
-            }
-            if (loaded != null) {
-                bundledGateAnchors = loaded
-                return loaded
-            }
-        }
+        loadBundledGateAnchors(context)?.let { return it }
         return curatedIfReady() ?: runCatching { ensureCuratedLoaded() }.getOrNull()
+    }
+
+    internal suspend fun displayTagsFor(
+        meme: Meme,
+        displayTagHead: DisplayTagHead? = null,
+    ): List<Tag> = withContext(Dispatchers.Default) {
+        val head = displayTagHead ?: DisplayTagHead.load(context) ?: return@withContext meme.tags
+        DisplayTagHead.displayTagsWithHead(
+            context = context,
+            store = store,
+            meme = meme,
+            head = head,
+            openVocab = OpenVocabConcepts.load(context),
+            gateAnchors = curatedForGate(),
+        )
     }
     /** Title names from the bundled labels, read without their vectors: an answer's category needs only names. */
     @Volatile private var titleNames: Titles.Names? = null
