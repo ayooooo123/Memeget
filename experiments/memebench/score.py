@@ -134,8 +134,14 @@ def fidelity(base_fix, cand_fix):
         b_hi, c_hi = sb >= th, sc >= th
         both = int((b_hi & c_hi).sum())
         nb, nc = int(b_hi.sum()), int(c_hi.sum())
+        # Quantile-matched: the candidate cutoff that keeps as many pairs as stock does. Separates a uniform cosine
+        # scale shift (fixable by recalibrating the cutoff) from real loss of neighbours.
+        qm = None
+        if nb:
+            th_c = float(np.partition(sc, len(sc) - nb)[len(sc) - nb])
+            qm = {"cand_cutoff": th_c, "recall": int((b_hi & (sc >= th_c)).sum()) / nb}
         out[f"cut@{th}"] = {"stock_pairs": nb, "cand_pairs": nc, "recall": both / nb if nb else None,
-                            "precision": both / nc if nc else None}
+                            "precision": both / nc if nc else None, "matched": qm}
     return out
 
 
