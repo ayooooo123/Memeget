@@ -16,6 +16,7 @@ internal object TagMerge {
         "prompt" to 1,
         "entity_pack" to 1,
         "cloud" to 1,
+        "head" to 1,
     )
 
     // Machine sources that classification recomputes from vectors and OCR on every
