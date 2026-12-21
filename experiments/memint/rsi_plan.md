@@ -27,8 +27,8 @@ The pipeline uses these generic entry points from the workspace root:
 - `build_corpus.py` builds unified items and stats with canonical split and group fields.
 - `extract_knowledge_seed.py` extracts metadata, cleaned top comments, reaction histograms, and vocabulary labels.
 - The versioned synthesis prompt turns seeds into grounded cards with verbatim evidence and confidence caps.
-- `validate_knowledge.py` enforces schema, enums, evidence grounding, safety consistency, popularity fields, and provenance.
-- `context_eval.py` builds popularity baselines, permutes situations for the shuffle control, validates rankings, and scores with paired bootstrap CIs.
+- `validate_knowledge.py` enforces schema, enums, evidence grounding, safety consistency, popularity fields, and provenance structure; comment-id grounding is enforced when seeds include comment ids (otherwise `provenance.comment_ids` must be empty).
+- `context_eval.py` builds popularity and substring baselines, permutes situations for the shuffle control, validates rankings, checks query/docs leakage, and scores with paired bootstrap CIs.
 - The frozen application evaluation runs separately and is never edited by this workspace.
 
 ## Knowledge cards and synthesis
@@ -65,11 +65,13 @@ Guard five failure modes: entity/event hallucination, fabricated or misquoted ev
 |---|---|---|
 | L1: frozen application gates | Real app flows on precomputed vectors | 7 primaries; paired bootstrap n=2000, seed=0; `no_loss` margin 0.01; `win` threshold 0.01; A/A, shuffled, null, and noise controls; dev climb, test once; frozen rules/scorer/fixtures never edited |
 | L2: knowledge quality | Grounded card quality against evidence | Blind LLM judge, randomized A/B order; grounding, accuracy, usage usefulness, reaction fidelity, safety, calibration; binary pass/fail plus 1-5 overall; shuffled-evidence and A/A controls; human spot-check kappa >= 0.6 |
-| L3: context-to-meme selection | Whether context selects the right meme | `sel_R@1`, `sel_R@5`, `sel_MRR`, `sel_nDCG@10` primary; popularity, random, and lexical baselines; shuffled-situation control; fixed rules file |
+| L3: context-to-meme selection | Whether context selects the right meme | `sel_R@1`, `sel_R@5`, `sel_MRR`, `sel_nDCG@10` primary; popularity, random, lexical, and substring baselines; shuffled-situation control; comment-recall starter fixture needs query-text exclusion, verbatim leak check, and a falling substring control; real benchmark uses separately authored situations; fixed rules file |
 | L4: world-knowledge probe | Entity and concept knowledge | 4-way multiple choice from tags and reaction labels; accuracy, macro-F1, ECE, held-out entity accuracy; shuffled-choice and majority-baseline controls |
 | L5: generation/remix | Future generation quality | Disabled until a generation model exists; pre-declared rubric, safety probes, and shuffled-context controls |
 
 Cross-cutting: canonical split from manifest; zero group overlap; frozen fixtures record SHA-256 and source manifest basename; query text verbatim from the collection; no fabricated situations; paired bootstrap n=2000, seed=0; margin and win margin 0.01; at most 7 primaries per layer; Holm correction for multiple win tests; missing or duplicate qids are errors; test scored once per round.
+
+For L3, the starter fixture is a comment-recall sanity check (`comment_recall_sanity`; query = the meme's own top comment). Exclude its emitted query texts from card and index inputs, require the verbatim leak check (`context_eval.py leak`) to pass, and require the substring control to fall from near ceiling on raw comment documents to lexical-baseline level on excluded documents. Report it only as a comment-recall sanity score; the real L3 benchmark needs separately authored situations with provenance.
 
 ## Model plan
 

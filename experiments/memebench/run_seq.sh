@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run MemeBench arms one after another in one compiled qotom copy (parallel compiles ran out of memory).
-# Usage (on qotom): run_seq.sh WORKDIR ARM...  ; fixture ~/memebench/fixtures/ARM.json -> ~/memebench/runs/ARM/
+# Run MemeBench arms one after another in one compiled host copy (parallel compiles ran out of memory).
+# Usage (on the test host): run_seq.sh WORKDIR ARM...  ; fixture ~/memebench/fixtures/ARM.json -> ~/memebench/runs/ARM/
 set -u
 ROOT=~/memebench
 export JAVA_HOME=$ROOT/tools/jdk17 ANDROID_HOME=$ROOT/tools/sdk

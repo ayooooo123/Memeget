@@ -80,7 +80,24 @@ generation/remix evaluation. Layer 5 is disabled until a generation model exists
 
 ## 5. L3: Context-to-meme selection
 
-- Query = a conversational situation (real text fragment from the collection).
+- Query = a conversational situation (real text fragment from the collection),
+  with provenance. The real L3 benchmark requires separately authored
+  situations (human-written or reviewed model-written); scripts must not
+  fabricate situations.
+- Starter fixture (`comment_recall_sanity`): `build_context_fixture.py`
+  generates a cheap sanity fixture where each held-out meme's top comment is
+  the query. It is circular for any card or index that quotes comments: it
+  measures comment recall, not context selection. Do not report it as an L3
+  result until the leak controls below pass and the fixture kind is stated.
+- Leak controls for comment-recall fixtures:
+  - Exclude `excluded_situations_*.txt` from all card and index inputs for both
+    dev and test before scoring (`extract_knowledge_seed.py --exclude-texts`).
+  - Run `context_eval.py leak --queries ... --docs ...`: any verbatim query
+    match in indexed docs is an error (exit 1).
+  - Positive control: the `substring` lexical baseline (exact substring first,
+    then token overlap) must score near ceiling over raw comment documents and
+    fall to the lexical baseline over excluded documents. If it does not fall,
+    the index leaks.
 - Candidate library = the held-out half's meme rows, projected to
   `{id, smiles, tags, has_comments}`. Queries and library rows are never
   fabricated.
@@ -96,6 +113,9 @@ generation/remix evaluation. Layer 5 is disabled until a generation model exists
   - Popularity: rank library rows by `smiles` descending, tie-break by id.
   - Random: uniform random ranking with seed 0.
   - Lexical: token-overlap ranking against the situation.
+  - Substring control: `context_eval.py substring` ranks exact substring
+    matches first, then token overlap, then popularity; used for the leak
+    positive control above.
 - Controls:
   - Shuffled situations: permute situation texts across queries while keeping
     qid, gold, and split fixed. The candidate must fail `no_loss` against the
@@ -103,7 +123,9 @@ generation/remix evaluation. Layer 5 is disabled until a generation model exists
   - A/A: identical rankings must yield delta 0 and empty failing list.
 - Sample sizes: dev = 300 queries, test = 500 queries (or all available usable
   queries when a half has fewer; the actual count is declared in the rules or
-  fixture metadata).
+  fixture metadata). `build_context_fixture.py` exposes `--dev-queries` and
+  `--test-queries`; building one half at a time merges and preserves the other
+  half's metadata entry.
 - Paired bootstrap: resample per-query metric differences (candidate minus
   baseline) with replacement, n = 2000, seed = 0. Compare against the declared
   popularity baseline using the same `no_loss`/`win` thresholds as L1.

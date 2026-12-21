@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Stock and non-trained baselines on the data_clean test split (inference only, cached image embeddings).
 set -euo pipefail
-B=/tank/data/memeget-atlas
+B="${ATLAS_ROOT:-$HOME/atlas}"
 export TMPDIR=$B/tmp HF_HOME=$B/cache/hf TORCH_HOME=$B/cache/torch XDG_CACHE_HOME=$B/cache ATLAS_THREADS=2
 export HF_HUB_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=2
 PY=$B/venv/bin/python

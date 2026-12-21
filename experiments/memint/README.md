@@ -44,7 +44,7 @@ local meme corpus + comments/tags/OCR + canonical manifest
 
 ## How to run
 
-Run commands from this workspace. Generic command names and relative paths:
+Run commands from this workspace. Generic command names and relative paths. This folder holds the card contract (schema, prompt, validator), evaluation scripts, and docs; the corpus assembly scripts (`build_corpus.py`, `extract_knowledge_seed.py`) are workspace-internal and not included in this folder.
 
 1. Build the unified corpus items with canonical splits and near-duplicate groups:
    ```sh
@@ -67,14 +67,17 @@ Run commands from this workspace. Generic command names and relative paths:
    ```sh
    python3 validate_knowledge.py --cards data/cards.jsonl --seeds data/seeds.jsonl --schema schema/knowledge_card.schema.json
    ```
-   Validation checks schema shape, enum values, verbatim evidence, comment-id consistency, confidence caps, safety consistency, popularity fields, and provenance.
+   Validation checks schema shape, enum values, verbatim evidence, confidence caps, safety consistency, popularity fields, and provenance structure. Comment-id grounding is enforced when seeds include comment ids; when a seed has no comment ids, `provenance.comment_ids` must be empty.
 5. Evaluate context-to-meme selection:
    ```sh
+   python3 build_context_fixture.py --manifest manifest.jsonl --out-dir data
    python3 context_eval.py baseline --queries data/context_queries_test.jsonl --library data/library_test.jsonl --out data/baseline_rankings.jsonl
+   python3 context_eval.py leak --queries data/context_queries_test.jsonl --docs data/cards.jsonl
+   python3 context_eval.py substring --queries data/context_queries_test.jsonl --library data/library_test.jsonl --docs data/cards.jsonl --out data/substring_rankings_test.jsonl
    python3 context_eval.py shuffle --queries data/context_queries_test.jsonl --out data/context_queries_test_shuffled.jsonl --seed 0
    python3 context_eval.py score --queries data/context_queries_test.jsonl --rankings data/candidate_rankings.jsonl --baseline data/baseline_rankings.jsonl --rules rules.context.json
    ```
-   Fixtures are built deterministically from the manifest and include query files, library files, and a metadata record with hashes. Test is scored once per round; use the dev half for climbing.
+   The starter fixture is a comment-recall sanity check (`fixture_kind: comment_recall_sanity`): each query is a meme's own top comment, so it is not a substitute for a context-selection benchmark. Exclude `data/excluded_situations_*.txt` from card and index inputs before scoring, run the `leak` gate, and use the `substring` lexical control (exact substring, then token overlap) to prove the index does not leak query text. The real L3 benchmark needs separately authored situations with provenance. Fixtures are deterministic and record hashes; test is scored once per round; use dev for climbing.
 
 ## Evaluation layers
 
@@ -82,7 +85,7 @@ Run commands from this workspace. Generic command names and relative paths:
 |---|---|---|
 | L1: frozen application gates | Real app search and classification flows | Frozen rule and scorer files are never edited; 7 primary metrics; paired bootstrap n=2000, seed=0; `no_loss` margin 0.01; `win` threshold 0.01; A/A, shuffled, null, and noise controls; dev climb, test once |
 | L2: knowledge quality | Grounded card quality | Blind LLM judge with randomized A/B order; grounding, accuracy, usage usefulness, reaction fidelity, safety, calibration; binary pass/fail plus 1-5 score; shuffled-evidence and A/A controls; human spot-check kappa >= 0.6 |
-| L3: context-to-meme selection | Does context retrieve the right meme? | `sel_R@1`, `sel_R@5`, `sel_MRR`, `sel_nDCG@10` primary; popularity, random, and lexical baselines; shuffled-situation control; rules fixed in `rules.context.json` |
+| L3: context-to-meme selection | Does context retrieve the right meme? | `sel_R@1`, `sel_R@5`, `sel_MRR`, `sel_nDCG@10` primary; popularity, random, lexical, and substring baselines; shuffled-situation control; comment-recall starter fixture requires query-text exclusion, verbatim leak gate, and falling substring control; real benchmark uses separately authored situations; rules fixed in `rules.context.json` |
 | L4: world-knowledge probe | Entity and concept knowledge on held-out entities | 4-way multiple choice from tags and reaction labels; accuracy, macro-F1, ECE, held-out entity accuracy; shuffled-choice and majority-baseline controls |
 | L5: generation/remix | Later generation quality | Disabled until a generation model exists; rubric, safety probes, and shuffled-context controls are pre-declared |
 

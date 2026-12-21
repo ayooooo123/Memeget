@@ -9,6 +9,7 @@ import argparse
 import json
 import math
 import random
+import re
 import sys
 from pathlib import Path
 
@@ -453,6 +454,128 @@ def cmd_validate(args):
     return 0 if ok else 1
 
 
+def normalize_for_match(text):
+    return re.sub(r"\s+", " ", str(text).strip()).casefold()
+
+
+def collect_text_values(value, out):
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, dict):
+        for key in sorted(value):
+            collect_text_values(value[key], out)
+    elif isinstance(value, list):
+        for item in value:
+            collect_text_values(item, out)
+
+
+def load_docs(path, label="docs"):
+    docs = {}
+    for lbl, lineno, obj in iter_jsonl(path, label):
+        doc_id = obj.get("id")
+        if not isinstance(doc_id, str) or not doc_id:
+            raise EvalError(f"{lbl}:{lineno}: missing or invalid doc id")
+        if doc_id in docs:
+            raise EvalError(f"{lbl}:{lineno}: duplicate doc id: {doc_id}")
+        payload = {key: value for key, value in obj.items() if key != "id"}
+        raw_texts = []
+        collect_text_values(payload, raw_texts)
+        docs[doc_id] = [
+            norm
+            for norm in (normalize_for_match(text) for text in raw_texts)
+            if norm
+        ]
+    return docs
+
+
+def cmd_substring(args):
+    query_rows = load_query_rows(args.queries)
+    library = []
+    for label, lineno, obj in iter_jsonl(args.library, "library"):
+        mid = obj.get("id")
+        if not isinstance(mid, str) or not mid:
+            raise EvalError(f"{label}:{lineno}: missing or invalid library id")
+        library.append(obj)
+    docs = load_docs(args.docs)
+
+    token_re = re.compile(r"[a-z0-9']+")
+    doc_cache = {}
+    for row in library:
+        mid = row["id"]
+        texts = docs.get(mid, [])
+        tokens = set()
+        for text in texts:
+            for token in token_re.findall(text):
+                if len(token) >= 2:
+                    tokens.add(token)
+        doc_cache[mid] = (texts, tokens)
+
+    out_rows = []
+    for q in query_rows:
+        situation = q.get("situation")
+        if not isinstance(situation, str):
+            raise EvalError(f"query {q['qid']!r} has invalid situation")
+        q_norm = normalize_for_match(situation)
+        q_tokens = {
+            tok for tok in token_re.findall(q_norm) if len(tok) >= 2
+        } or {q_norm}
+        scored = []
+        for row in library:
+            mid = row["id"]
+            texts, tokens = doc_cache[mid]
+            exact = 1 if any(q_norm in text for text in texts) else 0
+            overlap = len(q_tokens & tokens) / len(q_tokens)
+            smiles = parse_number(row.get("smiles"))
+            if smiles is None:
+                smiles_key = (1, 0.0)
+            else:
+                smiles_key = (0, -smiles)
+            scored.append((-exact, -overlap, smiles_key, mid))
+        scored.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        out_rows.append(
+            {"qid": q["qid"], "ranked_ids": [item[3] for item in scored]}
+        )
+    write_jsonl(args.out, out_rows)
+    return 0
+
+
+def cmd_leak(args):
+    if args.min_len <= 0:
+        raise EvalError("--min-len must be positive")
+    query_rows = load_query_rows(args.queries)
+    docs = load_docs(args.docs)
+    total = 0
+    examples = []
+    for q in query_rows:
+        situation = q.get("situation")
+        if not isinstance(situation, str):
+            continue
+        s_norm = normalize_for_match(situation)
+        if len(s_norm) < args.min_len:
+            continue
+        for doc_id, texts in docs.items():
+            if any(s_norm in text for text in texts):
+                total += 1
+                if len(examples) < args.max_examples:
+                    examples.append(
+                        {
+                            "qid": q["qid"],
+                            "doc_id": doc_id,
+                            "situation": situation[:160],
+                        }
+                    )
+    result = {
+        "ok": total == 0,
+        "queries": len(query_rows),
+        "docs": len(docs),
+        "min_len": args.min_len,
+        "leaks": total,
+        "examples": examples,
+    }
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0 if total == 0 else 1
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="context_eval.py",
@@ -487,6 +610,40 @@ def build_parser():
     p_val.add_argument("--rankings", required=True, help="rankings JSONL path")
     p_val.add_argument("--library", help="library JSONL path for ranked-id checks")
     p_val.set_defaults(func=cmd_validate)
+
+    p_sub = sub.add_parser(
+        "substring",
+        help="build a lexical substring/token-overlap control ranking file",
+    )
+    p_sub.add_argument("--queries", required=True, help="queries JSONL path")
+    p_sub.add_argument("--library", required=True, help="library JSONL path")
+    p_sub.add_argument(
+        "--docs",
+        required=True,
+        help="indexed docs JSONL path (id + text fields or texts list)",
+    )
+    p_sub.add_argument("--out", required=True, help="output rankings JSONL path")
+    p_sub.set_defaults(func=cmd_substring)
+
+    p_leak = sub.add_parser(
+        "leak",
+        help="fail if any query situation appears verbatim in indexed docs",
+    )
+    p_leak.add_argument("--queries", required=True, help="queries JSONL path")
+    p_leak.add_argument("--docs", required=True, help="indexed docs JSONL path")
+    p_leak.add_argument(
+        "--min-len",
+        type=int,
+        default=15,
+        help="minimum normalized situation length to check (default: 15)",
+    )
+    p_leak.add_argument(
+        "--max-examples",
+        type=int,
+        default=20,
+        help="maximum example leaks to print (default: 20)",
+    )
+    p_leak.set_defaults(func=cmd_leak)
 
     return parser
 

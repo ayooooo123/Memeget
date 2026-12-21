@@ -1202,6 +1202,14 @@ def process_card(
                             f"$.provenance.comment_ids[{idx}]: {cited_id!r} is not "
                             "a seed comment id",
                         )
+        elif seed is not None:
+            cited_ids = provenance.get("comment_ids")
+            if isinstance(cited_ids, list) and cited_ids:
+                add_err(
+                    "ungrounded_comment_id",
+                    "$.provenance.comment_ids: seed provides no comment ids; "
+                    "list must be empty",
+                )
 
     if isinstance(example_uses, list):
         if len(example_uses) < 3 or len(example_uses) > 5:
