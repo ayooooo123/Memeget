@@ -11,5 +11,5 @@
   "tagq_AP@100",
   "similar_R@24"
  ],
- "notes": "no_loss: every primary delta has a 95% CI lower bound >= -margin. win: no_loss and at least one primary CI lower bound >= win_margin (was > 0 until the s2local control, an S2 recompute of the same files, scored a 'win' on +0.003; tightened before any candidate passed no_loss). Hill-climb only on the dev half; the test half is scored once per round. The A/A control (stock vs stock) must show no_loss with every delta exactly 0; the broken control (shuffled image vectors) must fail no_loss."
+ "notes": "no_loss: every primary delta has a 95% CI lower bound >= -margin. win: no_loss and at least one primary CI lower bound >= win_margin (was > 0 until the s2local control, an S2 recompute of the same files, scored a 'win' on +0.003; tightened before any candidate passed no_loss). Hill-climb only on the dev half; the test half is scored once per round. The A/A control (stock vs stock) must show no_loss with every delta exactly 0; the broken control (shuffled image vectors) must fail no_loss. The null control (s2local: S2 recomputed from the same files on the candidate path) must pass no_loss and must not win."
 }

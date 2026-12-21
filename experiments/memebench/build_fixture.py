@@ -6,10 +6,13 @@ half -> all memes carrying it). Similar trials: memes in a near-duplicate group 
 
   build_fixture.py queries  HALF DATA OUT/queries-in.json
   build_fixture.py fixture  HALF DATA QUERY_EMBED.json QUERY_VECS.npz OUT/fixture.json [--image-vecs CAND.npz]
+                             [--tag-preds PRED.jsonl [--tag-policy merge|chips] [--tag-gate-min-p P]]
 
-DATA holds features.npz (stock S2 meme vectors), manifest.jsonl (split, group, gold tags), bench-coco.npz and
-prompt-vecs.json. --image-vecs replaces image vectors by id (ids like the fixture ids) for a candidate encoder; every
-fixture item must be present. Text vectors always stay MobileCLIP-S2.
+ DATA holds features.npz (stock S2 meme vectors), manifest.jsonl (split, group, gold tags), bench-coco.npz and
+ prompt-vecs.json. --image-vecs replaces image vectors by id (ids like the fixture ids) for a candidate encoder; every
+ fixture item must be present. Text vectors always stay MobileCLIP-S2. --tag-preds attaches candidate tag-head output
+ (JSONL {"id", "tags": [[label, score[, category]], ...]}; every fixture item needs a row) under item "headTags";
+ --tag-policy and --tag-gate-min-p are copied to the fixture root for MemeBenchTest.
 """
 import argparse
 import collections
@@ -40,7 +43,7 @@ def queries(half, data):
     return {"half": half, "queries": qs}
 
 
-def fixture(half, data, embed_path, vecs_path, cand_path):
+def fixture(half, data, embed_path, vecs_path, cand_path, tag_preds_path=None, tag_policy=None, tag_gate_min_p=None):
     memes, coco, photos = half_rows(half, data)
     with np.load(data / "features.npz", allow_pickle=True) as z:
         feat_ids, feat_x = z["ids"], z["X"]
@@ -64,6 +67,17 @@ def fixture(half, data, embed_path, vecs_path, cand_path):
         v = np.asarray(it["imageVec"], dtype=np.float32)
         v = v / np.linalg.norm(v)
         it["imageVec"] = [round(float(x), 6) for x in v]
+    if tag_preds_path:
+        preds = {}
+        for line in open(tag_preds_path, encoding="utf-8"):
+            if line.strip():
+                r = json.loads(line)
+                preds[r["id"]] = r["tags"]
+        missing = [it["id"] for it in items if it["id"] not in preds]
+        if missing:
+            raise SystemExit(f"tag predictions lack {len(missing)} fixture items, e.g. {missing[:3]}")
+        for it in items:
+            it["headTags"] = preds[it["id"]]
     embed = json.load(open(embed_path, encoding="utf-8"))
     with np.load(vecs_path, allow_pickle=True) as z:
         qv = {"texts": z["texts"], "vecs": z["vecs"]}
@@ -75,8 +89,13 @@ def fixture(half, data, embed_path, vecs_path, cand_path):
     groups = collections.Counter(r["group"] for r in memes)
     similar = [r["id"] for r in memes if groups[r["group"]] >= 2]
     text_vecs = json.load(open(data / "prompt-vecs.json", encoding="utf-8"))
-    return {"half": half, "candidate": str(cand_path or "stock-s2"), "items": items, "queries": qs,
-            "similarIds": similar, "textVecs": text_vecs}
+    obj = {"half": half, "candidate": str(cand_path or tag_preds_path or "stock-s2"), "items": items, "queries": qs,
+           "similarIds": similar, "textVecs": text_vecs}
+    if tag_preds_path:
+        obj["tagPolicy"] = tag_policy or "merge"
+        if tag_gate_min_p is not None:
+            obj["tagGateMinP"] = float(tag_gate_min_p)
+    return obj
 
 
 def main():
@@ -86,12 +105,16 @@ def main():
     ap.add_argument("data", type=Path)
     ap.add_argument("rest", nargs="+")
     ap.add_argument("--image-vecs")
+    ap.add_argument("--tag-preds")
+    ap.add_argument("--tag-policy", choices=["merge", "chips"], default="merge")
+    ap.add_argument("--tag-gate-min-p", type=float)
     a = ap.parse_args()
     if a.mode == "queries":
         obj = queries(a.half, a.data)
         out = a.rest[0]
     else:
-        obj = fixture(a.half, a.data, a.rest[0], a.rest[1], a.image_vecs)
+        obj = fixture(a.half, a.data, a.rest[0], a.rest[1], a.image_vecs,
+                      tag_preds_path=a.tag_preds, tag_policy=a.tag_policy, tag_gate_min_p=a.tag_gate_min_p)
         out = a.rest[2]
     with open(out, "w", encoding="utf-8") as f:
         json.dump(obj, f)

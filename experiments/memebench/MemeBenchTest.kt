@@ -6,6 +6,7 @@ import com.memeget.nativeapp.LocalAnalysis
 import com.memeget.nativeapp.LocalKnowledge
 import com.memeget.nativeapp.ModelProgress
 import com.memeget.nativeapp.SqliteLibraryStore
+import com.memeget.nativeapp.Tag
 import com.memeget.nativeapp.TextRegion
 import com.memeget.nativeapp.inference.ModelRegistry
 import com.memeget.nativeapp.knowledge.MemeGateEvaluator
@@ -33,6 +34,10 @@ import java.io.File
  * `run`: reads build/memebench/fixture.json and drives one mixed library through the app's real code:
  *  - gate:   MemeGateEvaluator.evaluateStage1 per item, with the production anchors (no OCR, panels or rejections on host);
  *  - index:  LocalKnowledge.classify (fresh install, real S2 prompt vectors via ProbeEngine) -> store.completeIndex;
+ *            Fixture items may carry candidate head tags ("headTags"): [[label, score, category?], ...]. Top-level
+ *            "tagPolicy": "merge" (default: merged tags + label terms feed the index) or "chips" (merged tags are
+ *            displayed in index.jsonl only; search index keeps stock tags/terms), and optional "tagGateMinP" (apply
+ *            head tags only when MemeGateEvaluator stage-1 memeProbability reaches this threshold).
  *  - search: store.search for caption queries (rank of the expected item) and tag queries (top 100 ids);
  *  - similar: store.similar(id, 24) for items in a near-duplicate group.
  * Writes JSONL per flow under build/memebench/out/. Scoring happens in score.py.
@@ -81,6 +86,8 @@ class MemeBenchTest {
         val knowledge = LocalKnowledge(store, ProbeEngine(root.getJSONObject("textVecs")))
         val gateCurated = knowledge.curatedForGate()
         val items = root.getJSONArray("items")
+        val tagPolicy = root.optString("tagPolicy", "merge")
+        val tagGateMinP: Double? = if (root.has("tagGateMinP")) root.getDouble("tagGateMinP") else null
         val dbIds = HashMap<String, Long>(items.length() * 2)
         val idOf = HashMap<Long, String>(items.length() * 2)
 
@@ -100,13 +107,44 @@ class MemeBenchTest {
                     gate.write(JSONObject().put("id", id).put("verdict", s1.verdict.code).put("p", s1.memeProbability.toDouble()).toString())
                     gate.newLine()
                     val dbId = store.insertPending("file:///bench/$id", id, "image", 1_000L + i, "h$i".padEnd(64, '0'))
-                    val (tags, terms) = knowledge.classify(image, "", dbId)
-                    store.completeIndex(dbId, LocalAnalysis(image, "", tags, terms), model, "")
+                    val (stockTags, stockTerms) = knowledge.classify(image, "", dbId)
+                    var shownTags = stockTags
+                    var searchTags = stockTags
+                    var searchTerms = stockTerms
+                    val headArr = it.optJSONArray("headTags")
+                    if (headArr != null && (tagGateMinP == null || s1.memeProbability.toDouble() >= tagGateMinP)) {
+                        val headTags = ArrayList<Tag>(headArr.length())
+                        for (h in 0 until headArr.length()) {
+                            val a = headArr.getJSONArray(h)
+                            headTags.add(
+                                Tag(
+                                    label = a.getString(0),
+                                    category = if (a.length() > 2) a.getString(2) else "topic",
+                                    score = a.getDouble(1).toFloat(),
+                                    source = "head",
+                                    scoreDomain = "head",
+                                    confirmation = "unreviewed",
+                                    provenance = "tag-head",
+                                )
+                            )
+                        }
+                        val merged = TagMerge.mergeDurableTags(stockTags + headTags)
+                        var mergedTerms = stockTerms
+                        for (t in merged) {
+                            if (t.source == "head") mergedTerms = TagMerge.termsWithLabel(mergedTerms, t.label)
+                        }
+                        shownTags = merged
+                        if (tagPolicy != "chips") {
+                            searchTags = merged
+                            searchTerms = mergedTerms
+                        }
+                    }
+                    store.completeIndex(dbId, LocalAnalysis(image, "", searchTags, searchTerms), model, "")
                     dbIds[id] = dbId
                     idOf[dbId] = id
                     val tj = JSONArray()
-                    for (t in tags) tj.put(JSONArray().put(t.label).put(t.category).put(t.score.toDouble()).put(t.source))
-                    index.write(JSONObject().put("id", id).put("tags", tj).put("terms", terms).toString())
+                    for (t in shownTags) tj.put(JSONArray().put(t.label).put(t.category).put(t.score.toDouble()).put(t.source))
+                    index.write(JSONObject().put("id", id).put("tags", tj).put("terms", searchTerms).toString())
                     index.newLine()
                 }
             }
