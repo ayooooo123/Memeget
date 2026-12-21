@@ -106,6 +106,11 @@ class ExportTest(unittest.TestCase):
             {"M0": expected["M0"], "M11": expected["M11"]},
             "a comment must answer with the same split as its meme",
         )
+        self.assertEqual(
+            {row["id"]: row["url"] for row in rows},
+            {"C0": "https://ifunny.co/picture/M0", "C1": "https://ifunny.co/picture/M11"},
+            "a comment must keep its source URL, the page of its meme",
+        )
 
     def test_settled_ids_are_exported_with_their_status(self) -> None:
         self.store.mark_comment_check("M2", "empty")
