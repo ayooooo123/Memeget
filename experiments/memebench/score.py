@@ -125,8 +125,17 @@ def fidelity(base_fix, cand_fix):
     out_n = int((pb >= 0.68).sum())
     out = {"cos_to_base_mean": float(cos.mean()), "cos_to_base_p05": float(np.percentile(cos, 5)),
            "nn_pair_cos_mae": float(np.abs(pb - pc).mean()), "nn_pairs_at_or_above_0.68": out_n}
+    # Per app cutoff, over all item pairs: which stock pairs at/above it stay at/above it (recall), and which candidate
+    # pairs at/above it were at/above it in stock (precision). Shuffled vectors should score near 0.
+    sim_c = C @ C.T
+    iu = np.triu_indices(len(ids), 1)
+    sb, sc = sim[iu], sim_c[iu]
     for th in (0.68, 0.80, 0.86, 0.88, 0.90):
-        out[f"nn_pair_side_agree@{th}"] = float(((pb >= th) == (pc >= th)).mean())
+        b_hi, c_hi = sb >= th, sc >= th
+        both = int((b_hi & c_hi).sum())
+        nb, nc = int(b_hi.sum()), int(c_hi.sum())
+        out[f"cut@{th}"] = {"stock_pairs": nb, "cand_pairs": nc, "recall": both / nb if nb else None,
+                            "precision": both / nc if nc else None}
     return out
 
 
