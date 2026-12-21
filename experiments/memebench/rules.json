@@ -1,6 +1,7 @@
 {
  "fixed": "2026-12-21, before any candidate run (gate primaries switched from saturated verdict rates to meme probability after the control runs, still before any candidate)",
  "margin": 0.01,
+ "win_margin": 0.01,
  "primary": [
   "gate_meme_p",
   "gate_photo_1mp",
@@ -10,5 +11,5 @@
   "tagq_AP@100",
   "similar_R@24"
  ],
- "notes": "no_loss: every primary delta has a 95% CI lower bound >= -margin. win: no_loss and at least one primary CI lower bound > 0. Hill-climb only on the dev half; the test half is scored once per round. The A/A control (stock vs stock) must show no_loss with every delta exactly 0; the broken control (shuffled image vectors) must fail no_loss."
+ "notes": "no_loss: every primary delta has a 95% CI lower bound >= -margin. win: no_loss and at least one primary CI lower bound >= win_margin (was > 0 until the s2local control, an S2 recompute of the same files, scored a 'win' on +0.003; tightened before any candidate passed no_loss). Hill-climb only on the dev half; the test half is scored once per round. The A/A control (stock vs stock) must show no_loss with every delta exactly 0; the broken control (shuffled image vectors) must fail no_loss."
 }

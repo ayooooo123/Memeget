@@ -177,7 +177,8 @@ def main():
         holds = {k: rep["delta"][k]["ci95"][0] >= -margin for k in prim}
         rep["no_loss"] = all(holds.values())
         rep["failing"] = [k for k, ok in holds.items() if not ok]
-        rep["win"] = rep["no_loss"] and any(rep["delta"][k]["ci95"][0] > 0 for k in prim)
+        win_margin = rules.get("win_margin", margin)
+        rep["win"] = rep["no_loss"] and any(rep["delta"][k]["ci95"][0] >= win_margin for k in prim)
         rep["climb_score"] = {"base": float(np.mean([rep["base"][k]["mean"] for k in prim])),
                               "cand": float(np.mean([rep["cand"][k]["mean"] for k in prim]))}
         if a.base_fixture and a.cand_fixture:
