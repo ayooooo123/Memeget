@@ -190,6 +190,11 @@ class PullTest(unittest.TestCase):
             first = json.loads(fh.readline())
         self.assertEqual(first["license"], "cc-by-nc-4.0")
         self.assertIs(first["noncommercial"], True)
+        self.assertEqual(
+            first["url"],
+            f"{self.hub.base}/datasets/{self.corpus.name}/resolve/main/{first['shard']}",
+            "each row names the file it came from",
+        )
 
     def test_a_rerun_resumes_and_downloads_nothing_again(self) -> None:
         self._patch()

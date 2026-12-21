@@ -302,6 +302,7 @@ def pull(
                     "license": corpus.license,
                     "noncommercial": corpus.noncommercial,
                     "shard": shard["path"],
+                    "url": shard_url(corpus, shard["path"]),
                 }
                 if has_id:
                     record["source_id"] = _text_of(table.column("id")[row].as_py())
