@@ -1,0 +1,22 @@
+{
+  "fixed": "2026-12-21, before any candidate run",
+  "layer": "L3_context_selection",
+  "margin": 0.01,
+  "win_margin": 0.01,
+  "bootstrap": {
+    "n": 2000,
+    "seed": 0
+  },
+  "primary": [
+    "sel_R@1",
+    "sel_R@5",
+    "sel_MRR",
+    "sel_nDCG@10"
+  ],
+  "controls": [
+    "A/A exact tie",
+    "popularity baseline: no_loss required",
+    "shuffled situations must fail no_loss"
+  ],
+  "notes": "Mirrors MemeBench rules: no_loss = every primary 95% CI lower >= -margin; win = no_loss and at least one primary lower >= win_margin. Dev half for climbing; test half scored once per round."
+}

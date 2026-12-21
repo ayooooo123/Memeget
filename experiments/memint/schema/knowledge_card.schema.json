@@ -1,0 +1,693 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "knowledge_card.schema.json",
+  "title": "Knowledge Card v1",
+  "description": "A grounded knowledge card for one meme in the local meme corpus.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "schema_version",
+    "identity",
+    "what_it_is",
+    "why_funny",
+    "tags",
+    "when_to_use",
+    "where_to_use",
+    "example_uses",
+    "tone",
+    "reactions",
+    "safety",
+    "popularity",
+    "retrieval",
+    "provenance"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "url",
+        "media",
+        "split",
+        "group",
+        "nsfw_src"
+      ],
+      "properties": {
+        "source": {
+          "type": "string",
+          "minLength": 1
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "media": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "fingerprint",
+            "type",
+            "width",
+            "height"
+          ],
+          "properties": {
+            "fingerprint": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "width": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "height": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            }
+          }
+        },
+        "split": {
+          "type": "string",
+          "minLength": 1
+        },
+        "group": {
+          "type": "string",
+          "minLength": 1
+        },
+        "nsfw_src": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      }
+    },
+    "what_it_is": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "summary",
+        "text",
+        "text_source",
+        "subjects"
+      ],
+      "properties": {
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 280
+        },
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text_source": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "ocr",
+            "title",
+            "ai_description",
+            "ocr+title",
+            null
+          ]
+        },
+        "subjects": {
+          "type": "array",
+          "maxItems": 5,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "why_funny": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "explanation",
+        "mechanism",
+        "evidence",
+        "confidence"
+      ],
+      "properties": {
+        "explanation": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "mechanism": {
+          "type": "string",
+          "enum": [
+            "pun_wordplay",
+            "relatable",
+            "absurdity",
+            "subversion",
+            "reference_pop_culture",
+            "shock_edgy",
+            "irony_satire",
+            "wholesome",
+            "other"
+          ]
+        },
+        "evidence": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "comment_id",
+              "text",
+              "smiles",
+              "quote"
+            ],
+            "properties": {
+              "comment_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "text": {
+                "type": "string",
+                "minLength": 1
+              },
+              "smiles": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 0
+              },
+              "quote": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
+    "tags": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "app_vocab",
+        "free"
+      ],
+      "properties": {
+        "app_vocab": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "free": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "when_to_use": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "scenarios",
+        "trigger_cues",
+        "avoid_when"
+      ],
+      "properties": {
+        "scenarios": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 5,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "trigger_cues": {
+          "type": "array",
+          "maxItems": 6,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "avoid_when": {
+          "type": "array",
+          "maxItems": 3,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "where_to_use": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "platforms",
+        "situations"
+      ],
+      "properties": {
+        "platforms": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "group_chat",
+              "text_reply",
+              "comments",
+              "twitter_x",
+              "reddit",
+              "discord",
+              "work_slack",
+              "family_group",
+              "unfiltered",
+              "any"
+            ]
+          }
+        },
+        "situations": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 9,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "roast",
+              "banter",
+              "reply_to_fail",
+              "relatable_moment",
+              "reaction",
+              "support",
+              "absurd_observation",
+              "politics_edgy",
+              "nsfw_adult"
+            ]
+          }
+        }
+      }
+    },
+    "example_uses": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 5,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "context",
+          "reply",
+          "platform"
+        ],
+        "properties": {
+          "context": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reply": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 220
+          },
+          "platform": {
+            "type": "string",
+            "enum": [
+              "group_chat",
+              "text_reply",
+              "comments",
+              "twitter_x",
+              "reddit",
+              "discord",
+              "work_slack",
+              "family_group",
+              "unfiltered",
+              "any"
+            ]
+          }
+        }
+      }
+    },
+    "tone": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "register",
+        "intensity",
+        "target_risk"
+      ],
+      "properties": {
+        "register": {
+          "type": "string",
+          "enum": [
+            "wholesome",
+            "banter",
+            "edgy",
+            "dark",
+            "absurd",
+            "wholesome_ironic",
+            "nsfw"
+          ]
+        },
+        "intensity": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5
+        },
+        "target_risk": {
+          "type": "string",
+          "enum": [
+            "none",
+            "self",
+            "group",
+            "idea",
+            "person"
+          ]
+        }
+      }
+    },
+    "reactions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "dominant",
+        "distribution",
+        "comment_signal",
+        "evidence_count"
+      ],
+      "properties": {
+        "dominant": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "laugh",
+            "agree",
+            "shock",
+            "cry",
+            "confused",
+            "hype",
+            "cringe",
+            "angry",
+            "cope",
+            "neutral",
+            null
+          ]
+        },
+        "distribution": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "laugh": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "agree": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "shock": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "cry": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "confused": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "hype": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "cringe": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "angry": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "cope": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "neutral": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            }
+          }
+        },
+        "comment_signal": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "evidence_count": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "safety": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "nsfw",
+        "flags",
+        "safe_for_work",
+        "notes"
+      ],
+      "properties": {
+        "nsfw": {
+          "type": "boolean"
+        },
+        "flags": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 9,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "none",
+              "sexual",
+              "graphic_violence",
+              "hate",
+              "slurs",
+              "self_harm",
+              "drugs",
+              "political_extremist",
+              "edgy_slurs"
+            ]
+          }
+        },
+        "safe_for_work": {
+          "type": "boolean"
+        },
+        "notes": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "popularity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "likes",
+        "comment_count_col",
+        "usable_comments",
+        "comment_smiles_sum",
+        "created_unix",
+        "popularity_tier"
+      ],
+      "properties": {
+        "likes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "comment_count_col": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "usable_comments": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "comment_smiles_sum": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "created_unix": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "popularity_tier": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3
+        }
+      }
+    },
+    "retrieval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "embedding_id",
+        "hooks",
+        "neg_hooks"
+      ],
+      "properties": {
+        "embedding_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hooks": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "neg_hooks": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "synthesizer",
+        "prompt_hash",
+        "model",
+        "generated_at",
+        "source_fields",
+        "comment_ids",
+        "human_verified"
+      ],
+      "properties": {
+        "synthesizer": {
+          "type": "string",
+          "minLength": 1
+        },
+        "prompt_hash": {
+          "type": "string",
+          "minLength": 1
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1
+        },
+        "generated_at": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source_fields": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "comment_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "human_verified": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}
