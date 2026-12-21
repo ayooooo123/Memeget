@@ -1,9 +1,8 @@
 name: CI
 
-# Two jobs with no shared state: the Python tests for the iFunny collector in
-# tools/ifunny, and the native Android host tests. The retired Expo app no
-# longer needs Node, TypeScript, or Jest here. Neither job touches the network;
-# the collector's transport tests start their own local server.
+# Native Android host tests, Detekt Kotlin lint, ast-grep code rules, and the
+# Python tests for the iFunny collector in tools/ifunny. The collector job does
+# not touch the network; its transport tests start their own local server.
 
 on:
   pull_request:
@@ -19,6 +18,7 @@ concurrency:
 
 jobs:
   ifunny-collector:
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -28,6 +28,19 @@ jobs:
       - run: python -m pip install pyarrow
       - run: python -m unittest discover -s tests -p 'test_*.py'
         working-directory: tools/ifunny
+
+  code-rules:
+    name: ast-grep rules
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+      - run: npm install --global @ast-grep/cli@0.50.0
+      - run: ast-grep test
+      - run: ast-grep scan
 
   native:
     runs-on: ubuntu-latest
@@ -50,6 +63,9 @@ jobs:
         uses: android-actions/setup-android@v3
         with:
           packages: platform-tools
+
+      - name: Kotlin Detekt
+        run: ./gradlew :app:detekt --no-daemon
 
       - name: Host tests
         run: ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
