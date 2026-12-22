@@ -67,24 +67,66 @@ def decode_open_vocab(path: Path) -> dict:
     }
 
 
-def load_card_work_names(path: Path) -> dict[str, str]:
-    """Normalized card name/alias -> card name for kind == 'work' cards."""
+def load_card_index(path: Path) -> tuple[dict[str, str], dict[str, dict]]:
+    """Read v1 or v2 atlas cards: work-name map plus normalized surface -> card info."""
     root = json.loads(Path(path).read_text(encoding="utf-8"))
-    out: dict[str, str] = {}
-    for card in root.get("cards", []):
-        if card.get("kind") != "work":
+    realms_def = root.get("realms") if isinstance(root.get("realms"), dict) else {}
+    cards = root.get("entities")
+    if not isinstance(cards, list):
+        cards = root.get("cards") or []
+    work_names: dict[str, str] = {}
+    index: dict[str, dict] = {}
+
+    def realm_words(rid: str) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+
+        def visit(node: str, depth: int) -> None:
+            if node in seen or depth > 2:
+                return
+            seen.add(node)
+            realm = realms_def.get(node)
+            if not isinstance(realm, dict):
+                return
+            for value in [realm.get("name")] + list(realm.get("aliases") or []):
+                n = common.normalize_name(value)
+                if n and n not in out:
+                    out.append(n)
+            for parent in realm.get("parents") or []:
+                visit(parent, depth + 1)
+
+        visit(rid, 0)
+        return out
+
+    for card in cards:
+        if not isinstance(card, dict):
             continue
-        name = card.get("name")
+        name = str(card.get("name") or "").strip()
         if not name:
             continue
-        norm = common.normalize_name(name)
-        if norm:
-            out.setdefault(norm, name)
-        for alias in card.get("aliases") or []:
-            n = common.normalize_name(alias)
+        kind = str(card.get("kind") or "")
+        labels = [name] + [str(a) for a in card.get("aliases") or []]
+        if kind == "work":
+            for label in labels:
+                n = common.normalize_name(label)
+                if n:
+                    work_names.setdefault(n, name)
+        words: list[str] = []
+        for rid in card.get("realms") or []:
+            for word in realm_words(str(rid)):
+                if word not in words:
+                    words.append(word)
+        info = {"name": name, "kind": kind, "realm_words": words[:8]}
+        for label in labels:
+            n = common.normalize_name(label)
             if n:
-                out.setdefault(n, name)
-    return out
+                index.setdefault(n, info)
+    return work_names, index
+
+
+def load_card_work_names(path: Path) -> dict[str, str]:
+    """Normalized card name/alias -> card name for kind == 'work' cards."""
+    return load_card_index(path)[0]
 
 
 def rank_from_scores(
@@ -94,6 +136,7 @@ def rank_from_scores(
     label_vecs: np.ndarray,
     card_work_names: dict[str, str] | None = None,
     k: int = 5,
+    card_index: dict[str, dict] | None = None,
 ) -> list[dict]:
     """Pure ranking for the stock open-vocab candidate space."""
     vecs = np.asarray(image_vecs, dtype=np.float32)
@@ -113,12 +156,22 @@ def rank_from_scores(
         work = None
         if card_work_names:
             work = card_work_names.get(common.normalize_name(top_name))
+        realms: list[str] = []
+        if card_index:
+            for entry in top:
+                info = card_index.get(common.normalize_name(entry["name"]))
+                if info:
+                    for word in info.get("realm_words") or []:
+                        if word not in realms:
+                            realms.append(word)
+                if len(realms) >= 5:
+                    break
         out.append({
             "id": item_id,
             "top_entities": top,
             "confidence": top[0]["score"] if top else float("-inf"),
             "top_work": work,
-            "top_realms": [],
+            "top_realms": realms[:5],
         })
     return out
 
@@ -154,9 +207,11 @@ def main(argv: list[str] | None = None) -> int:
     ids = [r["id"] for r in rows]
     paths = [str(Path(args.images_root) / r["image"]) for r in rows]
     vocab = decode_open_vocab(args.open_vocab)
-    work_names = load_card_work_names(args.cards)
+    work_names, card_index = load_card_index(args.cards)
     vecs = encode_images(paths, args.encoder, args.batch)
-    predictions = rank_from_scores(ids, vocab["labels"], vecs, vocab["hybrid"], work_names, k=5)
+    predictions = rank_from_scores(
+        ids, vocab["labels"], vecs, vocab["hybrid"], work_names, k=5, card_index=card_index
+    )
     common.dump_jsonl(args.out_predictions, predictions)
     np.savez(args.out_embeddings, ids=np.asarray(ids), image=vecs.astype(np.float32))
     meta = {

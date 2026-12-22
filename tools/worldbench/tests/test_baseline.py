@@ -22,6 +22,34 @@ def test_rank_from_scores_orders_top5_and_maps_work():
     assert preds[1]["top_work"] == "Alpha Work"
 
 
+def test_v2_card_index_expands_realms_and_populates_predictions(tmp_path):
+    import json
+
+    path = tmp_path / "cards.json"
+    path.write_text(json.dumps({
+        "format": "memeget-atlas-cards",
+        "version": 2,
+        "entities": [{
+            "id": "wikidata:Q1", "name": "Gavin Belson", "aliases": ["Gav"],
+            "kind": "character", "realms": ["realm:tech"],
+        }],
+        "realms": {
+            "realm:tech": {"name": "Technology", "aliases": ["tech"], "parents": ["realm:science"]},
+            "realm:science": {"name": "Science", "aliases": [], "parents": []},
+        },
+    }), encoding="utf-8")
+    work_names, index = baseline.load_card_index(path)
+    assert work_names == {}
+    info = index["gav"]
+    assert info["realm_words"][:2] == ["technology", "tech"]
+    assert "science" in info["realm_words"]
+    preds = baseline.rank_from_scores(
+        ["x"], ["Gav"], np.ones((1, 1), dtype=np.float32), np.ones((1, 1), dtype=np.float32),
+        card_work_names=work_names, k=1, card_index=index,
+    )
+    assert preds[0]["top_realms"][:2] == ["technology", "tech"]
+
+
 def test_decode_open_vocab_roundtrip(tmp_path):
     path = Path(tmp_path) / "vocab.bin"
     labels = ["first label", "second"]
