@@ -27,9 +27,21 @@ class MemeAtlasTest {
     private fun ocr(label: String, score: Float = 0f) = Tag(label, "format", score = score, source = "ocr")
 
     @Test
-    fun wrongFormatOrVersionIsRejected() {
+    fun wrongFormatOrUnknownVersionIsRejected() {
         assertThrows(IllegalArgumentException::class.java) { atlas(card("Q1", "Doge"), format = "other") }
-        assertThrows(IllegalArgumentException::class.java) { atlas(card("Q1", "Doge"), version = 2) }
+        assertThrows(IllegalArgumentException::class.java) { atlas(card("Q1", "Doge"), version = 3) }
+    }
+
+    @Test
+    fun v2EntitiesParseRelationsParentRealmsAndPromptContext() {
+        val raw = """{"format":"memeget-atlas-cards","version":2,"entities":[{"id":"wikidata:Q1","name":"Gavin Belson","aliases":["Gav"],"kind":"character","year":2014,"summary":"Fictional CEO","realms":["realm:silicon-valley"],"relations":[{"type":"portrayed_by","target":"wikidata:Q2","target_name":"Matt Ross"}],"license":"CC0","source":"wikidata"}],"realms":{"realm:silicon-valley":{"name":"Silicon Valley","aliases":["SV"],"parents":["realm:hbo"],"terms":["tech","startup"]},"realm:hbo":{"name":"HBO","aliases":[],"parents":["realm:television"],"terms":["premium cable"]},"realm:television":{"name":"Television","aliases":[],"parents":["realm:screen"],"terms":["tv series"]},"realm:screen":{"name":"Screen","aliases":[],"parents":[],"terms":[]}}}"""
+        val v2 = MemeAtlas.loadFromStream(raw.byteInputStream())
+        val card = v2.cardFor("gavin belson")!!
+        assertEquals(listOf("Matt Ross"), card.relations.map { it.targetName })
+        assertEquals(listOf("Silicon Valley", "HBO", "Television"), v2.realmsFor(card).map { it.name })
+        val terms = v2.contextTerms(card)
+        assertTrue(terms.containsAll(listOf("silicon", "valley", "hbo", "tech", "startup", "matt", "ross")))
+        assertTrue(MemeAtlas.groundingBlock(listOf(card)).contains("; realms: Silicon Valley, HBO, Television"))
     }
 
     @Test

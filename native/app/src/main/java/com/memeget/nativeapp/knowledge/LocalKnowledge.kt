@@ -10,6 +10,7 @@ import com.memeget.nativeapp.knowledge.CuratedLabels
 import com.memeget.nativeapp.knowledge.EntityRetrieve
 import com.memeget.nativeapp.knowledge.LearnCore
 import com.memeget.nativeapp.knowledge.LookalikeVote
+import com.memeget.nativeapp.knowledge.AtlasCard
 import com.memeget.nativeapp.knowledge.MemeAtlas
 import com.memeget.nativeapp.knowledge.NegativeAnchorDef
 import com.memeget.nativeapp.knowledge.Recognition
@@ -495,19 +496,26 @@ internal class LocalKnowledge(
             }
             // An identity tag's encyclopedia card: searching its other names or year finds this meme.
             val card = if (atlas != null && MemeAtlas.trustedForIdentity(t)) atlas.cardFor(norm) else null
-            if (card != null) {
-                for (name in listOf(card.name) + card.aliases.take(5)) {
-                    for (w in name.lowercase().split(WHITESPACE)) {
-                        if (w.isNotBlank()) terms.add(w)
-                    }
-                }
-                card.year?.let { terms.add(it.toString()) }
-            }
+            if (card != null) addCardTerms(card, atlas, terms)
         }
         for (w in SearchText.classificationContextTerms(tags = tags.map { it.label }).split(' ')) {
             if (w.isNotBlank()) terms.add(w)
         }
         return terms.joinToString(" ")
+    }
+
+    private fun addCardTerms(card: AtlasCard, atlas: MemeAtlas?, terms: MutableSet<String>) {
+        for (name in listOf(card.name) + card.aliases.take(5)) {
+            for (w in name.lowercase().split(WHITESPACE)) {
+                if (w.isNotBlank()) terms.add(w)
+            }
+        }
+        card.year?.let { terms.add(it.toString()) }
+        for (term in atlas?.contextTerms(card).orEmpty()) {
+            for (w in term.lowercase().split(WHITESPACE)) {
+                if (w.isNotBlank()) terms.add(w)
+            }
+        }
     }
 
     suspend fun candidateLabels(image: FloatArray, limit: Int = 12): List<Tag> = withContext(Dispatchers.Default) {

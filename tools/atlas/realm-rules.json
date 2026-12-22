@@ -1,0 +1,1007 @@
+{
+  "schema": "memeget-realm-rules-v1",
+  "curated_source": "curated:realm-map-v2",
+  "license": "in-house",
+  "realms": {
+    "realm:pop-culture": {
+      "name": "Pop culture",
+      "aliases": [
+        "pop culture",
+        "popular culture"
+      ],
+      "parents": [],
+      "terms": [
+        "pop culture",
+        "entertainment",
+        "fandom"
+      ]
+    },
+    "realm:internet-culture": {
+      "name": "Internet culture",
+      "aliases": [
+        "internet culture",
+        "online culture"
+      ],
+      "parents": [
+        "realm:pop-culture"
+      ],
+      "terms": [
+        "internet",
+        "online",
+        "viral",
+        "social media"
+      ]
+    },
+    "realm:internet-memes": {
+      "name": "Internet memes",
+      "aliases": ["memes", "internet memes", "internet meme", "meme formats"],
+      "parents": [
+        "realm:internet-culture"
+      ],
+      "terms": [
+        "meme",
+        "memes",
+        "meme format",
+        "image macro"
+      ]
+    },
+    "realm:screen-media": {
+      "name": "Screen media",
+      "aliases": ["film and television", "screen entertainment", "film tv", "film_tv", "film and tv"],
+      "parents": [
+        "realm:pop-culture"
+      ],
+      "terms": [
+        "film",
+        "television",
+        "movie",
+        "screen"
+      ]
+    },
+    "realm:television": {
+      "name": "Television",
+      "aliases": [
+        "tv",
+        "television shows"
+      ],
+      "parents": [
+        "realm:screen-media"
+      ],
+      "terms": [
+        "television",
+        "tv series",
+        "tv show",
+        "sitcom",
+        "broadcast"
+      ]
+    },
+    "realm:film": {
+      "name": "Film",
+      "aliases": [
+        "movies",
+        "cinema"
+      ],
+      "parents": [
+        "realm:screen-media"
+      ],
+      "terms": [
+        "film",
+        "movie",
+        "cinema",
+        "director"
+      ]
+    },
+    "realm:animation": {
+      "name": "Animation",
+      "aliases": [
+        "cartoons",
+        "animated"
+      ],
+      "parents": [
+        "realm:screen-media"
+      ],
+      "terms": [
+        "animation",
+        "animated",
+        "cartoon"
+      ]
+    },
+    "realm:anime": {
+      "name": "Anime and manga",
+      "aliases": [
+        "anime",
+        "manga"
+      ],
+      "parents": [
+        "realm:screen-media"
+      ],
+      "terms": [
+        "anime",
+        "manga",
+        "otaku"
+      ]
+    },
+    "realm:video-games": {
+      "name": "Video games",
+      "aliases": [
+        "games",
+        "gaming"
+      ],
+      "parents": [
+        "realm:pop-culture"
+      ],
+      "terms": [
+        "video game",
+        "gaming",
+        "esports",
+        "game"
+      ]
+    },
+    "realm:comics": {
+      "name": "Comics",
+      "aliases": [
+        "comic books",
+        "superheroes"
+      ],
+      "parents": [
+        "realm:pop-culture"
+      ],
+      "terms": [
+        "comic",
+        "comics",
+        "superhero",
+        "webcomic"
+      ]
+    },
+    "realm:literature": {
+      "name": "Literature",
+      "aliases": [
+        "books",
+        "writing"
+      ],
+      "parents": [
+        "realm:culture"
+      ],
+      "terms": [
+        "book",
+        "novel",
+        "author",
+        "poetry",
+        "literature"
+      ]
+    },
+    "realm:music": {
+      "name": "Music",
+      "aliases": [
+        "songs",
+        "musicians"
+      ],
+      "parents": [
+        "realm:pop-culture"
+      ],
+      "terms": [
+        "music",
+        "song",
+        "album",
+        "singer",
+        "band"
+      ]
+    },
+    "realm:sports": {
+      "name": "Sports",
+      "aliases": [
+        "athletics"
+      ],
+      "parents": [
+        "realm:culture"
+      ],
+      "terms": [
+        "sport",
+        "athlete",
+        "football",
+        "basketball",
+        "baseball",
+        "boxing"
+      ]
+    },
+    "realm:politics": {
+      "name": "Politics",
+      "aliases": [
+        "government",
+        "public policy"
+      ],
+      "parents": [
+        "realm:society"
+      ],
+      "terms": [
+        "politics",
+        "government",
+        "election",
+        "policy",
+        "president"
+      ]
+    },
+    "realm:business": {
+      "name": "Business",
+      "aliases": [
+        "commerce",
+        "companies"
+      ],
+      "parents": [
+        "realm:society"
+      ],
+      "terms": [
+        "business",
+        "company",
+        "brand",
+        "commerce",
+        "executive"
+      ]
+    },
+    "realm:technology": {
+      "name": "Technology",
+      "aliases": [
+        "tech",
+        "computing"
+      ],
+      "parents": [
+        "realm:science"
+      ],
+      "terms": [
+        "technology",
+        "tech",
+        "software",
+        "computer",
+        "engineering"
+      ]
+    },
+    "realm:startup": {
+      "name": "Startups",
+      "aliases": [
+        "startup culture",
+        "venture capital"
+      ],
+      "parents": [
+        "realm:business",
+        "realm:technology"
+      ],
+      "terms": [
+        "startup",
+        "founder",
+        "venture capital",
+        "ceo",
+        "entrepreneur"
+      ]
+    },
+    "realm:science": {
+      "name": "Science",
+      "aliases": [
+        "scientific knowledge"
+      ],
+      "parents": [],
+      "terms": [
+        "science",
+        "research",
+        "physics",
+        "biology",
+        "mathematics"
+      ]
+    },
+    "realm:history": {
+      "name": "History",
+      "aliases": [
+        "historical events"
+      ],
+      "parents": [
+        "realm:culture"
+      ],
+      "terms": [
+        "history",
+        "historical",
+        "war",
+        "battle",
+        "empire"
+      ]
+    },
+    "realm:religion-mythology": {
+      "name": "Religion and mythology",
+      "aliases": [
+        "religion",
+        "mythology",
+        "folklore"
+      ],
+      "parents": [
+        "realm:culture"
+      ],
+      "terms": [
+        "religion",
+        "mythology",
+        "myth",
+        "folklore",
+        "legend"
+      ]
+    },
+    "realm:geography": {
+      "name": "Places and geography",
+      "aliases": [
+        "geography",
+        "places"
+      ],
+      "parents": [
+        "realm:culture"
+      ],
+      "terms": [
+        "city",
+        "country",
+        "region",
+        "capital",
+        "geography"
+      ]
+    },
+    "realm:culture": {
+      "name": "Culture",
+      "aliases": [
+        "cultural knowledge"
+      ],
+      "parents": [],
+      "terms": [
+        "culture",
+        "tradition",
+        "society"
+      ]
+    },
+    "realm:society": {
+      "name": "Society",
+      "aliases": [
+        "public life"
+      ],
+      "parents": [],
+      "terms": [
+        "society",
+        "public life",
+        "institution"
+      ]
+    },
+    "realm:fiction": {
+      "name": "Fiction",
+      "aliases": [
+        "fictional works"
+      ],
+      "parents": [
+        "realm:culture"
+      ],
+      "terms": [
+        "fiction",
+        "fictional",
+        "story",
+        "narrative"
+      ]
+    },
+    "realm:fictional-characters": {
+      "name": "Fictional characters",
+      "aliases": [
+        "characters",
+        "fictional character"
+      ],
+      "parents": [
+        "realm:fiction"
+      ],
+      "terms": [
+        "character",
+        "fictional character",
+        "protagonist",
+        "villain"
+      ]
+    },
+    "realm:people": {
+      "name": "People and public figures",
+      "aliases": [
+        "public figures",
+        "people"
+      ],
+      "parents": [
+        "realm:society"
+      ],
+      "terms": [
+        "person",
+        "public figure",
+        "celebrity",
+        "biography"
+      ]
+    },
+    "realm:brands": {
+      "name": "Brands",
+      "aliases": [
+        "brand",
+        "trademarks"
+      ],
+      "parents": [
+        "realm:business"
+      ],
+      "terms": [
+        "brand",
+        "logo",
+        "company",
+        "product"
+      ]
+    },
+    "realm:events": {
+      "name": "Events",
+      "aliases": [
+        "world events"
+      ],
+      "parents": [
+        "realm:history"
+      ],
+      "terms": [
+        "event",
+        "incident",
+        "conference",
+        "ceremony"
+      ]
+    },
+    "realm:language": {
+      "name": "Language and slang",
+      "aliases": [
+        "slang",
+        "phrases"
+      ],
+      "parents": [
+        "realm:culture"
+      ],
+      "terms": [
+        "phrase",
+        "slang",
+        "idiom",
+        "language"
+      ]
+    },
+    "realm:creative-works": {
+      "name": "Creative works",
+      "aliases": ["works", "media"],
+      "parents": ["realm:culture"],
+      "terms": ["work", "media", "release", "production"]
+    },
+    "realm:entertainment": {
+      "name": "Entertainment",
+      "aliases": ["show business"],
+      "parents": ["realm:pop-culture"],
+      "terms": ["entertainment", "show", "performance"]
+    },
+    "realm:comedy": {
+      "name": "Comedy",
+      "aliases": ["humor", "humour"],
+      "parents": ["realm:screen-media"],
+      "terms": ["comedy", "comedian", "sitcom", "stand-up", "humor"]
+    },
+    "realm:drama": {
+      "name": "Drama",
+      "aliases": ["dramatic works"],
+      "parents": ["realm:screen-media"],
+      "terms": ["drama", "dramatic", "melodrama"]
+    },
+    "realm:sci-fi": {
+      "name": "Science fiction",
+      "aliases": ["sci-fi", "sci fi", "scifi"],
+      "parents": ["realm:screen-media"],
+      "terms": ["science fiction", "sci-fi", "futuristic"]
+    },
+    "realm:fantasy": {
+      "name": "Fantasy",
+      "aliases": ["fantasy fiction"],
+      "parents": ["realm:screen-media"],
+      "terms": ["fantasy", "magic", "mythical"]
+    },
+    "realm:action": {
+      "name": "Action",
+      "aliases": ["action genre"],
+      "parents": ["realm:screen-media"],
+      "terms": ["action", "adventure", "fight"]
+    },
+    "realm:horror": {
+      "name": "Horror",
+      "aliases": ["scary"],
+      "parents": ["realm:screen-media"],
+      "terms": ["horror", "scary", "slasher"]
+    },
+    "realm:crime": {
+      "name": "Crime",
+      "aliases": ["crime fiction"],
+      "parents": ["realm:screen-media"],
+      "terms": ["crime", "detective", "heist"]
+    },
+    "realm:thriller": {
+      "name": "Thriller",
+      "aliases": ["suspense"],
+      "parents": ["realm:screen-media"],
+      "terms": ["thriller", "suspense"]
+    },
+    "realm:romance": {
+      "name": "Romance",
+      "aliases": ["romantic"],
+      "parents": ["realm:screen-media"],
+      "terms": ["romance", "romantic", "love story"]
+    },
+    "realm:adventure": {
+      "name": "Adventure",
+      "aliases": ["adventure genre"],
+      "parents": ["realm:screen-media"],
+      "terms": ["adventure", "quest", "exploration"]
+    },
+    "realm:mystery": {
+      "name": "Mystery",
+      "aliases": ["mystery genre"],
+      "parents": ["realm:screen-media"],
+      "terms": ["mystery", "puzzle", "detective"]
+    },
+    "realm:documentary": {
+      "name": "Documentary",
+      "aliases": ["documentaries"],
+      "parents": ["realm:screen-media"],
+      "terms": ["documentary", "nonfiction", "real life"]
+    },
+    "realm:reality": {
+      "name": "Reality TV",
+      "aliases": ["reality", "reality television", "reality show"],
+      "parents": ["realm:screen-media"],
+      "terms": ["reality tv", "reality show", "competition"]
+    },
+    "realm:superhero": {
+      "name": "Superhero",
+      "aliases": ["superheroes", "super hero"],
+      "parents": ["realm:comics"],
+      "terms": ["superhero", "supervillain", "comic"]
+    },
+    "realm:satire": {
+      "name": "Satire",
+      "aliases": ["satirical"],
+      "parents": ["realm:culture"],
+      "terms": ["satire", "parody", "spoof"]
+    },
+    "realm:gaming": {
+      "name": "Gaming",
+      "aliases": ["gamers"],
+      "parents": ["realm:video-games"],
+      "terms": ["gaming", "gamer", "esports", "playthrough"]
+    },
+    "realm:software": {
+      "name": "Software",
+      "aliases": ["apps", "applications"],
+      "parents": ["realm:technology"],
+      "terms": ["software", "app", "application", "programming", "code"]
+    },
+    "realm:internet": {
+      "name": "The Internet",
+      "aliases": ["internet services", "web"],
+      "parents": ["realm:technology"],
+      "terms": ["internet", "website", "web", "online platform"]
+    },
+    "realm:computing": {
+      "name": "Computing",
+      "aliases": ["computers"],
+      "parents": ["realm:technology"],
+      "terms": ["computing", "computer", "hardware", "engineering"]
+    },
+    "realm:ai": {
+      "name": "Artificial intelligence",
+      "aliases": ["ai", "machine learning"],
+      "parents": ["realm:technology"],
+      "terms": ["artificial intelligence", "ai", "machine learning", "neural network"]
+    },
+    "realm:celebrity": {
+      "name": "Celebrity",
+      "aliases": ["celebrities", "famous people"],
+      "parents": ["realm:people"],
+      "terms": ["celebrity", "famous", "star", "public figure"]
+    },
+    "realm:acting": {
+      "name": "Acting",
+      "aliases": ["actors", "actresses"],
+      "parents": ["realm:screen-media"],
+      "terms": ["acting", "actor", "actress", "performance", "cast"]
+    },
+    "realm:public-figure": {
+      "name": "Public figure",
+      "aliases": ["public_figure", "public figures"],
+      "parents": ["realm:people"],
+      "terms": ["public figure", "notable person", "leader"]
+    },
+    "realm:government": {
+      "name": "Government",
+      "aliases": ["government institution"],
+      "parents": ["realm:politics"],
+      "terms": ["government", "congress", "senate", "parliament", "president"]
+    },
+    "realm:elections": {
+      "name": "Elections",
+      "aliases": ["election"],
+      "parents": ["realm:politics"],
+      "terms": ["election", "campaign", "voting", "ballot"]
+    },
+    "realm:law": {
+      "name": "Law",
+      "aliases": ["legal"],
+      "parents": ["realm:society"],
+      "terms": ["law", "lawyer", "judge", "court", "legal"]
+    }
+  },
+  "kind_realms": {
+    "format": [
+      "realm:internet-memes"
+    ],
+    "character": [
+      "realm:fictional-characters"
+    ],
+    "work": [
+      "realm:creative-works"
+    ],
+    "person": [
+      "realm:people"
+    ],
+    "brand": [
+      "realm:brands"
+    ],
+    "event": [
+      "realm:events"
+    ],
+    "phrase": [
+      "realm:language"
+    ],
+    "other": []
+  },
+  "keyword_rules": [
+    {
+      "id": "rule-television",
+      "realm": "realm:television",
+      "phrases": [
+        "television series",
+        "television show",
+        "television program",
+        "tv series",
+        "tv show",
+        "sitcom",
+        "web series",
+        "television actor",
+        "television actress"
+      ]
+    },
+    {
+      "id": "rule-film",
+      "realm": "realm:film",
+      "phrases": [
+        "film",
+        "film series",
+        "movie",
+        "cinema",
+        "film director",
+        "film actor",
+        "film actress",
+        "screenwriter"
+      ]
+    },
+    {
+      "id": "rule-anime",
+      "realm": "realm:anime",
+      "phrases": [
+        "anime",
+        "manga"
+      ]
+    },
+    {
+      "id": "rule-animation",
+      "realm": "realm:animation",
+      "phrases": [
+        "animated series",
+        "animated film",
+        "cartoon",
+        "animation",
+        "animated character"
+      ]
+    },
+    {
+      "id": "rule-video-games",
+      "realm": "realm:video-games",
+      "phrases": [
+        "video game",
+        "video game series",
+        "esports",
+        "gaming",
+        "arcade game",
+        "game developer"
+      ]
+    },
+    {
+      "id": "rule-comics",
+      "realm": "realm:comics",
+      "phrases": [
+        "comic book",
+        "comic strip",
+        "comics",
+        "superhero",
+        "webcomic"
+      ]
+    },
+    {
+      "id": "rule-literature",
+      "realm": "realm:literature",
+      "phrases": [
+        "novel",
+        "book",
+        "novelist",
+        "author",
+        "writer",
+        "poet",
+        "poetry",
+        "literary",
+        "playwright"
+      ]
+    },
+    {
+      "id": "rule-music",
+      "realm": "realm:music",
+      "phrases": [
+        "song",
+        "singer",
+        "musician",
+        "rapper",
+        "album",
+        "band",
+        "composer",
+        "soundtrack",
+        "recording artist"
+      ]
+    },
+    {
+      "id": "rule-sports",
+      "realm": "realm:sports",
+      "phrases": [
+        "sport",
+        "sports",
+        "footballer",
+        "basketball player",
+        "baseball player",
+        "athlete",
+        "boxer",
+        "wrestler",
+        "cricketer",
+        "soccer",
+        "olympic",
+        "nfl",
+        "nba"
+      ]
+    },
+    {
+      "id": "rule-politics",
+      "realm": "realm:politics",
+      "phrases": [
+        "politician",
+        "president",
+        "prime minister",
+        "senator",
+        "governor",
+        "mayor",
+        "member of parliament",
+        "political party",
+        "election",
+        "diplomat",
+        "statesman"
+      ]
+    },
+    {
+      "id": "rule-technology",
+      "realm": "realm:technology",
+      "phrases": [
+        "technology",
+        "software",
+        "computer",
+        "programmer",
+        "engineer",
+        "computing",
+        "artificial intelligence",
+        "internet company"
+      ]
+    },
+    {
+      "id": "rule-startup",
+      "realm": "realm:startup",
+      "phrases": [
+        "startup",
+        "entrepreneur",
+        "venture capital",
+        "founder",
+        "chief executive",
+        "ceo"
+      ]
+    },
+    {
+      "id": "rule-business",
+      "realm": "realm:business",
+      "phrases": [
+        "company",
+        "corporation",
+        "businessman",
+        "businesswoman",
+        "brand",
+        "enterprise",
+        "manufacturer",
+        "retailer"
+      ]
+    },
+    {
+      "id": "rule-science",
+      "realm": "realm:science",
+      "phrases": [
+        "scientist",
+        "physics",
+        "biology",
+        "chemistry",
+        "mathematics",
+        "astronomy",
+        "inventor"
+      ]
+    },
+    {
+      "id": "rule-history",
+      "realm": "realm:history",
+      "phrases": [
+        "historical",
+        "ancient",
+        "battle",
+        "empire",
+        "dynasty",
+        "century"
+      ]
+    },
+    {
+      "id": "rule-religion-mythology",
+      "realm": "realm:religion-mythology",
+      "phrases": [
+        "religion",
+        "religious",
+        "mythology",
+        "myth",
+        "deity",
+        "folklore",
+        "legend"
+      ]
+    },
+    {
+      "id": "rule-geography",
+      "realm": "realm:geography",
+      "phrases": [
+        "city",
+        "country",
+        "region",
+        "river",
+        "mountain",
+        "island",
+        "province",
+        "capital"
+      ]
+    },
+    {
+      "id": "rule-internet-culture",
+      "realm": "realm:internet-culture",
+      "phrases": [
+        "internet meme",
+        "internet phenomenon",
+        "viral",
+        "online",
+        "social media",
+        "message board",
+        "forum",
+        "youtube",
+        "tiktok"
+      ]
+    },
+    {
+      "id": "rule-pop-culture",
+      "realm": "realm:pop-culture",
+      "phrases": ["celebrity", "fictional", "fandom", "entertainment"]
+    },
+    {
+      "id": "rule-comedy", "realm": "realm:comedy",
+      "phrases": ["comedy", "comedian", "sitcom", "stand-up", "standup"]
+    },
+    {
+      "id": "rule-drama", "realm": "realm:drama",
+      "phrases": ["drama", "dramatic", "melodrama"]
+    },
+    {
+      "id": "rule-sci-fi", "realm": "realm:sci-fi",
+      "phrases": ["science fiction", "sci-fi", "sci fi", "scifi"]
+    },
+    {
+      "id": "rule-fantasy", "realm": "realm:fantasy",
+      "phrases": ["fantasy"]
+    },
+    {
+      "id": "rule-action", "realm": "realm:action",
+      "phrases": ["action film", "action series", "action game", "action movie"]
+    },
+    {
+      "id": "rule-horror", "realm": "realm:horror",
+      "phrases": ["horror", "slasher"]
+    },
+    {
+      "id": "rule-crime", "realm": "realm:crime",
+      "phrases": ["crime", "detective", "heist"]
+    },
+    {
+      "id": "rule-thriller", "realm": "realm:thriller",
+      "phrases": ["thriller", "suspense"]
+    },
+    {
+      "id": "rule-romance", "realm": "realm:romance",
+      "phrases": ["romance", "romantic", "romantic comedy"]
+    },
+    {
+      "id": "rule-adventure", "realm": "realm:adventure",
+      "phrases": ["adventure", "adventure game", "adventure film"]
+    },
+    {
+      "id": "rule-mystery", "realm": "realm:mystery",
+      "phrases": ["mystery", "mystery film", "mystery series"]
+    },
+    {
+      "id": "rule-documentary", "realm": "realm:documentary",
+      "phrases": ["documentary", "documentaries"]
+    },
+    {
+      "id": "rule-reality", "realm": "realm:reality",
+      "phrases": ["reality television", "reality show", "reality tv"]
+    },
+    {
+      "id": "rule-superhero", "realm": "realm:superhero",
+      "phrases": ["superhero", "super hero", "supervillain"]
+    },
+    {
+      "id": "rule-satire", "realm": "realm:satire",
+      "phrases": ["satire", "satirical", "parody", "spoof"]
+    },
+    {
+      "id": "rule-gaming", "realm": "realm:gaming",
+      "phrases": ["gaming", "gamer", "esports", "playthrough"]
+    },
+    {
+      "id": "rule-software", "realm": "realm:software",
+      "phrases": ["software", "application software", "programming language", "mobile app"]
+    },
+    {
+      "id": "rule-internet", "realm": "realm:internet",
+      "phrases": ["website", "web service", "online platform", "internet service"]
+    },
+    {
+      "id": "rule-computing", "realm": "realm:computing",
+      "phrases": ["computing", "computer hardware", "computer science"]
+    },
+    {
+      "id": "rule-ai", "realm": "realm:ai",
+      "phrases": ["artificial intelligence", "machine learning", "neural network"]
+    },
+    {
+      "id": "rule-celebrity", "realm": "realm:celebrity",
+      "phrases": ["celebrity", "famous", "public figure", "actor", "actress", "singer", "rapper"]
+    },
+    {
+      "id": "rule-acting", "realm": "realm:acting",
+      "phrases": ["actor", "actress", "voice actor", "film actor", "television actor"]
+    },
+    {
+      "id": "rule-public-figure", "realm": "realm:public-figure",
+      "phrases": ["public figure", "politician", "businessman", "businesswoman", "activist"]
+    },
+    {
+      "id": "rule-government", "realm": "realm:government",
+      "phrases": ["government", "congress", "senate", "parliament", "president", "prime minister", "governor", "mayor"]
+    },
+    {
+      "id": "rule-elections", "realm": "realm:elections",
+      "phrases": ["election", "presidential campaign", "voting", "ballot"]
+    },
+    {
+      "id": "rule-law", "realm": "realm:law",
+      "phrases": ["lawyer", "judge", "court", "legal", "law"]
+    }
+  ]
+}

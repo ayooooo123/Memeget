@@ -17,9 +17,16 @@ Offline tools that measure meme identification and build the world meme knowledg
 ```sh
 python3 tools/atlas/wikidata.py --cache ~/.cache/memeget-atlas/wikidata.json --out ~/.cache/memeget-atlas/entries.jsonl
 # Reads the local exclusion list ~/.config/memeget-atlas/card-exclude.txt (outside the repo) and stops if it is missing.
-python3 tools/atlas/pack.py cards --entries ~/.cache/memeget-atlas/entries.jsonl \
+ python3 tools/atlas/pack.py cards --entries ~/.cache/memeget-atlas/entries.jsonl \
+   --out native/app/src/main/assets/knowledge/meme_atlas_cards.json
+# v2 graph cards: typed relations, realms with parents/terms, provenance, fail-closed license gate.
+python3 tools/atlas/atlas_v2.py cards --entries ~/.cache/memeget-atlas/entries.jsonl \
   --out native/app/src/main/assets/knowledge/meme_atlas_cards.json
+python3 tools/atlas/atlas_v2.py upgrade-v1 --cards-v1 <v1-asset.json> \
+  --out native/app/src/main/assets/knowledge/meme_atlas_cards.json
+python3 tools/atlas/atlas_v2.py validate --cards native/app/src/main/assets/knowledge/meme_atlas_cards.json
 python -m pytest -q tools/atlas
+# v2 keeps v1 cards() unchanged; the app reader accepts both v1 `cards` and v2 `entities`.
 ```
 
 Run the bench on a build server, not on a laptop. It embeds tens of thousands of images. Copy the corpora there,
