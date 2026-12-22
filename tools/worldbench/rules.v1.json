@@ -1,0 +1,25 @@
+{
+ "dataset": "worldbench_v1",
+ "fixed": "2026-12-22, before any candidate run",
+ "margin": 0.01,
+ "shuffle_seed": 0,
+ "bootstrap": {"resamples": 2000, "seed": 0},
+ "primary": [
+  "entity_top1",
+  "entity_top5",
+  "franchise_top1",
+  "realm_recall_at_5",
+  "cov@p90",
+  "actor_slice_top1"
+ ],
+ "thresholds": {
+  "p90_precision_target": 0.90,
+  "cov_p90_min": 0.50,
+  "actor_wrong_kind_max": 0.15,
+  "shuffled_entity_top1_max": 0.05,
+  "unknown_far_max": 0.10,
+  "aa_delta_max_abs": 0.0,
+  "no_loss_ci_lower_bound": -0.01
+ },
+ "notes": "tau is chosen on dev known+unknown (precision >= 0.90 on dev known); test is scored once per round with that fixed tau. no_loss means every primary candidate-minus-stock paired bootstrap delta has CI lower bound >= -0.01. A/A control must tie; shuffled control must fail entity_top1; unknown FAR must be <= 0.10 at the fixed tau."
+}
