@@ -68,3 +68,10 @@ def test_prompt_styles_are_kind_specific_and_ignore_missing_description():
     assert scale_prototypes.prompt_for(person, "simple") == "a photo of Sample Person"
     assert "fictional character" in scale_prototypes.prompt_for(_entry("Q3", "Hero", "character"), "kind")
     assert scale_prototypes.prompt_for(work, "kind") == "a poster or cover of Sample Work"
+
+
+def test_description_prompt_uses_clean_wikidata_description_with_kind_fallback():
+    described = _entry("Q1", "Sample Person", "person", desc="American actor (born 1970)")
+    empty = _entry("Q2", "Sample Character", "character", desc="  ")
+    assert scale_prototypes.prompt_for(described, "desc") == "Sample Person, American actor (born 1970)"
+    assert scale_prototypes.prompt_for(empty, "desc") == "a photo of Sample Character, a fictional character"
