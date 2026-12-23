@@ -26,12 +26,18 @@ from wikidata import ENDPOINT, KIND_BY_CLASS, MAX_RETRIES, USER_AGENT, Entry, _q
 # Specific media/person kinds beat broad KYM-listed format matches when selectors overlap.
 SCALE_KIND_PRIORITY = ("person", "character", "work", "brand", "event", "phrase", "format", "other")
 
-QID_TEMPLATE = """SELECT DISTINCT ?item WHERE {
-  %s
-  ?item wikibase:sitelinks ?links .
-  FILTER(?links >= 2)
+QID_HISTOGRAM_TEMPLATE = """SELECT ?links (COUNT(DISTINCT ?item) AS ?n) WHERE {
+%s
+?item wikibase:sitelinks ?links .
+FILTER(?links >= 2)
+} GROUP BY ?links
+"""
+
+QID_TEMPLATE = """SELECT ?item ?links WHERE {
+%s
+?item wikibase:sitelinks ?links .
+FILTER(?links >= %d)
 }
-LIMIT %d OFFSET %d
 """
 
 API = "https://www.wikidata.org/w/api.php"
@@ -100,30 +106,82 @@ def _get_json(url: str, timeout: float = 45.0) -> dict:
     raise AssertionError("unreachable")
 
 
-def fetch_qids(selector: dict, cache_dir: Path, page_size: int, sleep_s: float) -> list[str]:
-    qids: list[str] = []
-    offset = 0
-    page_no = 0
-    while offset < selector["cap"]:
-        page_path = cache_dir / f"qids-{selector['name']}-{page_no:03d}.json"
-        if page_path.is_file():
-            page = json.loads(page_path.read_text(encoding="utf-8"))
-        else:
-            query = QID_TEMPLATE % (selector["where"], min(page_size, selector["cap"] - offset), offset)
-            url = f"{ENDPOINT}?{urllib.parse.urlencode({'query': query, 'format': 'json'})}"
-            data = _get_json(url)
-            page = [row["item"]["value"] for row in data["results"]["bindings"] if "item" in row]
-            page_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = page_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(page, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(page_path)
-            time.sleep(sleep_s)
-        if not page:
-            break
-        qids.extend(_qid(u) for u in page if _qid(u))
-        offset += page_size
-        page_no += 1
-        print(f"{selector['name']} page={page_no} qids={len(qids)}", flush=True)
+def _parse_qid_links(data: dict) -> list[tuple[str, int]]:
+    rows: list[tuple[str, int]] = []
+    for row in data["results"]["bindings"]:
+        qid = _qid((row.get("item") or {}).get("value", ""))
+        if not qid:
+            continue
+        try:
+            links = int((row.get("links") or {}).get("value", "0"))
+        except (TypeError, ValueError):
+            links = 0
+        rows.append((qid, links))
+    return rows
+
+
+def pick_sitelinks_threshold(histogram: dict[int, int], cap: int) -> int:
+    """Lowest sitelinks cutoff that still yields at least cap distinct items."""
+    if not histogram:
+        return 2
+    if sum(histogram.values()) <= cap:
+        return min(histogram)
+    seen = 0
+    for links in sorted(histogram, reverse=True):
+        seen += histogram[links]
+        if seen >= cap:
+            return int(links)
+    return min(histogram)
+
+
+def rank_qid_rows(rows: Iterable[tuple[str, int]], cap: int) -> list[str]:
+    """Deduplicate rows and return the cap most notable items, highest sitelinks first."""
+    best: dict[str, int] = {}
+    for qid, links in rows:
+        if qid and links > best.get(qid, -1):
+            best[qid] = links
+    ranked = sorted(best.items(), key=lambda item: (-item[1], int(item[0][1:]) if item[0][1:].isdigit() else item[0]))
+    return [qid for qid, _links in ranked[:cap]]
+
+
+def _query_json(query: str, timeout: float = 150.0) -> dict:
+    url = f"{ENDPOINT}?{urllib.parse.urlencode({'query': query, 'format': 'json'})}"
+    return _get_json(url, timeout=timeout)
+
+
+def fetch_qids(selector: dict, cache_dir: Path, sleep_s: float) -> list[str]:
+    ranked_path = cache_dir / f"qids-ranked-{selector['name']}.json"
+    if ranked_path.is_file():
+        cached = json.loads(ranked_path.read_text(encoding="utf-8"))
+        return [str(q) for q in cached["qids"]]
+
+    histogram_path = cache_dir / f"histogram-{selector['name']}.json"
+    if histogram_path.is_file():
+        histogram = {int(k): int(v) for k, v in json.loads(histogram_path.read_text(encoding="utf-8")).items()}
+    else:
+        data = _query_json(QID_HISTOGRAM_TEMPLATE % selector["where"])
+        histogram: dict[int, int] = {}
+        for row in data["results"]["bindings"]:
+            links = int((row.get("links") or {}).get("value", "0"))
+            count = int((row.get("n") or {}).get("value", "0"))
+            histogram[links] = histogram.get(links, 0) + count
+        histogram_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = histogram_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({str(k): v for k, v in sorted(histogram.items())}), encoding="utf-8")
+        tmp.replace(histogram_path)
+        time.sleep(sleep_s)
+
+    threshold = pick_sitelinks_threshold(histogram, int(selector["cap"]))
+    data = _query_json(QID_TEMPLATE % (selector["where"], threshold))
+    rows = _parse_qid_links(data)
+    qids = rank_qid_rows(rows, int(selector["cap"]))
+    payload = {"selector": selector["name"], "threshold": threshold, "rows": len(rows), "qids": qids}
+    ranked_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = ranked_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(ranked_path)
+    time.sleep(sleep_s)
+    print(f"{selector['name']} threshold={threshold} rows={len(rows)} qids={len(qids)}", flush=True)
     return qids
 
 
@@ -262,7 +320,6 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--cache-dir", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--page-size", type=int, default=2000)
     ap.add_argument("--batch-size", type=int, default=50)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--sleep", type=float, default=0.5)
@@ -277,7 +334,7 @@ def main(argv: list[str] | None = None) -> int:
     qid_kind: dict[str, str] = {}
     counts: dict[str, int] = {}
     for selector in selected:
-        qids = fetch_qids(selector, args.cache_dir, args.page_size, args.sleep)
+        qids = fetch_qids(selector, args.cache_dir, args.sleep)
         counts[selector["name"]] = len(qids)
         for qid in qids:
             prev = qid_kind.get(qid)

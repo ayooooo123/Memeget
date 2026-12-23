@@ -75,3 +75,54 @@ def test_description_prompt_uses_clean_wikidata_description_with_kind_fallback()
     empty = _entry("Q2", "Sample Character", "character", desc="  ")
     assert scale_prototypes.prompt_for(described, "desc") == "Sample Person, American actor (born 1970)"
     assert scale_prototypes.prompt_for(empty, "desc") == "a photo of Sample Character, a fictional character"
+
+
+def test_rank_qid_rows_orders_by_sitelinks_then_numeric_qid():
+    rows = [("Q9", 5), ("Q100", 5), ("Q20", 5), ("Q2", 9), ("Q2", 10)]
+    assert sw.rank_qid_rows(rows, 3) == ["Q2", "Q9", "Q20"]
+    assert sw.rank_qid_rows(rows, 10) == ["Q2", "Q9", "Q20", "Q100"]
+
+
+def test_pick_sitelinks_threshold_covers_cap():
+    histogram = {2: 100, 5: 20, 10: 3}
+    assert sw.pick_sitelinks_threshold(histogram, 23) == 5
+    assert sw.pick_sitelinks_threshold(histogram, 24) == 2
+    assert sw.pick_sitelinks_threshold({2: 2, 5: 1}, 5) == 2
+
+
+def test_fetch_qids_uses_sitelinks_histogram_ranks_and_caches(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_query(query, timeout=150.0):
+        calls.append(query)
+        if "GROUP BY ?links" in query:
+            return {
+                "results": {
+                    "bindings": [
+                        {"links": {"value": "10"}, "n": {"value": "1"}},
+                        {"links": {"value": "5"}, "n": {"value": "2"}},
+                        {"links": {"value": "2"}, "n": {"value": "5"}},
+                    ]
+                }
+            }
+        return {
+            "results": {
+                "bindings": [
+                    {"item": {"value": "http://www.wikidata.org/entity/Q4"}, "links": {"value": "2"}},
+                    {"item": {"value": "http://www.wikidata.org/entity/Q2"}, "links": {"value": "5"}},
+                    {"item": {"value": "http://www.wikidata.org/entity/Q1"}, "links": {"value": "10"}},
+                    {"item": {"value": "http://www.wikidata.org/entity/Q3"}, "links": {"value": "5"}},
+                ]
+            }
+        }
+
+    monkeypatch.setattr(sw, "_query_json", fake_query)
+    selector = {"name": "sample", "kind": "person", "cap": 3, "where": "?item wdt:P31 wd:Q5 ."}
+    qids = sw.fetch_qids(selector, tmp_path, 0)
+    assert qids == ["Q1", "Q2", "Q3"]
+    assert len(calls) == 2
+    assert "wikibase:sitelinks" in calls[0] and "GROUP BY ?links" in calls[0]
+    assert "FILTER(?links >= 5)" in calls[1]
+    cached = sw.fetch_qids(selector, tmp_path, 0)
+    assert cached == qids
+    assert len(calls) == 2
