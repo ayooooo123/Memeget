@@ -22,6 +22,11 @@ def prompt_for(entry: Entry, style: str = "kind") -> str:
     name = entry.name.strip()
     if style == "simple":
         return f"a photo of {name}"
+    if style == "desc":
+        description = entry.description.strip()
+        if description:
+            return f"{name}, {description}"
+        return prompt_for(entry, "kind")
     if entry.kind == "person":
         return f"a photo of {name}"
     if entry.kind == "character":
@@ -39,7 +44,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--entries", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--prompt-style", choices=("simple", "kind"), default="kind")
+    ap.add_argument("--prompt-style", choices=("simple", "kind", "desc"), default="kind")
     ap.add_argument("--encoder", default="mobileclip_s2")
     ap.add_argument("--limit", type=int, default=0)
     args = ap.parse_args(argv)

@@ -32,9 +32,14 @@ python -m pytest -q tools/atlas
 python3 tools/atlas/scale_wikidata.py --cache-dir ~/.cache/memeget-atlas/scale-cache \
   --out ~/.cache/memeget-atlas/scale-entries.jsonl
 python3 tools/atlas/scale_prototypes.py --entries ~/.cache/memeget-atlas/scale-entries.jsonl \
-  --out ~/.cache/memeget-atlas/scale-prototypes.npz
+  --prompt-style desc --out ~/.cache/memeget-atlas/scale-prototypes.npz
 python3 tools/atlas/atlas_pack_v2.py --entries ~/.cache/memeget-atlas/scale-entries.jsonl \
   --vectors ~/.cache/memeget-atlas/scale-prototypes.npz --out ~/.cache/memeget-atlas/atlas-v2-pack.zip
+# Open-set identity gate: calibrate score+margin thresholds on dev only; fail closed if no
+# region reaches 0.90 known precision with <=0.10 unknown false accepts.
+python3 tools/atlas/identity_gate.py --scores ~/.cache/memeget-atlas/dev-scores.npz \
+  --manifest ~/.cache/memeget-atlas/worldbench-manifest.jsonl \
+  --names ~/.cache/memeget-atlas/pack-names.json --out ~/.cache/memeget-atlas/identity-gate.json
 ```
 The scaled pack is one deterministic zip: canonical `manifest.json`, gzip-9 v2 cards, 64-byte
 binary signatures for every entity, int8 prototypes for the head 20k, 4-bit prototypes for the
