@@ -17,10 +17,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
 from pathlib import Path
 from typing import Iterable
 
-from wikidata import ENDPOINT, KIND_PRIORITY, MAX_RETRIES, USER_AGENT, Entry, _qid, save_entries
+from wikidata import ENDPOINT, KIND_BY_CLASS, MAX_RETRIES, USER_AGENT, Entry, _qid, save_entries
+
+# Specific media/person kinds beat broad KYM-listed format matches when selectors overlap.
+SCALE_KIND_PRIORITY = ("person", "character", "work", "brand", "event", "phrase", "format", "other")
 
 QID_TEMPLATE = """SELECT DISTINCT ?item WHERE {
   %s
@@ -187,7 +191,7 @@ def parse_entities(entities: dict, kind: str) -> list[Entry]:
 
 
 def merge_entries(entries: Iterable[Entry]) -> list[Entry]:
-    priority = {kind: i for i, kind in enumerate(KIND_PRIORITY)}
+    priority = {kind: i for i, kind in enumerate(SCALE_KIND_PRIORITY)}
     out: dict[str, Entry] = {}
     for e in entries:
         prev = out.get(e.qid)
@@ -199,6 +203,59 @@ def merge_entries(entries: Iterable[Entry]) -> list[Entry]:
         elif e.kind == prev.kind and (len(e.aliases), len(e.description)) > (len(prev.aliases), len(prev.description)):
             out[e.qid] = e
     return sorted(out.values(), key=lambda e: int(e.qid[1:]))
+
+
+def fetch_p31_classes(
+    qids: list[str],
+    cache_file: Path,
+    sleep_s: float = 0.5,
+    opener=urllib.request.urlopen,
+) -> dict[str, list[str]]:
+    """Fetch Wikidata P31 class IDs for qids, cached as JSON so reruns stay offline."""
+    cache_file = Path(cache_file)
+    if cache_file.is_file():
+        cached = json.loads(cache_file.read_text(encoding="utf-8"))
+    else:
+        cached = {}
+    missing = [q for q in qids if q not in cached]
+    for i in range(0, len(missing), 400):
+        batch = missing[i : i + 400]
+        values = " ".join("wd:" + q for q in batch)
+        query = "SELECT ?item ?class WHERE { VALUES ?item { %s } ?item wdt:P31 ?class . }" % values
+        url = ENDPOINT + "?" + urllib.parse.urlencode({"query": query, "format": "json"})
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        for attempt in range(MAX_RETRIES):
+            try:
+                with opener(req, timeout=60) as resp:
+                    data = json.load(resp)
+                break
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+                if attempt + 1 == MAX_RETRIES:
+                    raise
+                time.sleep(min(5.0 * (attempt + 1), 30.0))
+        grouped: dict[str, set[str]] = {q: set() for q in batch}
+        for row in data["results"]["bindings"]:
+            item = row["item"]["value"].rsplit("/", 1)[-1]
+            cls = row["class"]["value"].rsplit("/", 1)[-1]
+            if item in grouped:
+                grouped[item].add(cls)
+        for q in batch:
+            cached[q] = sorted(grouped[q])
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_file.with_name(cache_file.name + ".tmp")
+        tmp.write_text(json.dumps(cached, sort_keys=True), encoding="utf-8")
+        tmp.replace(cache_file)
+        time.sleep(sleep_s)
+    return cached
+
+
+def normalize_work_kinds(entries: Iterable[Entry], classes: dict[str, list[str]]) -> list[Entry]:
+    """Reclassify KYM-listed format items whose Wikidata P31 class is a work."""
+    out: list[Entry] = []
+    for e in entries:
+        kind = "work" if e.kind == "format" and any(KIND_BY_CLASS.get(c) == "work" for c in classes.get(e.qid, ())) else e.kind
+        out.append(replace(e, kind=kind) if kind != e.kind else e)
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -228,7 +285,7 @@ def main(argv: list[str] | None = None) -> int:
                 qid_kind[qid] = selector["kind"]
             else:
                 # Keep the higher-priority kind when domains overlap.
-                prio = {k: i for i, k in enumerate(KIND_PRIORITY)}
+                prio = {k: i for i, k in enumerate(SCALE_KIND_PRIORITY)}
                 if prio.get(selector["kind"], 99) < prio.get(prev, 99):
                     qid_kind[qid] = selector["kind"]
         print(f"selector={selector['name']} qids={len(qids)}", flush=True)
@@ -253,6 +310,9 @@ def main(argv: list[str] | None = None) -> int:
             if done % 20 == 0 or done == len(batches):
                 print(f"meta batches {done}/{len(batches)}", flush=True)
     merged = merge_entries(entries)
+    fmt_qids = sorted({e.qid for e in merged if e.kind == "format"}, key=lambda q: int(q[1:]))
+    classes = fetch_p31_classes(fmt_qids, args.cache_dir / "p31-format-classes.json", args.sleep)
+    merged = normalize_work_kinds(merged, classes)
     save_entries(merged, args.out)
     print(json.dumps({"selectors": counts, "qids": len(ordered), "entries": len(merged)}, sort_keys=True))
     return 0
