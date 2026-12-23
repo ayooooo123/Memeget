@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""Fetch clean CC0 Wikidata entities for the scaled Atlas v2 catalog pack.
+
+Two-phase fetch:
+1. Per-domain SPARQL pages select notable items (at least 2 sitelinks) by class/occupation.
+2. Wikidata wbgetentities batches fill English labels, descriptions and aliases.
+
+Every row is Wikidata CC0 metadata. No Commons images, TMDB data or research corpora are
+read. Pages and batches are cached on disk so an interrupted run resumes where it stopped.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
+from pathlib import Path
+from typing import Iterable
+
+from wikidata import ENDPOINT, KIND_BY_CLASS, MAX_RETRIES, USER_AGENT, Entry, _qid, save_entries
+
+# Specific media/person kinds beat broad KYM-listed format matches when selectors overlap.
+SCALE_KIND_PRIORITY = ("person", "character", "work", "brand", "event", "phrase", "format", "other")
+
+QID_TEMPLATE = """SELECT DISTINCT ?item WHERE {
+  %s
+  ?item wikibase:sitelinks ?links .
+  FILTER(?links >= 2)
+}
+LIMIT %d OFFSET %d
+"""
+
+API = "https://www.wikidata.org/w/api.php"
+
+# Deterministic selector order; caps keep each domain broad while holding the pack in budget.
+SELECTORS: tuple[dict, ...] = (
+    {
+        "name": "characters",
+        "kind": "character",
+        "cap": 18000,
+        "where": "?item wdt:P31 ?class . VALUES ?class { wd:Q95074 wd:Q15632617 wd:Q15773347 wd:Q15711870 wd:Q1569167 }",
+    },
+    {
+        "name": "actors",
+        "kind": "person",
+        "cap": 12000,
+        "where": "?item wdt:P106 ?occupation . VALUES ?occupation { wd:Q33999 wd:Q10800557 wd:Q245068 wd:Q2405480 wd:Q10798782 wd:Q2259451 wd:Q17125263 }",
+    },
+    {
+        "name": "works",
+        "kind": "work",
+        "cap": 18000,
+        "where": "?item wdt:P31 ?class . VALUES ?class { wd:Q11424 wd:Q202866 wd:Q5398426 wd:Q117467246 wd:Q526877 wd:Q7889 wd:Q7058673 wd:Q196600 }",
+    },
+    {
+        "name": "meme_formats",
+        "kind": "format",
+        "cap": 4000,
+        "where": "{ ?item wdt:P6760 ?kym . } UNION { ?item wdt:P13484 ?slug . } UNION { ?item wdt:P31/wdt:P279* wd:Q2927074 . }",
+    },
+    {
+        "name": "politicians",
+        "kind": "person",
+        "cap": 7000,
+        "where": "?item wdt:P39 ?position . ?item wdt:P31 wd:Q5 .",
+    },
+    {
+        "name": "tech_people",
+        "kind": "person",
+        "cap": 5000,
+        "where": "?item wdt:P106 ?occupation . VALUES ?occupation { wd:Q43845 wd:Q82594 wd:Q81096 wd:Q131524 }",
+    },
+    {
+        "name": "brands",
+        "kind": "brand",
+        "cap": 5000,
+        "where": "?item wdt:P31 ?class . VALUES ?class { wd:Q35127 wd:Q4830453 wd:Q891723 wd:Q43229 wd:Q167270 wd:Q431289 }",
+    },
+)
+
+
+def _get_json(url: str, timeout: float = 45.0) -> dict:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    for attempt in range(MAX_RETRIES + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.load(resp)
+        except urllib.error.HTTPError as err:
+            if err.code not in (429, 500, 502, 503, 504) or attempt == MAX_RETRIES:
+                raise
+            time.sleep(min(2 ** attempt, 20))
+        except (urllib.error.URLError, TimeoutError):
+            if attempt == MAX_RETRIES:
+                raise
+            time.sleep(min(2 ** attempt, 20))
+    raise AssertionError("unreachable")
+
+
+def fetch_qids(selector: dict, cache_dir: Path, page_size: int, sleep_s: float) -> list[str]:
+    qids: list[str] = []
+    offset = 0
+    page_no = 0
+    while offset < selector["cap"]:
+        page_path = cache_dir / f"qids-{selector['name']}-{page_no:03d}.json"
+        if page_path.is_file():
+            page = json.loads(page_path.read_text(encoding="utf-8"))
+        else:
+            query = QID_TEMPLATE % (selector["where"], min(page_size, selector["cap"] - offset), offset)
+            url = f"{ENDPOINT}?{urllib.parse.urlencode({'query': query, 'format': 'json'})}"
+            data = _get_json(url)
+            page = [row["item"]["value"] for row in data["results"]["bindings"] if "item" in row]
+            page_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = page_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(page, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(page_path)
+            time.sleep(sleep_s)
+        if not page:
+            break
+        qids.extend(_qid(u) for u in page if _qid(u))
+        offset += page_size
+        page_no += 1
+        print(f"{selector['name']} page={page_no} qids={len(qids)}", flush=True)
+    return qids
+
+
+def fetch_meta_batch(batch: list[str], cache_dir: Path) -> dict:
+    key = "-".join(batch)
+    path = cache_dir / "meta" / f"{batch[0]}-{len(batch)}.json"
+    if path.is_file():
+        return json.loads(path.read_text(encoding="utf-8"))
+    params = {
+        "action": "wbgetentities",
+        "format": "json",
+        "formatversion": "2",
+        "ids": "|".join(batch),
+        "props": "labels|descriptions|aliases",
+        "languages": "en",
+        "languagefallback": "1",
+    }
+    data = _get_json(f"{API}?{urllib.parse.urlencode(params)}")
+    entities = data.get("entities")
+    if not isinstance(entities, dict):
+        raise RuntimeError(f"wbgetentities failed for {batch[0]} ({len(batch)} ids): {data.get('error')}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(entities, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+    return entities
+
+
+def parse_entities(entities: dict, kind: str) -> list[Entry]:
+    out: list[Entry] = []
+    for qid, entity in entities.items():
+        if not isinstance(entity, dict) or entity.get("missing"):
+            continue
+        label = ((entity.get("labels") or {}).get("en") or {}).get("value", "").strip()
+        if not label or label == qid:
+            continue
+        desc = ((entity.get("descriptions") or {}).get("en") or {}).get("value", "").strip()
+        aliases = [
+            a.get("value", "").strip()
+            for a in (entity.get("aliases") or {}).get("en") or []
+            if isinstance(a, dict) and a.get("value", "").strip()
+        ]
+        folded = label.casefold()
+        deduped = []
+        for alias in aliases:
+            if alias.casefold() != folded and alias not in deduped:
+                deduped.append(alias)
+        out.append(
+            Entry(
+                qid=qid,
+                name=label,
+                aliases=tuple(deduped),
+                description=desc,
+                kind=kind,
+                year=None,
+                based_on=(),
+                kym_id=None,
+                kym_slug=None,
+                image=None,
+                enwiki=None,
+                license="CC0",
+            )
+        )
+    return out
+
+
+def merge_entries(entries: Iterable[Entry]) -> list[Entry]:
+    priority = {kind: i for i, kind in enumerate(SCALE_KIND_PRIORITY)}
+    out: dict[str, Entry] = {}
+    for e in entries:
+        prev = out.get(e.qid)
+        if prev is None:
+            out[e.qid] = e
+            continue
+        if priority.get(e.kind, 99) < priority.get(prev.kind, 99):
+            out[e.qid] = e
+        elif e.kind == prev.kind and (len(e.aliases), len(e.description)) > (len(prev.aliases), len(prev.description)):
+            out[e.qid] = e
+    return sorted(out.values(), key=lambda e: int(e.qid[1:]))
+
+
+def fetch_p31_classes(
+    qids: list[str],
+    cache_file: Path,
+    sleep_s: float = 0.5,
+    opener=urllib.request.urlopen,
+) -> dict[str, list[str]]:
+    """Fetch Wikidata P31 class IDs for qids, cached as JSON so reruns stay offline."""
+    cache_file = Path(cache_file)
+    if cache_file.is_file():
+        cached = json.loads(cache_file.read_text(encoding="utf-8"))
+    else:
+        cached = {}
+    missing = [q for q in qids if q not in cached]
+    for i in range(0, len(missing), 400):
+        batch = missing[i : i + 400]
+        values = " ".join("wd:" + q for q in batch)
+        query = "SELECT ?item ?class WHERE { VALUES ?item { %s } ?item wdt:P31 ?class . }" % values
+        url = ENDPOINT + "?" + urllib.parse.urlencode({"query": query, "format": "json"})
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        for attempt in range(MAX_RETRIES):
+            try:
+                with opener(req, timeout=60) as resp:
+                    data = json.load(resp)
+                break
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+                if attempt + 1 == MAX_RETRIES:
+                    raise
+                time.sleep(min(5.0 * (attempt + 1), 30.0))
+        grouped: dict[str, set[str]] = {q: set() for q in batch}
+        for row in data["results"]["bindings"]:
+            item = row["item"]["value"].rsplit("/", 1)[-1]
+            cls = row["class"]["value"].rsplit("/", 1)[-1]
+            if item in grouped:
+                grouped[item].add(cls)
+        for q in batch:
+            cached[q] = sorted(grouped[q])
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_file.with_name(cache_file.name + ".tmp")
+        tmp.write_text(json.dumps(cached, sort_keys=True), encoding="utf-8")
+        tmp.replace(cache_file)
+        time.sleep(sleep_s)
+    return cached
+
+
+def normalize_work_kinds(entries: Iterable[Entry], classes: dict[str, list[str]]) -> list[Entry]:
+    """Reclassify KYM-listed format items whose Wikidata P31 class is a work."""
+    out: list[Entry] = []
+    for e in entries:
+        kind = "work" if e.kind == "format" and any(KIND_BY_CLASS.get(c) == "work" for c in classes.get(e.qid, ())) else e.kind
+        out.append(replace(e, kind=kind) if kind != e.kind else e)
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--cache-dir", type=Path, required=True)
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--page-size", type=int, default=2000)
+    ap.add_argument("--batch-size", type=int, default=50)
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--sleep", type=float, default=0.5)
+    ap.add_argument("--selectors", default="")
+    args = ap.parse_args(argv)
+    wanted = {s.strip() for s in args.selectors.split(",") if s.strip()}
+    selected = [s for s in SELECTORS if not wanted or s["name"] in wanted]
+    if wanted and len(wanted) != len(selected):
+        raise SystemExit(f"unknown selectors: {sorted(wanted - {s['name'] for s in selected})}")
+    args.cache_dir.mkdir(parents=True, exist_ok=True)
+
+    qid_kind: dict[str, str] = {}
+    counts: dict[str, int] = {}
+    for selector in selected:
+        qids = fetch_qids(selector, args.cache_dir, args.page_size, args.sleep)
+        counts[selector["name"]] = len(qids)
+        for qid in qids:
+            prev = qid_kind.get(qid)
+            if prev is None:
+                qid_kind[qid] = selector["kind"]
+            else:
+                # Keep the higher-priority kind when domains overlap.
+                prio = {k: i for i, k in enumerate(SCALE_KIND_PRIORITY)}
+                if prio.get(selector["kind"], 99) < prio.get(prev, 99):
+                    qid_kind[qid] = selector["kind"]
+        print(f"selector={selector['name']} qids={len(qids)}", flush=True)
+
+    ordered = sorted(qid_kind)
+    batches = [ordered[i : i + args.batch_size] for i in range(0, len(ordered), args.batch_size)]
+    entries: list[Entry] = []
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        futures = {pool.submit(fetch_meta_batch, b, args.cache_dir): b for b in batches}
+        done = 0
+        for fut in as_completed(futures):
+            batch = futures[fut]
+            entities = fut.result()
+            kinds: dict[str, str] = {}
+            for qid in batch:
+                kinds[qid] = qid_kind[qid]
+            # parse per-kind so group selectors keep their intended kind
+            for kind in sorted(set(kinds.values())):
+                sub = {qid: entities[qid] for qid in batch if kinds[qid] == kind and qid in entities}
+                entries.extend(parse_entities(sub, kind))
+            done += 1
+            if done % 20 == 0 or done == len(batches):
+                print(f"meta batches {done}/{len(batches)}", flush=True)
+    merged = merge_entries(entries)
+    fmt_qids = sorted({e.qid for e in merged if e.kind == "format"}, key=lambda q: int(q[1:]))
+    classes = fetch_p31_classes(fmt_qids, args.cache_dir / "p31-format-classes.json", args.sleep)
+    merged = normalize_work_kinds(merged, classes)
+    save_entries(merged, args.out)
+    print(json.dumps({"selectors": counts, "qids": len(ordered), "entries": len(merged)}, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

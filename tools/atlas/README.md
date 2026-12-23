@@ -27,7 +27,20 @@ python3 tools/atlas/atlas_v2.py upgrade-v1 --cards-v1 <v1-asset.json> \
 python3 tools/atlas/atlas_v2.py validate --cards native/app/src/main/assets/knowledge/meme_atlas_cards.json
 python -m pytest -q tools/atlas
 # v2 keeps v1 cards() unchanged; the app reader accepts both v1 `cards` and v2 `entities`.
+
+# Scaled downloadable pack (50k-100k clean Wikidata CC0 entities, <=35 MB zip):
+python3 tools/atlas/scale_wikidata.py --cache-dir ~/.cache/memeget-atlas/scale-cache \
+  --out ~/.cache/memeget-atlas/scale-entries.jsonl
+python3 tools/atlas/scale_prototypes.py --entries ~/.cache/memeget-atlas/scale-entries.jsonl \
+  --out ~/.cache/memeget-atlas/scale-prototypes.npz
+python3 tools/atlas/atlas_pack_v2.py --entries ~/.cache/memeget-atlas/scale-entries.jsonl \
+  --vectors ~/.cache/memeget-atlas/scale-prototypes.npz --out ~/.cache/memeget-atlas/atlas-v2-pack.zip
 ```
+The scaled pack is one deterministic zip: canonical `manifest.json`, gzip-9 v2 cards, 64-byte
+binary signatures for every entity, int8 prototypes for the head 20k, 4-bit prototypes for the
+next 30k and attribution. The builder fails closed if the pack exceeds 35,000,000 bytes or the
+card text exceeds 8,000,000 bytes gzip. Prototype vectors are MobileCLIP-S2 text-space prompts
+built only from Wikidata CC0 metadata; no raw images, TMDB metadata or research corpora are read.
 
 Run the bench on a build server, not on a laptop. It embeds tens of thousands of images. Copy the corpora there,
 point the `ATLAS_*` variables at them, and run on CPU:
