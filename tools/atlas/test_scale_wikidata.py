@@ -432,3 +432,68 @@ def test_fetch_qids_with_links_trims_cached_qids_to_smaller_cap(tmp_path):
     )
     assert qids == ["Q1", "Q2"]
     assert links == {"Q1": 50, "Q2": 40}
+
+
+def test_active_selectors_tv_streaming_brands_opt_in_and_generic_classes():
+    import re
+
+    assert sw.active_selectors() == sw.SELECTORS
+    assert sw.active_selectors(include_tv_streaming_brands=False) == sw.SELECTORS
+
+    with_tv = sw.active_selectors(include_tv_streaming_brands=True)
+    assert with_tv[:-1] == sw.SELECTORS
+    tv_sel = with_tv[-1]
+    assert tv_sel["name"] == "tv_streaming_brands"
+    assert tv_sel["kind"] == "brand"
+    assert tv_sel["cap"] == 2000
+    assert tv_sel["min_links"] >= 5
+
+    where = tv_sel["where"]
+    assert "?item wdt:P31 ?class ." in where
+    for qid in (
+        "wd:Q1254874",  # television network
+        "wd:Q2001305",  # television channel
+        "wd:Q59152282",  # video streaming service
+        "wd:Q1762059",  # film production company
+        "wd:Q561068",  # specialty channel
+        "wd:Q5009242",  # cable channel
+    ):
+        assert qid in where
+
+    # Ensure strictly generic P31 class QIDs with zero entity-name literals.
+    assert re.fullmatch(
+        r"\?item wdt:P31 \?class \. VALUES \?class \{ (?:wd:Q\d+ )+wd:Q\d+ \}",
+        where,
+    )
+
+
+def test_tv_streaming_brands_merge_respects_higher_priority_kinds():
+    brand_only = _entry("Q10", "Sample Network", "brand", aliases=("SN",))
+    brand_vs_char = _entry("Q11", "Overlap Char", "brand", aliases=("OC", "OC2"))
+    char_entry = _entry("Q11", "Overlap Char", "character")
+    brand_vs_person = _entry("Q12", "Overlap Person", "brand", aliases=("OP", "OP2"))
+    person_entry = _entry("Q12", "Overlap Person", "person")
+    brand_vs_work = _entry("Q13", "Overlap Work", "brand", aliases=("OW", "OW2"))
+    work_entry = _entry("Q13", "Overlap Work", "work")
+    brand_vs_format = _entry("Q14", "Overlap Brand", "brand")
+    format_entry = _entry("Q14", "Overlap Brand", "format", aliases=("OB", "OB2"))
+
+    merged = sw.merge_entries(
+        [
+            brand_only,
+            brand_vs_char,
+            char_entry,
+            brand_vs_person,
+            person_entry,
+            brand_vs_work,
+            work_entry,
+            brand_vs_format,
+            format_entry,
+        ]
+    )
+    by_qid = {e.qid: e for e in merged}
+    assert by_qid["Q10"].kind == "brand"
+    assert by_qid["Q11"].kind == "character"
+    assert by_qid["Q12"].kind == "person"
+    assert by_qid["Q13"].kind == "work"
+    assert by_qid["Q14"].kind == "brand"

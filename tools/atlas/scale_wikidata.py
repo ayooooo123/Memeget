@@ -130,6 +130,27 @@ SELECTORS: tuple[dict, ...] = (
     },
 )
 
+# Opt-in generic Wikidata P31 classes for TV networks, channels, broadcasters, studios, and streaming services.
+TV_STREAMING_BRAND_SELECTOR: dict = {
+    "name": "tv_streaming_brands",
+    "kind": "brand",
+    "cap": 2000,
+    "min_links": 5,
+    "where": (
+        "?item wdt:P31 ?class . "
+        "VALUES ?class { wd:Q1254874 wd:Q1616075 wd:Q2001305 wd:Q561068 "
+        "wd:Q5009242 wd:Q59152282 wd:Q1126006 wd:Q1762059 wd:Q92483361 }"
+    ),
+}
+
+
+def active_selectors(*, include_tv_streaming_brands: bool = False) -> tuple[dict, ...]:
+    """Return active Wikidata selectors, optionally appending TV/streaming brand classes."""
+    if include_tv_streaming_brands:
+        return SELECTORS + (TV_STREAMING_BRAND_SELECTOR,)
+    return SELECTORS
+
+
 PAGEVIEWS_API = "https://wikimedia.org/api/rest_v1/metrics/pageviews/top/en.wikipedia/all-access"
 ENWIKI_API = "https://en.wikipedia.org/w/api.php"
 PAGEVIEWS_MONTHS: tuple[tuple[int, int], ...] = tuple(
@@ -857,9 +878,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--sleep", type=float, default=0.5)
     ap.add_argument("--selectors", default="")
+    ap.add_argument("--include-tv-streaming-brands", action="store_true")
     args = ap.parse_args(argv)
+    available_selectors = active_selectors(
+        include_tv_streaming_brands=args.include_tv_streaming_brands
+    )
     wanted = {s.strip() for s in args.selectors.split(",") if s.strip()}
-    selected = [s for s in SELECTORS if not wanted or s["name"] in wanted]
+    selected = [s for s in available_selectors if not wanted or s["name"] in wanted]
     if wanted and len(wanted) != len(selected):
         raise SystemExit(f"unknown selectors: {sorted(wanted - {s['name'] for s in selected})}")
     args.cache_dir.mkdir(parents=True, exist_ok=True)
