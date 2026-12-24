@@ -14,12 +14,14 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 from PIL import Image
 
-from context_identifier import (
-    ContextGraph,
-    DEFAULT_CONTEXT_IDENTIFICATION_ENABLED,
-    identify_with_context,
-)
 from mentioned_depicted import mask_caption_bands
+from ocr_fusion import (
+    CleanOcrMatcher,
+    DEFAULT_OCR_FUSION_ALPHA,
+    DEFAULT_OCR_FUSION_ENABLED,
+    OcrFusionCalibrator,
+    fuse_visual_and_ocr,
+)
 
 MIN_OCR_SCORE: float = 0.30
 SAME_LINE_OVERLAP: float = 0.50
@@ -410,13 +412,13 @@ def run_image_end_to_end(
     ocr_fn: Callable[[str | Path], tuple[Sequence[OcrBox], tuple[int, int]]],
     encode_fn: Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]],
     entities: Sequence[dict],
-    context_graph: ContextGraph | None = None,
-    alias_index: dict[str, list[int]] | None = None,
+    matcher: CleanOcrMatcher | None = None,
     calibrator: Any | None = None,
-    context_kwargs: Mapping[str, Any] | None = None,
-    use_context_identification: bool = DEFAULT_CONTEXT_IDENTIFICATION_ENABLED,
+    use_ocr_fusion: bool = DEFAULT_OCR_FUSION_ENABLED,
+    ocr_fusion_alpha: float = DEFAULT_OCR_FUSION_ALPHA,
+    top_k: int = 10,
 ) -> dict[str, Any]:
-    """Run pixel-only OCR, geometric layout split, caption masking, and context identification.
+    """Run pixel-only OCR, geometric layout split, and optional clean OCR+visual fusion.
 
     Accepts ONLY `image_path` as the per-item input; no external caption, OCR, watermark,
     or metadata strings are permitted.
@@ -429,44 +431,51 @@ def run_image_end_to_end(
     img_h = ocr_h if ocr_h > 0 else int(rgb.shape[0])
 
     layout = split_ocr_layout(raw_boxes, img_w, img_h)
-    if use_context_identification and layout.caption_xyxy:
+    if use_ocr_fusion and layout.caption_xyxy:
         masked_rgb = mask_caption_bands(rgb, ocr_boxes=layout.caption_xyxy)
     else:
         masked_rgb = rgb
 
-    full_scores, masked_scores = encode_fn(rgb, masked_rgb)
+    full_scores, _masked_scores = encode_fn(rgb, masked_rgb)
 
-    extra_kwargs = dict(context_kwargs) if context_kwargs is not None else {}
-    extra_kwargs.pop("enabled", None)
-    context_result = identify_with_context(
+    fusion_result = fuse_visual_and_ocr(
         full_scores,
         entities,
-        enabled=bool(use_context_identification),
-        masked_visual_scores=masked_scores,
+        enabled=bool(use_ocr_fusion),
+        alpha=float(ocr_fusion_alpha),
         ocr_text=layout.ocr_text,
         caption_text=layout.caption_text,
         watermark_text=layout.watermark_text,
-        context_graph=context_graph,
-        alias_index=alias_index,
-        **extra_kwargs,
+        matcher=matcher,
+        top_k=top_k,
     )
 
     calibrated_probability: float | None = None
     calibrated_accepted: bool | None = None
     if calibrator is not None:
-        scores_for_cal = np.asarray(
-            context_result.get("adjusted_scores", full_scores),
-            dtype=np.float32,
-        ).reshape(1, -1)
-        prob = float(calibrator.predict_proba(scores_for_cal)[0])
-        calibrated_probability = prob
-        calibrated_accepted = bool(prob >= float(calibrator.threshold))
+        if isinstance(calibrator, OcrFusionCalibrator):
+            feats = OcrFusionCalibrator.extract_features(
+                fusion_result["adjusted_scores"],
+                full_scores,
+                fusion_result["ocr_matches"],
+            )
+            prob = float(calibrator.predict_proba(feats)[0])
+            calibrated_probability = prob
+            calibrated_accepted = bool(calibrator.is_accepted(feats)[0])
+        else:
+            scores_for_cal = np.asarray(
+                fusion_result.get("adjusted_scores", full_scores),
+                dtype=np.float32,
+            ).reshape(1, -1)
+            prob = float(calibrator.predict_proba(scores_for_cal)[0])
+            calibrated_probability = prob
+            calibrated_accepted = bool(prob >= float(calibrator.threshold))
 
     return {
         "ocr_boxes": list(layout.all_boxes),
         "layout": layout,
-        "context_result": context_result,
-        "context_identification_enabled": bool(use_context_identification),
+        "fusion_result": fusion_result,
+        "ocr_fusion_enabled": bool(use_ocr_fusion),
         "calibrated_probability": calibrated_probability,
         "calibrated_accepted": calibrated_accepted,
     }

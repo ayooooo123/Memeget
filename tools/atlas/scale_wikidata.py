@@ -144,11 +144,57 @@ TV_STREAMING_BRAND_SELECTOR: dict = {
 }
 
 
-def active_selectors(*, include_tv_streaming_brands: bool = False) -> tuple[dict, ...]:
-    """Return active Wikidata selectors, optionally appending TV/streaming brand classes."""
+# Opt-in generic Wikidata P31 classes closing RealMeme-DEV domain gaps
+# (media franchises/comics/games, sports teams/leagues/tournaments, software/OS/consoles/consumer brands).
+REAL_MEME_DOMAIN_SELECTORS: tuple[dict, ...] = (
+    {
+        "name": "media_franchises_comics",
+        "kind": "work",
+        "cap": 4000,
+        "min_links": 3,
+        "where": (
+            "?item wdt:P31 ?class . "
+            "VALUES ?class { wd:Q196600 wd:Q24856 wd:Q7058673 wd:Q838795 "
+            "wd:Q21198342 wd:Q1643932 wd:Q14406742 wd:Q13417250 }"
+        ),
+    },
+    {
+        "name": "sports_teams_leagues",
+        "kind": "brand",
+        "cap": 3000,
+        "min_links": 5,
+        "where": (
+            "?item wdt:P31 ?class . "
+            "VALUES ?class { wd:Q12973014 wd:Q847017 wd:Q623109 wd:Q13406554 "
+            "wd:Q17156793 wd:Q476028 }"
+        ),
+    },
+    {
+        "name": "software_consumer_brands",
+        "kind": "brand",
+        "cap": 3000,
+        "min_links": 4,
+        "where": (
+            "?item wdt:P31 ?class . "
+            "VALUES ?class { wd:Q9135 wd:Q8076 wd:Q7397 wd:Q35127 "
+            "wd:Q167270 wd:Q431289 wd:Q2184715 }"
+        ),
+    },
+)
+
+
+def active_selectors(
+    *,
+    include_tv_streaming_brands: bool = False,
+    include_real_meme_domains: bool = False,
+) -> tuple[dict, ...]:
+    """Return active Wikidata selectors, optionally appending opt-in domain classes."""
+    selectors = SELECTORS
     if include_tv_streaming_brands:
-        return SELECTORS + (TV_STREAMING_BRAND_SELECTOR,)
-    return SELECTORS
+        selectors = selectors + (TV_STREAMING_BRAND_SELECTOR,)
+    if include_real_meme_domains:
+        selectors = selectors + REAL_MEME_DOMAIN_SELECTORS
+    return selectors
 
 
 PAGEVIEWS_API = "https://wikimedia.org/api/rest_v1/metrics/pageviews/top/en.wikipedia/all-access"
@@ -879,9 +925,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--sleep", type=float, default=0.5)
     ap.add_argument("--selectors", default="")
     ap.add_argument("--include-tv-streaming-brands", action="store_true")
+    ap.add_argument("--include-real-meme-domains", action="store_true")
     args = ap.parse_args(argv)
     available_selectors = active_selectors(
-        include_tv_streaming_brands=args.include_tv_streaming_brands
+        include_tv_streaming_brands=args.include_tv_streaming_brands,
+        include_real_meme_domains=args.include_real_meme_domains,
     )
     wanted = {s.strip() for s in args.selectors.split(",") if s.strip()}
     selected = [s for s in available_selectors if not wanted or s["name"] in wanted]

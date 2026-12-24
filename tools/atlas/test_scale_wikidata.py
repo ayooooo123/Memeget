@@ -497,3 +497,49 @@ def test_tv_streaming_brands_merge_respects_higher_priority_kinds():
     assert by_qid["Q12"].kind == "person"
     assert by_qid["Q13"].kind == "work"
     assert by_qid["Q14"].kind == "brand"
+
+
+def test_active_selectors_real_meme_domains_opt_in_and_generic_classes():
+    import re
+
+    default_names = {s["name"] for s in sw.active_selectors()}
+    assert "tv_streaming_brands" not in default_names
+    expected_names = (
+        "media_franchises_comics",
+        "sports_teams_leagues",
+        "software_consumer_brands",
+    )
+    for name in expected_names:
+        assert name not in default_names
+
+    assert sw.active_selectors(include_real_meme_domains=False) == sw.SELECTORS
+
+    with_domains = sw.active_selectors(include_real_meme_domains=True)
+    assert with_domains[:-3] == sw.SELECTORS
+    added = with_domains[-3:]
+    assert tuple(s["name"] for s in added) == expected_names
+
+    expected_kinds = {
+        "media_franchises_comics": "work",
+        "sports_teams_leagues": "brand",
+        "software_consumer_brands": "brand",
+    }
+    for sel in added:
+        assert sel["kind"] == expected_kinds[sel["name"]]
+        assert sel["cap"] > 0
+        assert sel["min_links"] >= 3
+        where = sel["where"]
+        assert "?item wdt:P31 ?class ." in where
+        assert "VALUES ?class {" in where
+        assert re.fullmatch(
+            r"\?item wdt:P31 \?class \. VALUES \?class \{ (?:wd:Q\d+ )+wd:Q\d+ \}",
+            where,
+        )
+
+    assert "wd:Q43229" not in added[2]["where"]
+
+    with_both = sw.active_selectors(
+        include_tv_streaming_brands=True,
+        include_real_meme_domains=True,
+    )
+    assert with_both == sw.SELECTORS + (sw.TV_STREAMING_BRAND_SELECTOR,) + sw.REAL_MEME_DOMAIN_SELECTORS

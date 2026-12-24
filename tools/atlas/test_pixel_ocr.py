@@ -8,7 +8,6 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from context_identifier import ContextGraph
 from pixel_ocr import (
     MIN_OCR_SCORE,
     OcrBox,
@@ -186,16 +185,16 @@ def test_run_image_end_to_end_strict_signature_and_mention_vs_depicted(tmp_path:
         ocr_fn=stub_ocr,
         encode_fn=stub_encode,
         entities=entities,
-        context_graph=ContextGraph(),
-        use_context_identification=True,
+        use_ocr_fusion=True,
     )
 
-    ctx = out["context_result"]
-    mentioned_names = [m["name"] for m in ctx["mentioned_entities"]]
-    depicted_names = [d["name"] for d in ctx["depicted_entities"]]
+    fusion = out["fusion_result"]
+    mentioned_names = [m["name"] for m in fusion["mentioned_entities"]]
     assert "Serena Williams" in mentioned_names
-    assert "Serena Williams" not in depicted_names
-    assert "Tech Podcast" in depicted_names
+    assert fusion["depicted_entities"][0]["name"] == "Serena Williams"
+    assert fusion["depicted_entities"][0]["score"] > 0.42
+    assert fusion["depicted_entities"][1]["name"] == "Tech Podcast"
+    assert out["ocr_fusion_enabled"] is True
 
     engine_meta = describe_ocr_engine()
     assert engine_meta["engine"] == "rapidocr-onnxruntime"
@@ -236,10 +235,10 @@ def test_run_image_end_to_end_defaults_to_off_preserving_step6_baseline(tmp_path
         ocr_fn=stub_ocr,
         encode_fn=stub_encode,
         entities=entities,
-        context_graph=ContextGraph(),
     )
 
     assert np.array_equal(captured["full"], captured["masked"])
-    assert out["context_identification_enabled"] is False
-    assert out["context_result"]["abstain_reason"] == "disabled_default_off"
-    assert np.array_equal(out["context_result"]["adjusted_scores"], full_scores)
+    assert out["ocr_fusion_enabled"] is False
+    assert out["fusion_result"]["enabled"] is False
+    assert out["fusion_result"]["mentioned_entities"] == []
+    assert np.array_equal(out["fusion_result"]["adjusted_scores"], full_scores)
