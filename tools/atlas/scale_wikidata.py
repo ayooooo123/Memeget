@@ -11,6 +11,7 @@ read. Pages and batches are cached on disk so an interrupted run resumes where i
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import time
 import urllib.error
@@ -42,8 +43,9 @@ FILTER(?links >= %d)
 
 API = "https://www.wikidata.org/w/api.php"
 
-# Deterministic selector order; caps keep each domain broad while holding the pack in budget.
-# People selectors require a portrait (P18) so visual/face entities stay prioritized and SPARQL avoids timeouts.
+# Deterministic selector order; caps keep each domain broad while holding the pack in the 35 MB budget.
+# All-time person selectors keep P18 for broad historical coverage; living/modern person selectors filter
+# out deceased items (P570) without requiring P18 so notable living figures without portraits stay ranked.
 SELECTORS: tuple[dict, ...] = (
     {
         "name": "characters",
@@ -56,7 +58,7 @@ SELECTORS: tuple[dict, ...] = (
         "name": "actors",
         "kind": "person",
         "cap": 24000,
-        "min_links": 2,
+        "min_links": 3,
         "where": "?item wdt:P106 ?occupation . VALUES ?occupation { wd:Q33999 wd:Q10800557 wd:Q245068 wd:Q2405480 wd:Q10798782 wd:Q2259451 wd:Q17125263 } ?item wdt:P18 ?img .",
     },
     {
@@ -77,14 +79,14 @@ SELECTORS: tuple[dict, ...] = (
         "name": "politicians",
         "kind": "person",
         "cap": 15000,
-        "min_links": 5,
+        "min_links": 8,
         "where": "?item wdt:P106 wd:Q82955 . ?item wdt:P18 ?img .",
     },
     {
         "name": "tech_people",
         "kind": "person",
         "cap": 14000,
-        "min_links": 2,
+        "min_links": 3,
         "where": "?item wdt:P106 ?occupation . VALUES ?occupation { wd:Q43845 wd:Q82594 wd:Q81096 wd:Q131524 } ?item wdt:P18 ?img .",
     },
     {
@@ -94,7 +96,98 @@ SELECTORS: tuple[dict, ...] = (
         "min_links": 2,
         "where": "?item wdt:P31 ?class . VALUES ?class { wd:Q35127 wd:Q4830453 wd:Q891723 wd:Q43229 wd:Q167270 wd:Q431289 }",
     },
+    {
+        "name": "living_actors_creators",
+        "kind": "person",
+        "living": True,
+        "cap": 5000,
+        "min_links": 5,
+        "where": "?item wdt:P106 ?occupation . VALUES ?occupation { wd:Q33999 wd:Q10800557 wd:Q10798782 wd:Q245068 wd:Q2405480 wd:Q2259451 wd:Q17125263 wd:Q947873 wd:Q2722764 wd:Q15980158 wd:Q63975776 wd:Q2526255 } ?item wdt:P31 wd:Q5 . FILTER NOT EXISTS { ?item wdt:P570 ?died }",
+    },
+    {
+        "name": "living_politicians",
+        "kind": "person",
+        "living": True,
+        "cap": 2500,
+        "min_links": 8,
+        "where": "?item wdt:P106 ?occupation . VALUES ?occupation { wd:Q82955 wd:Q372436 wd:Q193391 wd:Q83307 } ?item wdt:P31 wd:Q5 . FILTER NOT EXISTS { ?item wdt:P570 ?died }",
+    },
+    {
+        "name": "living_tech_founders",
+        "kind": "person",
+        "living": True,
+        "cap": 5000,
+        "min_links": 2,
+        "where": "?item wdt:P106 ?occupation . VALUES ?occupation { wd:Q43845 wd:Q82594 wd:Q81096 wd:Q131524 wd:Q484876 wd:Q557880 wd:Q5482740 wd:Q18388830 wd:Q3391743 } ?item wdt:P31 wd:Q5 . FILTER NOT EXISTS { ?item wdt:P570 ?died }",
+    },
+    {
+        "name": "living_public_figures",
+        "kind": "person",
+        "living": True,
+        "cap": 3000,
+        "min_links": 10,
+        "where": "?item wdt:P106 ?occupation . VALUES ?occupation { wd:Q177220 wd:Q639669 wd:Q2252262 wd:Q2066131 wd:Q1930187 wd:Q10873124 wd:Q11774202 wd:Q36180 wd:Q901 } ?item wdt:P31 wd:Q5 . FILTER NOT EXISTS { ?item wdt:P570 ?died }",
+    },
 )
+
+PAGEVIEWS_API = "https://wikimedia.org/api/rest_v1/metrics/pageviews/top/en.wikipedia/all-access"
+ENWIKI_API = "https://en.wikipedia.org/w/api.php"
+PAGEVIEWS_MONTHS: tuple[tuple[int, int], ...] = tuple(
+    (y, m) for y in (2023, 2024, 2025) for m in range(1, 13)
+) + tuple((2026, m) for m in range(1, 12))
+PAGEVIEWS_SKIP_PREFIXES: tuple[str, ...] = (
+    "Special:",
+    "Wikipedia:",
+    "File:",
+    "Portal:",
+    "Category:",
+    "Template:",
+    "Help:",
+    "Talk:",
+    "Main_Page",
+    "Deaths_in_",
+    "List_of_",
+)
+
+WORK_PEOPLE_PROPS: tuple[str, ...] = ("P161", "P371", "P170", "P175", "P57")
+WORK_BRAND_PROPS: tuple[str, ...] = ("P449", "P750", "P272")
+BRAND_PEOPLE_PROPS: tuple[str, ...] = ("P112", "P169", "P488")
+FORMAT_PEOPLE_PROPS: tuple[str, ...] = ("P180", "P170")
+FORMAT_WORK_PROPS: tuple[str, ...] = ("P1441",)
+
+
+def is_living_selector(selector: dict) -> bool:
+    """Return True when a selector targets living/modern people."""
+    if "living" in selector:
+        return bool(selector["living"])
+    where = str(selector.get("where") or "")
+    return selector.get("kind") == "person" and "wdt:P570" in where and "FILTER NOT EXISTS" in where
+
+
+def _qid_sort_key(qid: str) -> tuple[int, str]:
+    return (int(qid[1:]), qid) if len(qid) > 1 and qid[0] == "Q" and qid[1:].isdigit() else (10**18, qid)
+
+
+def _is_retryable_wdqs_error(err: BaseException) -> bool:
+    if isinstance(err, (TimeoutError, OSError, http.client.HTTPException, json.JSONDecodeError)):
+        return True
+    if isinstance(err, urllib.error.HTTPError):
+        return err.code in (429, 500, 502, 503, 504)
+    return isinstance(err, urllib.error.URLError)
+
+
+def _is_wdqs_timeout_error(err: BaseException) -> bool:
+    if isinstance(err, (TimeoutError, json.JSONDecodeError)):
+        return True
+    if isinstance(err, urllib.error.HTTPError):
+        return err.code in (500, 504)
+    if isinstance(err, urllib.error.URLError):
+        return isinstance(err.reason, TimeoutError)
+    return False
+
+
+def _next_sitelinks_floor(current: int) -> int:
+    return max(current + 2, int(current * 1.5) + 1)
 
 
 def _get_json(url: str, timeout: float = 45.0) -> dict:
@@ -106,11 +199,11 @@ def _get_json(url: str, timeout: float = 45.0) -> dict:
         except urllib.error.HTTPError as err:
             if err.code not in (429, 500, 502, 503, 504) or attempt == MAX_RETRIES:
                 raise
-            time.sleep(min(2 ** attempt, 20))
-        except (urllib.error.URLError, TimeoutError):
+            time.sleep(min(2 ** attempt, 30))
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, json.JSONDecodeError):
             if attempt == MAX_RETRIES:
                 raise
-            time.sleep(min(2 ** attempt, 20))
+            time.sleep(min(2 ** attempt, 30))
     raise AssertionError("unreachable")
 
 
@@ -162,23 +255,44 @@ def fetch_qids(selector: dict, cache_dir: Path, sleep_s: float) -> list[str]:
     return qids
 
 
-def fetch_qids_with_links(selector: dict, cache_dir: Path, sleep_s: float) -> tuple[list[str], dict[str, int]]:
+def fetch_qids_with_links(
+    selector: dict,
+    cache_dir: Path,
+    sleep_s: float,
+    *,
+    max_timeout_steps: int = 5,
+) -> tuple[list[str], dict[str, int]]:
     ranked_path = cache_dir / f"qids-ranked-{selector['name']}.json"
     if ranked_path.is_file():
         cached = json.loads(ranked_path.read_text(encoding="utf-8"))
         if cached.get("threshold") is None:
             raise RuntimeError(f"cached selector {selector['name']} lacks sitelinks threshold (unsorted fallback disallowed)")
-        qids = [str(q) for q in cached["qids"]]
+        cap = int(selector["cap"])
+        qids = [str(q) for q in cached["qids"]][:cap]
         raw_links = cached.get("links") or {}
-        return qids, {str(k): int(v) for k, v in raw_links.items()}
+        return qids, {str(k): int(raw_links[k]) for k in qids if k in raw_links}
 
     min_links = int(selector.get("min_links", 2))
     histogram_path = cache_dir / f"histogram-{selector['name']}.json"
     if histogram_path.is_file():
         histogram = {int(k): int(v) for k, v in json.loads(histogram_path.read_text(encoding="utf-8")).items()}
+        effective_min = min(histogram) if histogram else min_links
     else:
-        data = _query_json(QID_HISTOGRAM_TEMPLATE % (selector["where"], min_links))
-        histogram: dict[int, int] = {}
+        cur_min = min_links
+        data = None
+        for step in range(max_timeout_steps + 1):
+            try:
+                data = _query_json(QID_HISTOGRAM_TEMPLATE % (selector["where"], cur_min))
+                break
+            except Exception as err:
+                if not _is_wdqs_timeout_error(err) or step == max_timeout_steps:
+                    raise
+                if sleep_s > 0:
+                    time.sleep(min(max(sleep_s, 1.0) * (2 ** step), 30.0))
+                cur_min = _next_sitelinks_floor(cur_min)
+        assert data is not None
+        effective_min = cur_min
+        histogram = {}
         for row in data["results"]["bindings"]:
             links = int((row.get("links") or {}).get("value", "0"))
             count = int((row.get("n") or {}).get("value", "0"))
@@ -187,10 +301,27 @@ def fetch_qids_with_links(selector: dict, cache_dir: Path, sleep_s: float) -> tu
         tmp = histogram_path.with_suffix(".tmp")
         tmp.write_text(json.dumps({str(k): v for k, v in sorted(histogram.items())}), encoding="utf-8")
         tmp.replace(histogram_path)
-        time.sleep(sleep_s)
+        if sleep_s > 0:
+            time.sleep(sleep_s)
 
-    threshold = pick_sitelinks_threshold(histogram, int(selector["cap"]))
-    data = _query_json(QID_TEMPLATE % (selector["where"], threshold))
+    threshold = pick_sitelinks_threshold(histogram, int(selector["cap"])) if histogram else effective_min
+    data = None
+    cur_threshold = threshold
+    for step in range(max_timeout_steps + 1):
+        try:
+            data = _query_json(QID_TEMPLATE % (selector["where"], cur_threshold))
+            break
+        except Exception as err:
+            if not _is_wdqs_timeout_error(err) or step == max_timeout_steps:
+                raise
+            higher = [k for k in sorted(histogram) if k > cur_threshold]
+            if not higher:
+                raise
+            if sleep_s > 0:
+                time.sleep(min(max(sleep_s, 1.0) * (2 ** step), 30.0))
+            cur_threshold = higher[0]
+    assert data is not None
+    threshold = cur_threshold
     rows = _parse_qid_links(data)
     qids = rank_qid_rows(rows, int(selector["cap"]))
     best_links: dict[str, int] = {}
@@ -209,7 +340,8 @@ def fetch_qids_with_links(selector: dict, cache_dir: Path, sleep_s: float) -> tu
     tmp = ranked_path.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     tmp.replace(ranked_path)
-    time.sleep(sleep_s)
+    if sleep_s > 0:
+        time.sleep(sleep_s)
     print(f"{selector['name']} threshold={threshold} rows={len(rows)} qids={len(qids)}", flush=True)
     return qids, kept_links
 
@@ -319,7 +451,7 @@ def fetch_p31_classes(
                 with opener(req, timeout=60) as resp:
                     data = json.load(resp)
                 break
-            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, json.JSONDecodeError):
                 if attempt + 1 == MAX_RETRIES:
                     raise
                 time.sleep(min(5.0 * (attempt + 1), 30.0))
@@ -373,7 +505,7 @@ def fetch_character_works(
                 with opener(req, timeout=60) as resp:
                     data = json.load(resp)
                 break
-            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, json.JSONDecodeError):
                 if attempt + 1 == MAX_RETRIES:
                     raise
                 time.sleep(min(5.0 * (attempt + 1), 30.0))
@@ -408,12 +540,319 @@ def enrich_character_descriptions(entries: Iterable[Entry], works_by_qid: dict[s
     return out
 
 
+def _sparql_fetch_edges(
+    batch: list[str],
+    props: tuple[str, ...],
+    sleep_s: float,
+    opener,
+) -> list[tuple[str, str, str]]:
+    values = " ".join("wd:" + q for q in batch)
+    prop_values = " ".join("wdt:" + p for p in props)
+    query = (
+        "SELECT ?item ?prop ?target WHERE { "
+        f"VALUES ?item {{ {values} }} "
+        f"VALUES ?prop {{ {prop_values} }} "
+        "?item ?prop ?target . }"
+    )
+    url = ENDPOINT + "?" + urllib.parse.urlencode({"query": query, "format": "json"})
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    data = None
+    for attempt in range(MAX_RETRIES + 1):
+        try:
+            with opener(req, timeout=60) as resp:
+                data = json.load(resp)
+            break
+        except Exception as err:
+            if not _is_retryable_wdqs_error(err) or attempt == MAX_RETRIES:
+                raise
+            if sleep_s > 0:
+                time.sleep(min(max(sleep_s, 1.0) * (2 ** attempt), 30.0))
+    assert data is not None
+    batch_set = set(batch)
+    edges: list[tuple[str, str, str]] = []
+    for row in data["results"]["bindings"]:
+        item = _qid((row.get("item") or {}).get("value", ""))
+        prop = str((row.get("prop") or {}).get("value", "")).rsplit("/", 1)[-1]
+        target = _qid((row.get("target") or {}).get("value", ""))
+        if item and target and item in batch_set:
+            edges.append((item, prop, target))
+    return edges
+
+
+def _write_json_atomic(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, sort_keys=True, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
+def fetch_context_graph(
+    work_qids: list[str],
+    brand_qids: list[str],
+    format_qids: list[str],
+    catalog_qids: set[str],
+    cache_file: Path,
+    sleep_s: float = 0.4,
+    opener=urllib.request.urlopen,
+    *,
+    people_qids: set[str] | None = None,
+    batch_size: int = 200,
+) -> dict[str, dict[str, list[str]]]:
+    """Fetch CC0 Wikidata work/brand/template context edges, cached incrementally on disk."""
+    cache_file = Path(cache_file)
+    if cache_file.is_file():
+        raw_cache = json.loads(cache_file.read_text(encoding="utf-8"))
+    else:
+        raw_cache = {}
+    cache: dict[str, dict[str, list[str]]] = {
+        "work_to_people": dict(raw_cache.get("work_to_people") or {}),
+        "work_to_brands": dict(raw_cache.get("work_to_brands") or {}),
+        "brand_to_people": dict(raw_cache.get("brand_to_people") or {}),
+        "template_to_people": dict(raw_cache.get("template_to_people") or {}),
+        "template_to_works": dict(raw_cache.get("template_to_works") or {}),
+    }
+
+    sorted_works = sorted(set(work_qids), key=_qid_sort_key)
+    sorted_brands = sorted(set(brand_qids), key=_qid_sort_key)
+    sorted_formats = sorted(set(format_qids), key=_qid_sort_key)
+    dirty = not cache_file.is_file()
+
+    missing_works = [q for q in sorted_works if q not in cache["work_to_people"] or q not in cache["work_to_brands"]]
+    work_people_set = set(WORK_PEOPLE_PROPS)
+    work_brand_set = set(WORK_BRAND_PROPS)
+    for i in range(0, len(missing_works), batch_size):
+        batch = missing_works[i : i + batch_size]
+        edges = _sparql_fetch_edges(batch, WORK_PEOPLE_PROPS + WORK_BRAND_PROPS, sleep_s, opener)
+        wp: dict[str, set[str]] = {q: set() for q in batch}
+        wb: dict[str, set[str]] = {q: set() for q in batch}
+        for item, prop, target in edges:
+            if prop in work_people_set:
+                wp[item].add(target)
+            elif prop in work_brand_set:
+                wb[item].add(target)
+        for q in batch:
+            cache["work_to_people"][q] = sorted(wp[q], key=_qid_sort_key)
+            cache["work_to_brands"][q] = sorted(wb[q], key=_qid_sort_key)
+        _write_json_atomic(cache_file, cache)
+        dirty = False
+        if sleep_s > 0:
+            time.sleep(sleep_s)
+
+    missing_brands = [q for q in sorted_brands if q not in cache["brand_to_people"]]
+    brand_people_set = set(BRAND_PEOPLE_PROPS)
+    for i in range(0, len(missing_brands), batch_size):
+        batch = missing_brands[i : i + batch_size]
+        edges = _sparql_fetch_edges(batch, BRAND_PEOPLE_PROPS, sleep_s, opener)
+        bp: dict[str, set[str]] = {q: set() for q in batch}
+        for item, prop, target in edges:
+            if prop in brand_people_set:
+                bp[item].add(target)
+        for q in batch:
+            cache["brand_to_people"][q] = sorted(bp[q], key=_qid_sort_key)
+        _write_json_atomic(cache_file, cache)
+        dirty = False
+        if sleep_s > 0:
+            time.sleep(sleep_s)
+
+    missing_formats = [
+        q for q in sorted_formats if q not in cache["template_to_people"] or q not in cache["template_to_works"]
+    ]
+    fmt_people_set = set(FORMAT_PEOPLE_PROPS)
+    fmt_work_set = set(FORMAT_WORK_PROPS)
+    for i in range(0, len(missing_formats), batch_size):
+        batch = missing_formats[i : i + batch_size]
+        edges = _sparql_fetch_edges(batch, FORMAT_PEOPLE_PROPS + FORMAT_WORK_PROPS, sleep_s, opener)
+        tp: dict[str, set[str]] = {q: set() for q in batch}
+        tw: dict[str, set[str]] = {q: set() for q in batch}
+        for item, prop, target in edges:
+            if prop in fmt_people_set:
+                tp[item].add(target)
+            elif prop in fmt_work_set:
+                tw[item].add(target)
+        for q in batch:
+            cache["template_to_people"][q] = sorted(tp[q], key=_qid_sort_key)
+            cache["template_to_works"][q] = sorted(tw[q], key=_qid_sort_key)
+        _write_json_atomic(cache_file, cache)
+        dirty = False
+        if sleep_s > 0:
+            time.sleep(sleep_s)
+
+    if dirty:
+        _write_json_atomic(cache_file, cache)
+
+    catalog = set(catalog_qids)
+    non_people = set(sorted_works) | set(sorted_brands) | set(sorted_formats)
+    allowed_people = (catalog & set(people_qids)) if people_qids is not None else catalog
+    allowed_template_people = (catalog & set(people_qids)) if people_qids is not None else (catalog - non_people)
+
+    def _filter_map(source_qids: list[str], raw: dict[str, list[str]], allowed: set[str]) -> dict[str, list[str]]:
+        out: dict[str, list[str]] = {}
+        for src in source_qids:
+            kept = sorted({t for t in raw.get(src, ()) if t in allowed}, key=_qid_sort_key)
+            if kept:
+                out[src] = kept
+        return out
+
+    work_to_people = _filter_map(sorted_works, cache["work_to_people"], allowed_people)
+    work_to_brands = _filter_map(sorted_works, cache["work_to_brands"], catalog)
+    brand_to_people = _filter_map(sorted_brands, cache["brand_to_people"], allowed_people)
+    template_to_people = _filter_map(sorted_formats, cache["template_to_people"], allowed_template_people)
+    template_to_works = _filter_map(sorted_formats, cache["template_to_works"], catalog)
+
+    def _invert(adj: dict[str, list[str]]) -> dict[str, list[str]]:
+        inv: dict[str, set[str]] = {}
+        for src, targets in adj.items():
+            for tgt in targets:
+                inv.setdefault(tgt, set()).add(src)
+        return {k: sorted(inv[k], key=_qid_sort_key) for k in sorted(inv, key=_qid_sort_key)}
+
+    return {
+        "work_to_people": work_to_people,
+        "work_to_brands": work_to_brands,
+        "brand_to_people": brand_to_people,
+        "template_to_people": template_to_people,
+        "template_to_works": template_to_works,
+        "person_to_works": _invert(work_to_people),
+        "person_to_brands": _invert(brand_to_people),
+    }
+
+
+def fetch_enwiki_pageviews_people(
+    cache_dir: Path,
+    *,
+    cap: int = 3500,
+    months: tuple[tuple[int, int], ...] = PAGEVIEWS_MONTHS,
+    sleep_s: float = 0.1,
+    getter=_get_json,
+) -> tuple[list[str], dict[str, int]]:
+    """Fetch top English Wikipedia pageview-ranked humans (P31=Q5) via Wikimedia CC0 Analytics API.
+
+    Captures modern/living English-culture public figures, actors, creators, politicians, and
+    tech founders with strong English readership even when they have few non-English sitelinks.
+    Cached atomically on disk for reproducibility.
+    """
+    if cap <= 0:
+        return [], {}
+    cache_file = Path(cache_dir) / "qids-pageviews-enwiki_people.json"
+    if cache_file.is_file():
+        cached = json.loads(cache_file.read_text(encoding="utf-8"))
+        qids = [str(q) for q in cached.get("qids", [])][:cap]
+        raw_links = cached.get("links") or {}
+        links = {str(k): int(raw_links[k]) for k in qids if k in raw_links}
+        if len(qids) >= cap or cached.get("exhausted"):
+            return qids, links
+
+    views_by_title: dict[str, int] = {}
+    for year, month in months:
+        url = f"{PAGEVIEWS_API}/{year:04d}/{month:02d}/all-days"
+        try:
+            data = getter(url, 30.0)
+        except urllib.error.HTTPError as err:
+            if err.code == 404:
+                continue
+            raise
+        items = data.get("items") or []
+        if not items:
+            continue
+        for row in items[0].get("articles") or []:
+            title = str(row.get("article") or "").strip()
+            if not title or any(title.startswith(pfx) for pfx in PAGEVIEWS_SKIP_PREFIXES):
+                continue
+            views_by_title[title] = views_by_title.get(title, 0) + int(row.get("views") or 0)
+        if sleep_s > 0:
+            time.sleep(sleep_s)
+
+    ranked_titles = sorted(views_by_title.items(), key=lambda kv: (-kv[1], kv[0]))
+    title_limit = min(len(ranked_titles), max(cap * 3, 6000))
+    candidate_titles = [t for t, _ in ranked_titles[:title_limit]]
+
+    # Resolve enwiki titles -> Wikidata QIDs preserving pageviews rank.
+    title_to_qid: dict[str, str] = {}
+    for i in range(0, len(candidate_titles), 50):
+        batch = candidate_titles[i : i + 50]
+        params = {
+            "action": "query",
+            "titles": "|".join(t.replace("_", " ") for t in batch),
+            "prop": "pageprops",
+            "ppprop": "wikibase_item",
+            "redirects": "1",
+            "format": "json",
+        }
+        data = getter(f"{ENWIKI_API}?{urllib.parse.urlencode(params)}", 30.0)
+        qobj = data.get("query") or {}
+        norm_map = {n["from"]: n["to"] for n in (qobj.get("normalized") or [])}
+        redir_map = {r["from"]: r["to"] for r in (qobj.get("redirects") or [])}
+        page_qid: dict[str, str] = {}
+        for page in (qobj.get("pages") or {}).values():
+            q = (page.get("pageprops") or {}).get("wikibase_item")
+            t = page.get("title")
+            if q and t and str(q).startswith("Q"):
+                page_qid[str(t)] = str(q)
+        for raw_t in batch:
+            t = raw_t.replace("_", " ")
+            t = norm_map.get(t, t)
+            t = redir_map.get(t, t)
+            if t in page_qid:
+                title_to_qid[raw_t] = page_qid[t]
+        if sleep_s > 0:
+            time.sleep(sleep_s)
+
+    ordered_qids: list[str] = []
+    seen_q: set[str] = set()
+    for t in candidate_titles:
+        q = title_to_qid.get(t)
+        if q and q not in seen_q:
+            seen_q.add(q)
+            ordered_qids.append(q)
+
+    # Filter strictly to humans (P31=Q5) via Wikidata wbgetentities and capture sitelinks count.
+    human_qids: list[str] = []
+    human_links: dict[str, int] = {}
+    for i in range(0, len(ordered_qids), 50):
+        batch = ordered_qids[i : i + 50]
+        params = {
+            "action": "wbgetentities",
+            "ids": "|".join(batch),
+            "props": "claims|sitelinks",
+            "format": "json",
+        }
+        data = getter(f"{API}?{urllib.parse.urlencode(params)}", 45.0)
+        ents = data.get("entities") or {}
+        for q in batch:
+            ent = ents.get(q) or {}
+            p31 = ent.get("claims", {}).get("P31") or []
+            is_human = any(
+                (c.get("mainsnak", {}).get("datavalue", {}).get("value") or {}).get("id") == "Q5"
+                for c in p31
+                if isinstance(c, dict)
+            )
+            if is_human:
+                human_qids.append(q)
+                human_links[q] = len(ent.get("sitelinks") or {})
+        if sleep_s > 0:
+            time.sleep(sleep_s)
+
+    payload = {
+        "source": "wikimedia-enwiki-pageviews-cc0",
+        "months": [f"{y:04d}-{m:02d}" for y, m in months],
+        "titles_ranked": len(ranked_titles),
+        "qids": human_qids,
+        "links": human_links,
+        "exhausted": True,
+    }
+    _write_json_atomic(cache_file, payload)
+    kept = human_qids[:cap]
+    return kept, {q: human_links[q] for q in kept if q in human_links}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--cache-dir", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--sitelinks-out", type=Path, default=None)
+    ap.add_argument("--context-graph-out", type=Path, default=None)
     ap.add_argument("--enrich-character-works", action="store_true")
+    ap.add_argument("--enwiki-pageviews-cap", type=int, default=3500)
     ap.add_argument("--batch-size", type=int, default=50)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--sleep", type=float, default=0.5)
@@ -443,6 +882,22 @@ def main(argv: list[str] | None = None) -> int:
                 if prio.get(selector["kind"], 99) < prio.get(prev, 99):
                     qid_kind[qid] = selector["kind"]
         print(f"selector={selector['name']} qids={len(qids)}", flush=True)
+
+    if args.enwiki_pageviews_cap > 0 and (not wanted or "enwiki_pageviews_people" in wanted):
+        pv_qids, pv_links = fetch_enwiki_pageviews_people(
+            args.cache_dir,
+            cap=args.enwiki_pageviews_cap,
+            sleep_s=min(args.sleep, 0.15),
+        )
+        counts["enwiki_pageviews_people"] = len(pv_qids)
+        prio = {k: i for i, k in enumerate(SCALE_KIND_PRIORITY)}
+        for qid in pv_qids:
+            if pv_links.get(qid, 0) > qid_links.get(qid, 0):
+                qid_links[qid] = pv_links.get(qid, 0)
+            prev = qid_kind.get(qid)
+            if prev is None or prio.get("person", 99) < prio.get(prev, 99):
+                qid_kind[qid] = "person"
+        print(f"selector=enwiki_pageviews_people qids={len(pv_qids)}", flush=True)
 
     ordered = sorted(qid_kind)
     batches = [ordered[i : i + args.batch_size] for i in range(0, len(ordered), args.batch_size)]
@@ -475,6 +930,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.sitelinks_out is not None:
         args.sitelinks_out.parent.mkdir(parents=True, exist_ok=True)
         args.sitelinks_out.write_text(json.dumps(qid_links, sort_keys=True), encoding="utf-8")
+    if args.context_graph_out is not None:
+        work_qids = sorted({e.qid for e in merged if e.kind == "work"}, key=_qid_sort_key)
+        brand_qids = sorted({e.qid for e in merged if e.kind == "brand"}, key=_qid_sort_key)
+        format_qids = sorted({e.qid for e in merged if e.kind == "format"}, key=_qid_sort_key)
+        catalog_qids = {e.qid for e in merged}
+        people_qids = {e.qid for e in merged if e.kind in ("person", "character")}
+        graph = fetch_context_graph(
+            work_qids,
+            brand_qids,
+            format_qids,
+            catalog_qids,
+            args.cache_dir / "context-graph.json",
+            sleep_s=args.sleep,
+            people_qids=people_qids,
+        )
+        _write_json_atomic(args.context_graph_out, graph)
     print(json.dumps({"selectors": counts, "qids": len(ordered), "entries": len(merged)}, sort_keys=True))
     return 0
 
