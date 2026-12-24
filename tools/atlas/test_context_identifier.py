@@ -153,6 +153,7 @@ def test_caption_mismatch_keeps_named_person_out_of_depicted_and_context_people(
     res = ci.identify_with_context(
         full,
         entities,
+        enabled=True,
         masked_visual_scores=masked,
         ocr_text="",
         caption_text="Elena Vance? The tennis champion?",
@@ -180,6 +181,7 @@ def test_watermark_only_identifies_brand_and_realms_but_abstains_on_person():
     res = ci.identify_with_context(
         scores,
         entities,
+        enabled=True,
         ocr_text="HBO",
         watermark_text="HBO",
         context_graph=graph,
@@ -209,6 +211,7 @@ def test_multi_cast_work_identifies_show_and_realms_but_abstains_on_person():
     res = ci.identify_with_context(
         scores,
         entities,
+        enabled=True,
         context_graph=graph,
         top_k=3,
     )
@@ -234,6 +237,7 @@ def test_unique_host_show_identifies_host_via_work_unique_host():
     res = ci.identify_with_context(
         scores,
         entities,
+        enabled=True,
         ocr_text="Harbor Podcast",
         context_graph=graph,
         top_k=4,
@@ -261,6 +265,7 @@ def test_meme_template_graph_identifies_single_linked_person():
     res = ci.identify_with_context(
         scores,
         entities,
+        enabled=True,
         context_graph=graph,
         top_k=4,
     )
@@ -290,6 +295,7 @@ def test_chyron_plus_brand_watermark_corroborates_person_and_isolates_caption_me
     res = ci.identify_with_context(
         full,
         entities,
+        enabled=True,
         masked_visual_scores=masked,
         ocr_text="JANE DOE | CEO\nHBO",
         caption_text="When Elena Vance walks into the room",
@@ -325,6 +331,7 @@ def test_unknown_image_with_zero_context_cues_adds_zero_delta_to_every_person():
     res = ci.identify_with_context(
         scores,
         entities,
+        enabled=True,
         context_graph=graph,
         top_k=5,
     )
@@ -349,6 +356,7 @@ def test_ocr_person_plus_graph_disambiguates_multi_cast_show_via_ocr_credits():
     res = ci.identify_with_context(
         scores,
         entities,
+        enabled=True,
         ocr_text="HBO\nNight Desk Show\nAlex Rivera",
         context_graph=graph,
         top_k=4,
@@ -371,6 +379,7 @@ def test_chyron_pattern_in_caption_text_is_never_treated_as_ocr_chyron():
     res = ci.identify_with_context(
         scores,
         entities,
+        enabled=True,
         ocr_text="",
         caption_text="JANE DOE | CEO",
         context_graph=graph,
@@ -442,6 +451,7 @@ def test_person_to_works_alone_never_invents_unique_host():
     res = ci.identify_with_context(
         scores,
         entities,
+        enabled=True,
         context_graph=graph,
         top_k=3,
     )
@@ -472,6 +482,7 @@ def test_large_catalog_repeated_queries_fast_and_exact_tiebreak():
     first = ci.identify_with_context(
         scores,
         entities,
+        enabled=True,
         ocr_text="JANE DOE | HOST\nHBO",
         watermark_text="HBO",
         context_graph=graph,
@@ -483,6 +494,7 @@ def test_large_catalog_repeated_queries_fast_and_exact_tiebreak():
         res = ci.identify_with_context(
             scores,
             entities,
+            enabled=True,
             ocr_text="JANE DOE | HOST\nHBO",
             watermark_text="HBO",
             context_graph=graph,
@@ -497,6 +509,46 @@ def test_large_catalog_repeated_queries_fast_and_exact_tiebreak():
     plain_scores = np.full(len(entities), 0.10, dtype=np.float32)
     plain_scores[4] = 0.30
     plain_scores[20] = 0.30
-    plain = ci.identify_with_context(plain_scores, entities, context_graph=graph, alias_index=alias_idx, top_k=2)
+    plain = ci.identify_with_context(
+        plain_scores,
+        entities,
+        enabled=True,
+        context_graph=graph,
+        alias_index=alias_idx,
+        top_k=2,
+    )
     assert [d["index"] for d in plain["depicted_entities"]] == [4, 20]
     assert elapsed < 2.0, f"20 queries on 3010-entity catalog took {elapsed:.2f}s (expected < 2.0s)"
+
+
+def test_identify_with_context_defaults_to_off_preserving_step6_baseline():
+    assert ci.DEFAULT_CONTEXT_IDENTIFICATION_ENABLED is False
+
+    entities = _sample_catalog()
+    graph = _sample_graph(entities)
+    scores = np.full(len(entities), 0.04, dtype=np.float32)
+    scores[0] = 0.37  # Elena Vance (argmax)
+    scores[1] = 0.24  # Marcus Cole
+
+    masked = np.full(len(entities), 0.04, dtype=np.float32)
+    masked[0] = 0.03
+    masked[1] = 0.25
+
+    res = ci.identify_with_context(
+        scores,
+        entities,
+        masked_visual_scores=masked,
+        caption_text="Elena Vance? The tennis champion?",
+        ocr_text="JANE DOE | CEO\nHBO",
+        watermark_text="HBO",
+        context_graph=graph,
+        top_k=5,
+    )
+
+    assert res["abstained_person"] is False
+    assert res["abstain_reason"] == "disabled_default_off"
+    assert res["mentioned_entities"] == []
+    assert res["suppressed_from_depicted"] == []
+    assert np.array_equal(res["adjusted_scores"], scores)
+    assert res["depicted_entities"][0]["index"] == int(np.argmax(scores))
+    assert res["depicted_entities"][0]["name"] == "Elena Vance"

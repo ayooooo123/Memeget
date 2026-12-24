@@ -36,6 +36,9 @@ from mentioned_depicted import (
     split_mentioned_depicted,
 )
 
+# Frozen Step 6 stays the default baseline unless Step 7 context identification is explicitly opted in.
+DEFAULT_CONTEXT_IDENTIFICATION_ENABLED: bool = False
+
 # Clean, generic broadcast/platform watermark bug tokens (short tokens that generic
 # `build_alias_index` intentionally filters out for free-text OCR).
 DEFAULT_WATERMARK_ALIASES: dict[str, tuple[str, ...]] = {
@@ -794,6 +797,7 @@ def identify_with_context(
     visual_scores: np.ndarray,
     entities: Sequence[dict],
     *,
+    enabled: bool = DEFAULT_CONTEXT_IDENTIFICATION_ENABLED,
     masked_visual_scores: np.ndarray | None = None,
     ocr_text: str = "",
     caption_text: str = "",
@@ -833,8 +837,38 @@ def identify_with_context(
             "context_people": [],
             "context_cues": {"watermarks": [], "ocr_titles": [], "chyron_people": []},
             "inferred_realms": [],
-            "abstained_person": True,
-            "abstain_reason": "no_context_cues",
+            "abstained_person": bool(enabled),
+            "abstain_reason": "no_context_cues" if enabled else "disabled_default_off",
+            "suppressed_from_depicted": [],
+            "adjusted_scores": full.copy(),
+        }
+
+    if not enabled:
+        k = min(max(1, int(top_k)), len(entities))
+        ranked_top = _topk_indices_exact(full, k)
+        depicted_entities = []
+        for i in ranked_top:
+            ent = entities[i]
+            sc = float(full[i])
+            depicted_entities.append(
+                {
+                    "index": i,
+                    "id": ent.get("id", ""),
+                    "name": ent.get("name", ""),
+                    "kind": ent.get("kind", "other"),
+                    "score": sc,
+                    "full_score": sc,
+                    "masked_score": None if masked is None else float(masked[i]),
+                }
+            )
+        return {
+            "depicted_entities": depicted_entities,
+            "mentioned_entities": [],
+            "context_people": [],
+            "context_cues": {"watermarks": [], "ocr_titles": [], "chyron_people": []},
+            "inferred_realms": [],
+            "abstained_person": False,
+            "abstain_reason": "disabled_default_off",
             "suppressed_from_depicted": [],
             "adjusted_scores": full.copy(),
         }

@@ -14,7 +14,11 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 from PIL import Image
 
-from context_identifier import ContextGraph, identify_with_context
+from context_identifier import (
+    ContextGraph,
+    DEFAULT_CONTEXT_IDENTIFICATION_ENABLED,
+    identify_with_context,
+)
 from mentioned_depicted import mask_caption_bands
 
 MIN_OCR_SCORE: float = 0.30
@@ -410,6 +414,7 @@ def run_image_end_to_end(
     alias_index: dict[str, list[int]] | None = None,
     calibrator: Any | None = None,
     context_kwargs: Mapping[str, Any] | None = None,
+    use_context_identification: bool = DEFAULT_CONTEXT_IDENTIFICATION_ENABLED,
 ) -> dict[str, Any]:
     """Run pixel-only OCR, geometric layout split, caption masking, and context identification.
 
@@ -424,7 +429,7 @@ def run_image_end_to_end(
     img_h = ocr_h if ocr_h > 0 else int(rgb.shape[0])
 
     layout = split_ocr_layout(raw_boxes, img_w, img_h)
-    if layout.caption_xyxy:
+    if use_context_identification and layout.caption_xyxy:
         masked_rgb = mask_caption_bands(rgb, ocr_boxes=layout.caption_xyxy)
     else:
         masked_rgb = rgb
@@ -432,9 +437,11 @@ def run_image_end_to_end(
     full_scores, masked_scores = encode_fn(rgb, masked_rgb)
 
     extra_kwargs = dict(context_kwargs) if context_kwargs is not None else {}
+    extra_kwargs.pop("enabled", None)
     context_result = identify_with_context(
         full_scores,
         entities,
+        enabled=bool(use_context_identification),
         masked_visual_scores=masked_scores,
         ocr_text=layout.ocr_text,
         caption_text=layout.caption_text,
@@ -459,6 +466,7 @@ def run_image_end_to_end(
         "ocr_boxes": list(layout.all_boxes),
         "layout": layout,
         "context_result": context_result,
+        "context_identification_enabled": bool(use_context_identification),
         "calibrated_probability": calibrated_probability,
         "calibrated_accepted": calibrated_accepted,
     }

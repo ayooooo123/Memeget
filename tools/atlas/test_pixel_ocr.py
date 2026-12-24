@@ -187,6 +187,7 @@ def test_run_image_end_to_end_strict_signature_and_mention_vs_depicted(tmp_path:
         encode_fn=stub_encode,
         entities=entities,
         context_graph=ContextGraph(),
+        use_context_identification=True,
     )
 
     ctx = out["context_result"]
@@ -199,3 +200,46 @@ def test_run_image_end_to_end_strict_signature_and_mention_vs_depicted(tmp_path:
     engine_meta = describe_ocr_engine()
     assert engine_meta["engine"] == "rapidocr-onnxruntime"
     assert engine_meta["licenses"]["rapidocr"] == "Apache-2.0"
+
+
+def test_run_image_end_to_end_defaults_to_off_preserving_step6_baseline(tmp_path: Path) -> None:
+    img_path = tmp_path / "impact_meme_default_off.jpg"
+    arr = np.full((200, 300, 3), 128, dtype=np.uint8)
+    arr[0:35, :, :] = 250
+    arr[165:200, :, :] = 250
+    Image.fromarray(arr).save(img_path, format="JPEG", quality=95)
+
+    entities = [
+        {"id": "Q10", "name": "Serena Williams", "kind": "person", "aliases": []},
+        {"id": "Q20", "name": "Tech Podcast", "kind": "work", "aliases": []},
+    ]
+
+    captured: dict[str, np.ndarray] = {}
+    full_scores = np.array([0.42, 0.35], dtype=np.float32)
+
+    def stub_ocr(_path: str | Path) -> tuple[list[OcrBox], tuple[int, int]]:
+        return (
+            [
+                OcrBox("Serena Williams?", 0.96, x=40, y=8, width=220, height=24),
+                OcrBox("The forward deployed engineer?", 0.94, x=20, y=170, width=260, height=22),
+            ],
+            (300, 200),
+        )
+
+    def stub_encode(full_rgb: np.ndarray, masked_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        captured["full"] = full_rgb
+        captured["masked"] = masked_rgb
+        return full_scores.copy(), full_scores.copy()
+
+    out = run_image_end_to_end(
+        img_path,
+        ocr_fn=stub_ocr,
+        encode_fn=stub_encode,
+        entities=entities,
+        context_graph=ContextGraph(),
+    )
+
+    assert np.array_equal(captured["full"], captured["masked"])
+    assert out["context_identification_enabled"] is False
+    assert out["context_result"]["abstain_reason"] == "disabled_default_off"
+    assert np.array_equal(out["context_result"]["adjusted_scores"], full_scores)

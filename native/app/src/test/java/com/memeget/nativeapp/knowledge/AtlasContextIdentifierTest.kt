@@ -69,6 +69,7 @@ class AtlasContextIdentifierTest {
             baseHits = baseHits,
             maskedHits = maskedHits,
             layout = layout,
+            enabled = true,
         )
 
         assertEquals(listOf("Q1"), result.mentionedCards.map { it.id })
@@ -102,6 +103,7 @@ class AtlasContextIdentifierTest {
             ),
             maskedHits = null,
             layout = layout,
+            enabled = true,
         )
         assertEquals(listOf("Q1"), result.mentionedCards.map { it.id })
         assertEquals(listOf("Q2"), result.depictedHits.map { it.card.id })
@@ -129,11 +131,50 @@ class AtlasContextIdentifierTest {
             baseHits = baseHits,
             maskedHits = null,
             layout = layout,
+            enabled = true,
         )
 
         assertEquals(listOf("hbo"), result.watermarksMatched)
         assertEquals(listOf("Q3"), result.mentionedCards.map { it.id })
         assertEquals(listOf("Q3"), result.depictedHits.map { it.card.id })
         assertFalse(result.abstainedPerson)
+    }
+
+    @Test
+    fun identifyDefaultsToOffPreservingFrozenStep6Baseline() {
+        assertFalse(AtlasContextIdentifier.DEFAULT_CONTEXT_IDENTIFICATION_ENABLED)
+
+        val atlas = sampleAtlas()
+        val serena = atlas.cards[0]
+        val siliconValley = atlas.cards[1]
+        val layout = AtlasContextIdentifier.splitRegions(
+            regions = listOf(
+                TextRegion("SERENA WILLIAMS AT THE PODCAST", 0.96f, 50f, 30f, 900f, 90f),
+                TextRegion("LIVE", 0.85f, 880f, 25f, 90f, 40f),
+            ),
+            imageWidth = 1000,
+            imageHeight = 1000,
+        )
+        val baseHits = listOf(
+            AtlasPackHit(index = 0, card = serena, score = 0.82f),
+            AtlasPackHit(index = 1, card = siliconValley, score = 0.61f),
+        )
+        val maskedHits = listOf(
+            AtlasPackHit(index = 0, card = serena, score = 0.41f),
+            AtlasPackHit(index = 1, card = siliconValley, score = 0.60f),
+        )
+
+        val result = AtlasContextIdentifier.identify(
+            atlas = atlas,
+            baseHits = baseHits,
+            maskedHits = maskedHits,
+            layout = layout,
+        )
+
+        assertEquals(baseHits, result.depictedHits)
+        assertTrue(result.mentionedCards.isEmpty())
+        assertTrue(result.watermarksMatched.isEmpty())
+        assertFalse(result.abstainedPerson)
+        assertEquals("disabled_default_off", result.abstainReason)
     }
 }

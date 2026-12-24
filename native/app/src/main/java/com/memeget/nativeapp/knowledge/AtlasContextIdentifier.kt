@@ -23,6 +23,12 @@ internal data class ContextIdentificationResult(
 )
 
 internal object AtlasContextIdentifier {
+    /**
+     * Step 7 context identification stays default-OFF so frozen Step 6 remains
+     * the baseline unless callers explicitly opt in.
+     */
+    const val DEFAULT_CONTEXT_IDENTIFICATION_ENABLED: Boolean = false
+
     private const val SAME_LINE_OVERLAP = 0.50f
     private const val CORNER_MAX_WIDTH = 0.32f
     private const val CORNER_MAX_HEIGHT = 0.14f
@@ -164,7 +170,17 @@ internal object AtlasContextIdentifier {
         maskedHits: List<AtlasPackHit>?,
         layout: OcrLayoutSplit,
         contrastDropMin: Float = DEFAULT_CONTRAST_DROP_MIN,
+        enabled: Boolean = DEFAULT_CONTEXT_IDENTIFICATION_ENABLED,
     ): ContextIdentificationResult {
+        if (!enabled) {
+            return ContextIdentificationResult(
+                depictedHits = baseHits,
+                mentionedCards = emptyList(),
+                watermarksMatched = emptyList(),
+                abstainedPerson = false,
+                abstainReason = "disabled_default_off",
+            )
+        }
         val captionMentions = extractMentionedCards(atlas, layout.captionText)
         val inframeMentions = extractMentionedCards(atlas, layout.inframeText)
         val mentionedCards = mergeDistinctCards(captionMentions, inframeMentions)
