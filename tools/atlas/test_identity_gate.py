@@ -105,3 +105,38 @@ def test_cli_aligns_scores_by_id_and_writes_report(tmp_path):
     assert report["gate"]["fail_closed"] is False
     assert report["calibrate_metrics"]["precision"] == 1.0
     assert report["eval_metrics"] == report["calibrate_metrics"]
+
+
+def test_oof_confidence_calibrator_separates_known_and_unknown_and_fails_closed_on_noise():
+    names = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon"]
+    rng = np.random.default_rng(42)
+    rows = []
+    score_rows = []
+    for i in range(20):
+        rows.append({"id": f"k{i}", "split": "dev", "known": True, "gold": {"entity_name": "Alpha", "aliases": []}})
+        s = rng.uniform(0.05, 0.12, size=5)
+        s[0] = 0.38 + rng.uniform(0.0, 0.05) if i < 16 else 0.11
+        if i >= 16:
+            s[1] = 0.18
+        score_rows.append(s)
+    for i in range(20):
+        rows.append({"id": f"u{i}", "split": "dev", "known": False, "gold": {}})
+        s = rng.uniform(0.05, 0.15, size=5)
+        score_rows.append(s)
+    scores = np.asarray(score_rows, dtype=np.float64)
+    cal, oof = gate.calibrate_confidence_oof(rows, scores, names, split="dev", n_folds=5, seed=0)
+    assert oof["precision"] >= 0.90
+    assert oof["unknown_far"] <= 0.10
+    assert oof["coverage"] >= 0.70
+    assert cal.to_dict()["fail_closed"] is False
+
+    # Shuffled/pure-noise scores must fail closed.
+    noise_scores = rng.uniform(0.0, 0.2, size=scores.shape)
+    cal_noise, oof_noise = gate.calibrate_confidence_oof(rows, noise_scores, names, split="dev", n_folds=5, seed=0)
+    assert cal_noise.to_dict()["fail_closed"] is True
+    assert oof_noise["known_accepted"] == 0
+    rt_ok = gate.ConfidenceCalibrator.from_dict(cal.to_dict())
+    assert np.allclose(rt_ok.predict_proba(scores), cal.predict_proba(scores))
+    assert rt_ok.threshold == cal.threshold
+    rt_fail = gate.ConfidenceCalibrator.from_dict(cal_noise.to_dict())
+    assert rt_fail.to_dict()["fail_closed"] is True

@@ -126,3 +126,69 @@ def test_fetch_qids_uses_sitelinks_histogram_ranks_and_caches(tmp_path, monkeypa
     cached = sw.fetch_qids(selector, tmp_path, 0)
     assert cached == qids
     assert len(calls) == 2
+
+
+def test_parse_entities_captures_enwiki_and_enrich_character_descriptions():
+    entities = {
+        "Q10": {
+            "labels": {"en": {"value": "Gavin Belson"}},
+            "descriptions": {"en": {"value": "fictional character"}},
+            "aliases": {},
+            "sitelinks": {"enwiki": {"title": "Gavin Belson"}},
+        }
+    }
+    parsed = sw.parse_entities(entities, "character")
+    assert parsed[0].enwiki == "Gavin Belson"
+    enriched = sw.enrich_character_descriptions(parsed, {"Q10": ["Silicon Valley"]})
+    assert enriched[0].description == "fictional character from Silicon Valley"
+    # Idempotent when franchise is already present.
+    assert sw.enrich_character_descriptions(enriched, {"Q10": ["Silicon Valley"]})[0].description == enriched[0].description
+
+
+def test_cached_selector_without_threshold_fails_closed(tmp_path):
+    (tmp_path / "qids-ranked-politicians.json").write_text(
+        '{"selector":"politicians","threshold":null,"rows":10,"qids":["Q1"]}',
+        encoding="utf-8",
+    )
+    selector = {"name": "politicians", "kind": "person", "cap": 10, "where": "?item wdt:P106 wd:Q82955 ."}
+    import pytest
+    with pytest.raises(RuntimeError, match="unsorted fallback disallowed"):
+        sw.fetch_qids(selector, tmp_path, 0)
+
+
+def test_scale_prototypes_ensemble_lowercase_and_reuse():
+    import numpy as np
+    import scale_prototypes as sp
+
+    e1 = _entry("Q1", "Gavin Belson", kind="character", desc="fictional character from Silicon Valley")
+    e2 = _entry("Q2", "Matt Ross", kind="person", desc="American actor")
+    p_mc = sp.prompts_for(e1, "desc_ensemble", lowercase=False)
+    p_sig = sp.prompts_for(e1, "desc_ensemble", lowercase=True)
+    assert len(p_mc) == 2 and all("Silicon Valley" in p for p in p_mc)
+    assert all(p == p.lower() for p in p_sig)
+
+    calls = []
+
+    class FakeSigLip:
+        name = "siglip2_b16_256"
+        dim = 4
+
+        def embed_texts(self, texts):
+            calls.append(list(texts))
+            out = []
+            for t in texts:
+                v = np.array([len(t), sum(ord(c) for c in t) % 97, 1.0, 2.0], dtype=np.float32)
+                out.append(v / np.linalg.norm(v))
+            return np.stack(out)
+
+    enc = FakeSigLip()
+    vecs1, reused1 = sp.embed_entries([e1, e2], enc, style="desc_ensemble")
+    assert reused1 == 0 and vecs1.shape == (2, 4)
+    assert all(t == t.lower() for t in calls[0])
+    # Exact key reuse skips e1, re-encodes modified e2.
+    key1 = (e1.qid, "\x1f".join(sp.prompts_for(e1, "desc_ensemble", lowercase=True)))
+    e2_new = _entry("Q2", "Matt Ross", kind="person", desc="American actor and director")
+    vecs2, reused2 = sp.embed_entries([e1, e2_new], enc, style="desc_ensemble", reuse_by_key={key1: vecs1[0]})
+    assert reused2 == 1
+    assert np.allclose(vecs2[0], vecs1[0])
+    assert len(calls) == 2 and len(calls[1]) == 2

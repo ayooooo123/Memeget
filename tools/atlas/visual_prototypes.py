@@ -155,16 +155,63 @@ def leak_reasons(description_url: str, title: str, sha256: str, phash: int | Non
     return reasons
 
 
-def license_allowed(short_name: str) -> bool:
+_JUNK_FILENAME_TOKENS = frozenset(
+    {
+        "graffiti", "autograph", "signature", "map", "diagram", "chart", "logo", "emblem",
+        "coat", "arms", "flag", "grave", "tomb", "cemetery", "memorial", "plaque", "stamp",
+        "coin", "medal", "street", "road", "building", "house", "statue", "bust", "wax",
+        "caricature", "bdsm", "whipped", "cosplay", "cosplayer", "fanart",
+    }
+)
+
+
+def license_tier(short_name: str) -> str:
+    """Classify a Commons LicenseShortName for shippability audit."""
     name = _HTML_TAG.sub("", str(short_name or "")).strip()
     folded = name.casefold()
     if not folded:
-        return False
+        return "disallowed"
     if "fair use" in folded or "gfdl" in folded or "noncommercial" in folded or "no derivative" in folded:
-        return False
+        return "disallowed"
     if re.search(r"\b(?:nc|nd)\b", folded):
-        return False
-    return folded.startswith("cc") or "public domain" in folded or folded.startswith("pd") or folded.startswith("no restrictions")
+        return "disallowed"
+    if "public domain" in folded or folded.startswith("pd") or "no restrictions" in folded or "cc0" in folded or "cc-zero" in folded:
+        return "pd_cc0"
+    if folded.startswith("cc"):
+        if re.search(r"(?:^|[\s\-_/])sa(?:$|[\s\-_/0-9.])", folded) or "share-alike" in folded or "sharealike" in folded:
+            return "cc_by_sa"
+        return "cc_by"
+    return "disallowed"
+
+
+def license_allowed(short_name: str, *, allow_share_alike: bool = True) -> bool:
+    tier = license_tier(short_name)
+    if tier in ("pd_cc0", "cc_by"):
+        return True
+    return bool(allow_share_alike and tier == "cc_by_sa")
+
+
+def rank_commons_candidates(candidates: list[dict], entity_name: str, entity_kind: str) -> list[dict]:
+    """Rank Commons candidates by filename relevance, avoiding unrelated graffiti/maps/signatures."""
+    name_tokens = {
+        tok for tok in re.findall(r"[a-z0-9]+", entity_name.casefold()) if len(tok) >= 3
+    }
+    tier_bonus = {"pd_cc0": 2, "cc_by": 1, "cc_by_sa": 0}
+
+    def key(cand: dict) -> tuple:
+        title = str(cand.get("title") or "").casefold()
+        title_tokens = set(re.findall(r"[a-z0-9]+", title))
+        junk_hits = len(title_tokens & _JUNK_FILENAME_TOKENS)
+        if entity_kind == "person" and ({"poster", "cover", "logo", "book"} & title_tokens):
+            junk_hits += 1
+        name_hits = len(title_tokens & name_tokens) if name_tokens else 0
+        tier = tier_bonus.get(license_tier(str(cand.get("license") or "")), -1)
+        w = int(cand.get("width") or 0)
+        h = int(cand.get("height") or 0)
+        aspect_ok = 1 if (w > 0 and h > 0 and 0.45 <= (w / h) <= 2.2) else 0
+        return (junk_hits, -name_hits, -aspect_ok, -tier)
+
+    return sorted(candidates, key=key)
 
 
 def _extmetadata(info: dict, key: str) -> str:
@@ -177,7 +224,12 @@ def _file_ext(title: str) -> str:
     return {".jpeg": ".jpg"}.get(suffix, suffix)
 
 
-def parse_commons_candidates(data: dict, excluded_titles: set[str]) -> tuple[list[dict], dict[str, int]]:
+def parse_commons_candidates(
+    data: dict,
+    excluded_titles: set[str],
+    *,
+    allow_share_alike: bool = True,
+) -> tuple[list[dict], dict[str, int]]:
     """Parse categorymembers/search imageinfo into candidate records, recording filtered counts."""
     dropped: dict[str, int] = {}
 
@@ -203,8 +255,8 @@ def parse_commons_candidates(data: dict, excluded_titles: set[str]) -> tuple[lis
             continue
         info = infos[0]
         license_name = _extmetadata(info, "LicenseShortName")
-        if not license_allowed(license_name):
-            drop("license")
+        if not license_allowed(license_name, allow_share_alike=allow_share_alike):
+            drop("license_share_alike" if license_tier(license_name) == "cc_by_sa" else "license")
             continue
         thumb = str(info.get("thumburl") or info.get("url") or "")
         page_url = str(info.get("descriptionurl") or "")
@@ -472,36 +524,46 @@ def _commons_query(params: dict) -> dict:
     return _get_json(f"{COMMONS_API}?{urllib.parse.urlencode(query)}", timeout=45)
 
 
-def _category_candidates(category: str, excluded_titles: set[str]) -> tuple[list[dict], dict[str, int]]:
+def _category_candidates(
+    category: str,
+    excluded_titles: set[str],
+    *,
+    allow_share_alike: bool = True,
+) -> tuple[list[dict], dict[str, int]]:
     data = _commons_query(
         {
             "action": "query",
             "generator": "categorymembers",
             "gcmtitle": f"Category:{category}",
             "gcmtype": "file",
-            "gcmlimit": "12",
+            "gcmlimit": "30",
             "prop": "imageinfo",
             "iiprop": "url|extmetadata|size|sha1",
             "iiurlwidth": str(THUMB_WIDTH),
         }
     )
-    return parse_commons_candidates(data, excluded_titles)
+    return parse_commons_candidates(data, excluded_titles, allow_share_alike=allow_share_alike)
 
 
-def _depicts_candidates(qid: str, excluded_titles: set[str]) -> tuple[list[dict], dict[str, int]]:
+def _depicts_candidates(
+    qid: str,
+    excluded_titles: set[str],
+    *,
+    allow_share_alike: bool = True,
+) -> tuple[list[dict], dict[str, int]]:
     data = _commons_query(
         {
             "action": "query",
             "generator": "search",
             "gsrsearch": f"haswbstatement:P180={qid}",
             "gsrnamespace": "6",
-            "gsrlimit": "12",
+            "gsrlimit": "30",
             "prop": "imageinfo",
             "iiprop": "url|extmetadata|size|sha1",
             "iiurlwidth": str(THUMB_WIDTH),
         }
     )
-    return parse_commons_candidates(data, excluded_titles)
+    return parse_commons_candidates(data, excluded_titles, allow_share_alike=allow_share_alike)
 
 
 def process_entity(
@@ -512,6 +574,7 @@ def process_entity(
     out_dir: Path,
     cache_dir: Path,
     max_prototypes: int = MAX_PROTOTYPES_PER_ENTITY,
+    allow_share_alike: bool = True,
 ) -> dict:
     """Fetch, download and leak-filter prototypes for one entity."""
     excluded_titles = set(excluded_enwiki)
@@ -523,16 +586,26 @@ def process_entity(
         for reason, count in new.items():
             dropped[reason] = dropped.get(reason, 0) + int(count)
 
+    def _call_cat(cat: str) -> tuple[list[dict], dict[str, int]]:
+        if allow_share_alike:
+            return _category_candidates(cat, excluded_titles)
+        return _category_candidates(cat, excluded_titles, allow_share_alike=False)
+
+    def _call_depicts(qid: str) -> tuple[list[dict], dict[str, int]]:
+        if allow_share_alike:
+            return _depicts_candidates(qid, excluded_titles)
+        return _depicts_candidates(qid, excluded_titles, allow_share_alike=False)
+
     sources: list[tuple[str, Any]] = []
     if claims.get("cat"):
-        sources.append(("category", lambda: _category_candidates(str(claims["cat"]), excluded_titles)))
+        sources.append(("category", lambda: _call_cat(str(claims["cat"]))))
     else:
-        sources.append(("depicts", lambda: _depicts_candidates(entry.qid, excluded_titles)))
+        sources.append(("depicts", lambda: _call_depicts(entry.qid)))
     candidates: list[dict] = []
     for source, fetch in sources:
         try:
             found, new_drops = fetch()
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as err:
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
             dropped["api_error"] = dropped.get("api_error", 0) + 1
             continue
         add_drops(new_drops)
@@ -543,7 +616,7 @@ def process_entity(
             break
     if not candidates and claims.get("cat"):
         try:
-            found, new_drops = _depicts_candidates(entry.qid, excluded_titles)
+            found, new_drops = _call_depicts(entry.qid)
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
             dropped["api_error"] = dropped.get("api_error", 0) + 1
             found, new_drops = [], {}
@@ -551,6 +624,7 @@ def process_entity(
         for candidate in found:
             candidate["source_kind"] = "depicts"
             candidates.append(candidate)
+    candidates = rank_commons_candidates(candidates, entry.name, entry.kind)
 
     kept: list[dict] = []
     kept_phashes: list[int] = []
@@ -665,17 +739,32 @@ def run(args: argparse.Namespace) -> dict:
         name = existing_pageimages.get(article, "") if article else ""
         entity_enwiki[entry.qid] = {name} if name else set()
 
-    results: list[dict] = []
+    partial_path = out_dir / "prototypes.partial.jsonl"
+    resumed_by_qid: dict[str, dict] = {}
+    if partial_path.is_file():
+        for line in partial_path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                try:
+                    rec = json.loads(line)
+                    if rec.get("qid"):
+                        resumed_by_qid[str(rec["qid"])] = rec
+                except json.JSONDecodeError:
+                    continue
+    results: list[dict] = [resumed_by_qid[e.qid] for e in targets if e.qid in resumed_by_qid]
+    pending = [e for e in targets if e.qid not in resumed_by_qid]
+    if results:
+        print(f"resumed {len(results)}/{len(targets)} from {partial_path.name}; pending={len(pending)}", flush=True)
     dropped_out = out_dir / "dropped.jsonl"
-    with dropped_out.open("w", encoding="utf-8") as dropped_file, concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+    with dropped_out.open("a", encoding="utf-8") as dropped_file, partial_path.open("a", encoding="utf-8") as partial_file, concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+        allow_sa = not getattr(args, "exclude_share_alike", False)
         futures = {
             pool.submit(
                 process_entity, entry, claims.get(entry.qid, {}), entity_enwiki.get(entry.qid, set()),
-                leak_index, out_dir, cache_dir, args.max_prototypes,
+                leak_index, out_dir, cache_dir, args.max_prototypes, allow_sa,
             ): entry
-            for entry in targets
+            for entry in pending
         }
-        done = 0
+        done = len(results)
         for future in concurrent.futures.as_completed(futures):
             entry = futures[future]
             try:
@@ -684,6 +773,8 @@ def run(args: argparse.Namespace) -> dict:
                 result = {"qid": entry.qid, "name": entry.name, "kind": entry.kind, "category": None, "prototypes": [], "dropped": {"entity_error": 1}}
                 result["error"] = f"{type(err).__name__}: {err}"
             results.append(result)
+            partial_file.write(json.dumps(result, ensure_ascii=False) + "\n")
+            partial_file.flush()
             for reason, count in result.get("dropped", {}).items():
                 if count:
                     dropped_file.write(json.dumps({"qid": result["qid"], "name": result["name"], "reason": reason, "count": count}, ensure_ascii=False) + "\n")
@@ -696,6 +787,7 @@ def run(args: argparse.Namespace) -> dict:
     manifest_path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in results), encoding="utf-8")
     dropped_totals: dict[str, int] = {}
     licenses: dict[str, int] = {}
+    license_tiers: dict[str, int] = {}
     kept_images = 0
     for result in results:
         for reason, count in result.get("dropped", {}).items():
@@ -704,6 +796,8 @@ def run(args: argparse.Namespace) -> dict:
             kept_images += 1
             lic = str(prototype.get("license") or "")
             licenses[lic] = licenses.get(lic, 0) + 1
+            tier = license_tier(lic)
+            license_tiers[tier] = license_tiers.get(tier, 0) + 1
     report = {
         "entries": len(entries),
         "candidates_in_kinds": len(candidates),
@@ -714,6 +808,8 @@ def run(args: argparse.Namespace) -> dict:
         "kept_images": kept_images,
         "dropped_totals": dict(sorted(dropped_totals.items())),
         "licenses": dict(sorted(licenses.items())),
+        "license_tiers": dict(sorted(license_tiers.items())),
+        "allow_share_alike": allow_sa,
         "leak_index_rows": leak_index["row_count"],
     }
     (out_dir / "report.json").write_text(json.dumps(report, indent=1, sort_keys=True) + "\n", encoding="utf-8")
@@ -732,6 +828,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-per-kind", type=int, default=0)
     parser.add_argument("--include-no-category", type=int, default=0)
     parser.add_argument("--max-prototypes", type=int, default=MAX_PROTOTYPES_PER_ENTITY)
+    parser.add_argument("--exclude-share-alike", action="store_true")
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--claims-workers", type=int, default=2)
     args = parser.parse_args(argv)

@@ -29,7 +29,7 @@ SCALE_KIND_PRIORITY = ("person", "character", "work", "brand", "event", "phrase"
 QID_HISTOGRAM_TEMPLATE = """SELECT ?links (COUNT(DISTINCT ?item) AS ?n) WHERE {
 %s
 ?item wikibase:sitelinks ?links .
-FILTER(?links >= 2)
+FILTER(?links >= %d)
 } GROUP BY ?links
 """
 
@@ -43,47 +43,55 @@ FILTER(?links >= %d)
 API = "https://www.wikidata.org/w/api.php"
 
 # Deterministic selector order; caps keep each domain broad while holding the pack in budget.
+# People selectors require a portrait (P18) so visual/face entities stay prioritized and SPARQL avoids timeouts.
 SELECTORS: tuple[dict, ...] = (
     {
         "name": "characters",
         "kind": "character",
-        "cap": 18000,
-        "where": "?item wdt:P31 ?class . VALUES ?class { wd:Q95074 wd:Q15632617 wd:Q15773347 wd:Q15711870 wd:Q1569167 }",
+        "cap": 26000,
+        "min_links": 1,
+        "where": "?item wdt:P31 ?class . VALUES ?class { wd:Q95074 wd:Q15632617 wd:Q15773347 wd:Q15773317 wd:Q15711870 wd:Q1569167 wd:Q1114461 wd:Q80447738 }",
     },
     {
         "name": "actors",
         "kind": "person",
-        "cap": 12000,
-        "where": "?item wdt:P106 ?occupation . VALUES ?occupation { wd:Q33999 wd:Q10800557 wd:Q245068 wd:Q2405480 wd:Q10798782 wd:Q2259451 wd:Q17125263 }",
+        "cap": 24000,
+        "min_links": 2,
+        "where": "?item wdt:P106 ?occupation . VALUES ?occupation { wd:Q33999 wd:Q10800557 wd:Q245068 wd:Q2405480 wd:Q10798782 wd:Q2259451 wd:Q17125263 } ?item wdt:P18 ?img .",
     },
     {
         "name": "works",
         "kind": "work",
-        "cap": 18000,
-        "where": "?item wdt:P31 ?class . VALUES ?class { wd:Q11424 wd:Q202866 wd:Q5398426 wd:Q117467246 wd:Q526877 wd:Q7889 wd:Q7058673 wd:Q196600 }",
+        "cap": 20000,
+        "min_links": 2,
+        "where": "?item wdt:P31 ?class . VALUES ?class { wd:Q11424 wd:Q202866 wd:Q5398426 wd:Q117467246 wd:Q526877 wd:Q7889 wd:Q7058673 wd:Q196600 wd:Q21198342 }",
     },
     {
         "name": "meme_formats",
         "kind": "format",
-        "cap": 4000,
+        "cap": 4500,
+        "min_links": 1,
         "where": "{ ?item wdt:P6760 ?kym . } UNION { ?item wdt:P13484 ?slug . } UNION { ?item wdt:P31/wdt:P279* wd:Q2927074 . }",
     },
     {
         "name": "politicians",
         "kind": "person",
-        "cap": 7000,
-        "where": "?item wdt:P39 ?position . ?item wdt:P31 wd:Q5 .",
+        "cap": 15000,
+        "min_links": 5,
+        "where": "?item wdt:P106 wd:Q82955 . ?item wdt:P18 ?img .",
     },
     {
         "name": "tech_people",
         "kind": "person",
-        "cap": 5000,
-        "where": "?item wdt:P106 ?occupation . VALUES ?occupation { wd:Q43845 wd:Q82594 wd:Q81096 wd:Q131524 }",
+        "cap": 14000,
+        "min_links": 2,
+        "where": "?item wdt:P106 ?occupation . VALUES ?occupation { wd:Q43845 wd:Q82594 wd:Q81096 wd:Q131524 } ?item wdt:P18 ?img .",
     },
     {
         "name": "brands",
         "kind": "brand",
         "cap": 5000,
+        "min_links": 2,
         "where": "?item wdt:P31 ?class . VALUES ?class { wd:Q35127 wd:Q4830453 wd:Q891723 wd:Q43229 wd:Q167270 wd:Q431289 }",
     },
 )
@@ -150,16 +158,26 @@ def _query_json(query: str, timeout: float = 150.0) -> dict:
 
 
 def fetch_qids(selector: dict, cache_dir: Path, sleep_s: float) -> list[str]:
+    qids, _links = fetch_qids_with_links(selector, cache_dir, sleep_s)
+    return qids
+
+
+def fetch_qids_with_links(selector: dict, cache_dir: Path, sleep_s: float) -> tuple[list[str], dict[str, int]]:
     ranked_path = cache_dir / f"qids-ranked-{selector['name']}.json"
     if ranked_path.is_file():
         cached = json.loads(ranked_path.read_text(encoding="utf-8"))
-        return [str(q) for q in cached["qids"]]
+        if cached.get("threshold") is None:
+            raise RuntimeError(f"cached selector {selector['name']} lacks sitelinks threshold (unsorted fallback disallowed)")
+        qids = [str(q) for q in cached["qids"]]
+        raw_links = cached.get("links") or {}
+        return qids, {str(k): int(v) for k, v in raw_links.items()}
 
+    min_links = int(selector.get("min_links", 2))
     histogram_path = cache_dir / f"histogram-{selector['name']}.json"
     if histogram_path.is_file():
         histogram = {int(k): int(v) for k, v in json.loads(histogram_path.read_text(encoding="utf-8")).items()}
     else:
-        data = _query_json(QID_HISTOGRAM_TEMPLATE % selector["where"])
+        data = _query_json(QID_HISTOGRAM_TEMPLATE % (selector["where"], min_links))
         histogram: dict[int, int] = {}
         for row in data["results"]["bindings"]:
             links = int((row.get("links") or {}).get("value", "0"))
@@ -175,14 +193,25 @@ def fetch_qids(selector: dict, cache_dir: Path, sleep_s: float) -> list[str]:
     data = _query_json(QID_TEMPLATE % (selector["where"], threshold))
     rows = _parse_qid_links(data)
     qids = rank_qid_rows(rows, int(selector["cap"]))
-    payload = {"selector": selector["name"], "threshold": threshold, "rows": len(rows), "qids": qids}
+    best_links: dict[str, int] = {}
+    for qid, links in rows:
+        if qid and links > best_links.get(qid, -1):
+            best_links[qid] = links
+    kept_links = {q: best_links.get(q, threshold) for q in qids}
+    payload = {
+        "selector": selector["name"],
+        "threshold": threshold,
+        "rows": len(rows),
+        "qids": qids,
+        "links": kept_links,
+    }
     ranked_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = ranked_path.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     tmp.replace(ranked_path)
     time.sleep(sleep_s)
     print(f"{selector['name']} threshold={threshold} rows={len(rows)} qids={len(qids)}", flush=True)
-    return qids
+    return qids, kept_links
 
 
 def fetch_meta_batch(batch: list[str], cache_dir: Path) -> dict:
@@ -195,7 +224,8 @@ def fetch_meta_batch(batch: list[str], cache_dir: Path) -> dict:
         "format": "json",
         "formatversion": "2",
         "ids": "|".join(batch),
-        "props": "labels|descriptions|aliases",
+        "props": "labels|descriptions|aliases|sitelinks",
+        "sitefilter": "enwiki",
         "languages": "en",
         "languagefallback": "1",
     }
@@ -229,6 +259,8 @@ def parse_entities(entities: dict, kind: str) -> list[Entry]:
         for alias in aliases:
             if alias.casefold() != folded and alias not in deduped:
                 deduped.append(alias)
+        enwiki_title = ((entity.get("sitelinks") or {}).get("enwiki") or {}).get("title")
+        enwiki = str(enwiki_title).strip() if isinstance(enwiki_title, str) and enwiki_title.strip() else None
         out.append(
             Entry(
                 qid=qid,
@@ -241,7 +273,7 @@ def parse_entities(entities: dict, kind: str) -> list[Entry]:
                 kym_id=None,
                 kym_slug=None,
                 image=None,
-                enwiki=None,
+                enwiki=enwiki,
                 license="CC0",
             )
         )
@@ -316,10 +348,72 @@ def normalize_work_kinds(entries: Iterable[Entry], classes: dict[str, list[str]]
     return out
 
 
+def fetch_character_works(
+    qids: list[str],
+    cache_file: Path,
+    sleep_s: float = 0.4,
+    opener=urllib.request.urlopen,
+) -> dict[str, list[str]]:
+    """Fetch P1441 (present in work) / P1080 (from narrative universe) English labels for characters."""
+    cache_file = Path(cache_file)
+    cached: dict[str, list[str]] = json.loads(cache_file.read_text(encoding="utf-8")) if cache_file.is_file() else {}
+    missing = [q for q in qids if q not in cached]
+    for i in range(0, len(missing), 300):
+        batch = missing[i : i + 300]
+        values = " ".join("wd:" + q for q in batch)
+        query = (
+            "SELECT ?item ?workLabel WHERE { VALUES ?item { %s } "
+            "{ ?item wdt:P1441 ?work . } UNION { ?item wdt:P1080 ?work . } "
+            "?work rdfs:label ?workLabel . FILTER(LANG(?workLabel) = 'en') }"
+        ) % values
+        url = ENDPOINT + "?" + urllib.parse.urlencode({"query": query, "format": "json"})
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+        for attempt in range(MAX_RETRIES):
+            try:
+                with opener(req, timeout=60) as resp:
+                    data = json.load(resp)
+                break
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+                if attempt + 1 == MAX_RETRIES:
+                    raise
+                time.sleep(min(5.0 * (attempt + 1), 30.0))
+        grouped: dict[str, list[str]] = {q: [] for q in batch}
+        for row in data["results"]["bindings"]:
+            item = row["item"]["value"].rsplit("/", 1)[-1]
+            lbl = (row.get("workLabel") or {}).get("value", "").strip()
+            if item in grouped and lbl and lbl not in grouped[item]:
+                grouped[item].append(lbl)
+        for q in batch:
+            cached[q] = grouped[q][:3]
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_file.with_name(cache_file.name + ".tmp")
+        tmp.write_text(json.dumps(cached, sort_keys=True, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(cache_file)
+        time.sleep(sleep_s)
+    return cached
+
+
+def enrich_character_descriptions(entries: Iterable[Entry], works_by_qid: dict[str, list[str]]) -> list[Entry]:
+    """Append franchise/work name when a character description is generic and omits it."""
+    out: list[Entry] = []
+    for e in entries:
+        works = works_by_qid.get(e.qid) or []
+        if e.kind == "character" and works:
+            primary = works[0]
+            desc = e.description.strip()
+            if primary.casefold() not in desc.casefold() and primary.casefold() not in e.name.casefold():
+                new_desc = f"{desc} from {primary}" if desc else f"fictional character from {primary}"
+                e = replace(e, description=new_desc)
+        out.append(e)
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--cache-dir", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--sitelinks-out", type=Path, default=None)
+    ap.add_argument("--enrich-character-works", action="store_true")
     ap.add_argument("--batch-size", type=int, default=50)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--sleep", type=float, default=0.5)
@@ -332,11 +426,14 @@ def main(argv: list[str] | None = None) -> int:
     args.cache_dir.mkdir(parents=True, exist_ok=True)
 
     qid_kind: dict[str, str] = {}
+    qid_links: dict[str, int] = {}
     counts: dict[str, int] = {}
     for selector in selected:
-        qids = fetch_qids(selector, args.cache_dir, args.sleep)
+        qids, links_map = fetch_qids_with_links(selector, args.cache_dir, args.sleep)
         counts[selector["name"]] = len(qids)
         for qid in qids:
+            if links_map.get(qid, 0) > qid_links.get(qid, 0):
+                qid_links[qid] = links_map.get(qid, 0)
             prev = qid_kind.get(qid)
             if prev is None:
                 qid_kind[qid] = selector["kind"]
@@ -370,7 +467,14 @@ def main(argv: list[str] | None = None) -> int:
     fmt_qids = sorted({e.qid for e in merged if e.kind == "format"}, key=lambda q: int(q[1:]))
     classes = fetch_p31_classes(fmt_qids, args.cache_dir / "p31-format-classes.json", args.sleep)
     merged = normalize_work_kinds(merged, classes)
+    if args.enrich_character_works:
+        char_qids = sorted({e.qid for e in merged if e.kind == "character"}, key=lambda q: int(q[1:]))
+        works_map = fetch_character_works(char_qids, args.cache_dir / "character-works.json", args.sleep)
+        merged = enrich_character_descriptions(merged, works_map)
     save_entries(merged, args.out)
+    if args.sitelinks_out is not None:
+        args.sitelinks_out.parent.mkdir(parents=True, exist_ok=True)
+        args.sitelinks_out.write_text(json.dumps(qid_links, sort_keys=True), encoding="utf-8")
     print(json.dumps({"selectors": counts, "qids": len(ordered), "entries": len(merged)}, sort_keys=True))
     return 0
 

@@ -295,3 +295,26 @@ def test_fetch_entity_links_parses_and_caches(tmp_path, monkeypatch):
     again = vp.fetch_entity_links(["Q1", "Q2"], tmp_path, batch_size=10)
     assert again == out
     assert len(calls) == 1
+
+
+def test_license_tier_and_exclude_share_alike_gate():
+    assert vp.license_tier("Public domain") == "pd_cc0"
+    assert vp.license_tier("CC0") == "pd_cc0"
+    assert vp.license_tier("CC BY 4.0") == "cc_by"
+    assert vp.license_tier("CC BY-SA 4.0") == "cc_by_sa"
+    assert vp.license_tier("CC BY-NC 4.0") == "disallowed"
+    assert vp.license_allowed("CC BY-SA 4.0", allow_share_alike=True) is True
+    assert vp.license_allowed("CC BY-SA 4.0", allow_share_alike=False) is False
+    assert vp.license_allowed("CC BY 4.0", allow_share_alike=False) is True
+    assert vp.license_allowed("Public domain", allow_share_alike=False) is True
+
+
+def test_rank_commons_candidates_demotes_graffiti_and_prefers_matching_portrait():
+    cands = [
+        {"title": "File:Grafitti Bloemstraat Utrecht.jpg", "license": "CC BY-SA 4.0", "width": 800, "height": 600},
+        {"title": "File:Inspector Clouseau portrait.jpg", "license": "CC BY 4.0", "width": 600, "height": 800},
+        {"title": "File:Random crowd photo.jpg", "license": "Public domain", "width": 800, "height": 600},
+    ]
+    ranked = vp.rank_commons_candidates(cands, "Inspector Clouseau", "character")
+    assert ranked[0]["title"] == "File:Inspector Clouseau portrait.jpg"
+    assert ranked[-1]["title"] == "File:Grafitti Bloemstraat Utrecht.jpg"

@@ -59,8 +59,12 @@ KIND_BY_CLASS: dict[str, str] = {
     "Q95074": "character",   # fictional character
     "Q15632617": "character",  # fictional human
     "Q15773347": "character",  # film character
+    "Q15773317": "character",  # television character
     "Q15711870": "character",  # animated character
     "Q1569167": "character",   # video game character
+    "Q3658341": "character",   # literary character
+    "Q1114461": "character",   # comics character
+    "Q80447738": "character",  # anime character
     "Q2927074": "format",    # Internet meme
     "Q1030329": "format",    # viral video
     "Q1049294": "format",    # emoji
