@@ -230,8 +230,8 @@ class CaptionEditorOcrWiringTest {
         assertEquals("BACKFILLED CAPTION", autoSelected)
         assertEquals("BACKFILLED CAPTION", state.replaceText)
 
-        // When canvas is already edited, late OCR still backfills but never overwrites user text or auto-selects.
-        var editedState = CaptionDetectionState(replaceText = "MY OWN TEXT")
+        // When canvas is already edited — even with empty replaceText — late OCR must not auto-select or overwrite text.
+        var editedState = CaptionDetectionState(replaceText = "")
         var editedAutoSelect = false
         runCaptionOcrAndUpdate(
             sourceUri = "file://${img.absolutePath}",
@@ -243,8 +243,9 @@ class CaptionEditorOcrWiringTest {
             isCanvasEdited = { true },
             onAutoSelect = { editedAutoSelect = true },
         )
-        assertFalse(editedAutoSelect)
-        assertEquals("MY OWN TEXT", editedState.replaceText)
+        assertFalse("Empty replaceText with isCanvasEdited=true must still suppress auto-select", editedAutoSelect)
+        assertNull(editedState.selectedSlot)
+        assertEquals("", editedState.replaceText)
 
         // Failure must NOT persist empty proof; CancellationException must rethrow.
         val persistedOnFail = AtomicBoolean(false)
@@ -262,6 +263,7 @@ class CaptionEditorOcrWiringTest {
         assertNotNull(failState.errorMessage)
 
         engine.onRecognize = { throw CancellationException("cancelled") }
+        var cancelState = CaptionDetectionState()
         var rethrewCancel = false
         try {
             runCaptionOcrAndUpdate(
@@ -269,17 +271,69 @@ class CaptionEditorOcrWiringTest {
                 engine = engine,
                 isAutoDetect = true,
                 onPersistOcrRegions = { persistedOnFail.set(true) },
-                readState = { CaptionDetectionState() },
-                writeState = {},
+                readState = { cancelState },
+                writeState = { cancelState = it },
             )
         } catch (_: CancellationException) {
             rethrewCancel = true
         }
         assertTrue(rethrewCancel)
+        assertFalse("Cancellation must clear isDetecting so panel cannot stick on Detecting", cancelState.isDetecting)
         assertFalse(persistedOnFail.get())
 
         assertTrue(shouldUseCachedOcrRegions(MediaEditKind.IMAGE))
         assertFalse(shouldUseCachedOcrRegions(MediaEditKind.VIDEO))
+    }
+
+    @Test
+    fun nativeOcrCancelMappingAndCameraRollStage1CallSiteAreWired() = runBlocking {
+        // 1) NativeInferenceEngine.mapNativeOcrFailure maps native cancel + inactive context to CancellationException
+        //    and leaves non-cancel failures untouched.
+        val nativeCancel = RuntimeException("OCR cancelled by user")
+        val mappedCancel = NativeInferenceEngine.mapNativeOcrFailure(nativeCancel, isActive = true)
+        assertTrue(mappedCancel is CancellationException)
+
+        val inactiveErr = IllegalStateException("CRAFT runner aborted")
+        val mappedInactive = NativeInferenceEngine.mapNativeOcrFailure(inactiveErr, isActive = false)
+        assertTrue(mappedInactive is CancellationException)
+
+        val realFailure = IllegalStateException("CRAFT model file missing")
+        val mappedFailure = NativeInferenceEngine.mapNativeOcrFailure(realFailure, isActive = true)
+        assertEquals(realFailure, mappedFailure)
+
+        // 2) Stage-1 camera-roll gate acceptance persists exact recognized OCR boxes via evaluateAndApplyStage1GateItem.
+        val gateImg = writeTinyJpeg("camera_roll_stage1_meme.jpg")
+        val expectedRegions = listOf(TextRegion("POV: ME WHEN BRO LMAO", 0.96f, 0.08f, 0.04f, 0.84f, 0.09f))
+        engine.onRecognize = { expectedRegions }
+        val gateAsset = CameraRollAsset(
+            sourceKey = "stage1:meme:1",
+            uri = "file://${gateImg.absolutePath}",
+            name = "camera_roll_stage1_meme.jpg",
+            kind = "image",
+            modifiedAt = 9_000L,
+            width = 768,
+            height = 768,
+            durationMs = 0L,
+            isScreenshotHint = false,
+        )
+        val candidate = IndexCoordinator.Stage1GateCandidate(
+            asset = gateAsset,
+            uprightFile = gateImg,
+            imageVec = FloatArray(512).apply { this[0] = 1f },
+            sceneVecs = emptyList(),
+            panelCount = 2,
+            hasGutter = true,
+        )
+        val coordinator = IndexCoordinator(context, store, files, engine, knowledge, cloud)
+        val promotedId = coordinator.evaluateAndApplyStage1GateItem(
+            item = candidate,
+            openVocab = null,
+            curatedAnchors = emptyList(),
+            curatedLabels = emptyList(),
+            rejectedUserVectors = emptyList(),
+        )
+        assertNotNull("Stage-1 meme with panel gutter + lexical cues must be ACCEPTED", promotedId)
+        assertEquals(expectedRegions, store.ocrRegions(promotedId!!))
     }
 
     private class WiringFakeEngine : InferenceEngine {

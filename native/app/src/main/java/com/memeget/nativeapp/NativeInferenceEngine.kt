@@ -216,15 +216,14 @@ internal class NativeInferenceEngine(
                     }
                 }
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (failure: RuntimeException) {
             // cancel() makes the native OCR call fail as an ordinary exception; report that as cancellation.
-            currentCoroutineContext().ensureActive()
-            if (failure.message?.contains("cancelled", ignoreCase = true) == true) {
-                throw CancellationException(failure.message, failure)
-            }
-            throw failure
+            throw mapNativeOcrFailure(failure, currentCoroutineContext().isActive)
         }
     }
+
 
     override suspend fun describe(uri: String, grounding: String): String = withContext(Dispatchers.Default) {
         currentCoroutineContext().ensureActive()
@@ -595,10 +594,17 @@ internal class NativeInferenceEngine(
         return ratio >= 1.85f
     }
 
-    private companion object {
+    internal companion object {
         /** MiniCPM-V's 448x448 slice area: larger images would add a full encoder pass per extra slice. */
-        const val DESCRIBE_MAX_PIXELS = 448 * 448
+        private const val DESCRIBE_MAX_PIXELS = 448 * 448
         /** Two slices for tall un-OCRed tweet/greentext strips so 3-px text doesn't mush into unreadability. */
-        const val DESCRIBE_TALL_STRIP_MAX_PIXELS = 448 * 896
+        private const val DESCRIBE_TALL_STRIP_MAX_PIXELS = 448 * 896
+
+        internal fun mapNativeOcrFailure(failure: RuntimeException, isActive: Boolean): Throwable {
+            if (!isActive || failure.message?.contains("cancelled", ignoreCase = true) == true) {
+                return CancellationException(failure.message ?: "OCR cancelled", failure)
+            }
+            return failure
+        }
     }
 }

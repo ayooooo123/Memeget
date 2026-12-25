@@ -1019,7 +1019,10 @@ internal suspend fun runCaptionOcrAndUpdate(
             )
         }
     }.onFailure { err ->
-        if (err is CancellationException) throw err
+        if (err is CancellationException) {
+            writeState(readState().copy(isDetecting = false))
+            throw err
+        }
         writeState(
             CaptionDetectionController.applyDetectionFailure(
                 readState(),

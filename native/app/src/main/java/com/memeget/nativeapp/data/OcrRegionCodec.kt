@@ -14,8 +14,6 @@ import org.json.JSONObject
  * - SQL `"[...]"` -> non-empty list: OCR finished cleanly and persisted exact upright `[0..1]` boxes.
  */
 internal object OcrRegionCodec {
-    private val REQUIRED_KEYS = listOf("t", "x", "y", "w", "h")
-
     fun serialize(regions: List<TextRegion>): String {
         val arr = JSONArray()
         for (region in regions) {
@@ -42,20 +40,23 @@ internal object OcrRegionCodec {
             val result = ArrayList<TextRegion>(arr.length())
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: return@runCatching null
-                if (REQUIRED_KEYS.any { !obj.has(it) || obj.isNull(it) }) {
-                    return@runCatching null
+                val text = obj.opt("t") as? String ?: return@runCatching null
+                val x = (obj.opt("x") as? Number)?.toFloat() ?: return@runCatching null
+                val y = (obj.opt("y") as? Number)?.toFloat() ?: return@runCatching null
+                val w = (obj.opt("w") as? Number)?.toFloat() ?: return@runCatching null
+                val h = (obj.opt("h") as? Number)?.toFloat() ?: return@runCatching null
+                val confidence = if (obj.has("c")) {
+                    (obj.opt("c") as? Number)?.toFloat() ?: return@runCatching null
+                } else {
+                    1.0f
                 }
-                if (obj.has("c") && obj.isNull("c")) {
-                    return@runCatching null
-                }
-                val confidence = if (obj.has("c")) obj.getDouble("c").toFloat() else 1.0f
                 val region = TextRegion(
-                    text = obj.getString("t"),
+                    text = text,
                     confidence = confidence,
-                    x = obj.getDouble("x").toFloat(),
-                    y = obj.getDouble("y").toFloat(),
-                    width = obj.getDouble("w").toFloat(),
-                    height = obj.getDouble("h").toFloat(),
+                    x = x,
+                    y = y,
+                    width = w,
+                    height = h,
                 )
                 if (!isValidRegion(region)) return@runCatching null
                 result += region

@@ -270,6 +270,18 @@ class OcrRegionsCacheAndTimingTest {
         assertNull(
             OcrRegionCodec.deserialize("""[{"t":"ok","c":null,"x":0.1,"y":0.1,"w":0.2,"h":0.1}]"""),
         )
+        assertNull(
+            OcrRegionCodec.deserialize("""[{"t":5,"c":0.9,"x":0.1,"y":0.1,"w":0.2,"h":0.1}]"""),
+        )
+        assertNull(
+            OcrRegionCodec.deserialize("""[{"t":"ok","c":"0.9","x":0.1,"y":0.1,"w":0.2,"h":0.1}]"""),
+        )
+        assertNull(
+            OcrRegionCodec.deserialize("""[{"t":"ok","c":0.9,"x":"0.1","y":0.1,"w":0.2,"h":0.1}]"""),
+        )
+        assertNull(
+            OcrRegionCodec.deserialize("""[{"t":"ok","c":0.9,"x":true,"y":0.1,"w":0.2,"h":0.1}]"""),
+        )
     }
 
     @Test
