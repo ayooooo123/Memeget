@@ -325,15 +325,16 @@ class CaptionEditorOcrWiringTest {
             hasGutter = true,
         )
         val coordinator = IndexCoordinator(context, store, files, engine, knowledge, cloud)
-        val promotedId = coordinator.evaluateAndApplyStage1GateItem(
-            item = candidate,
-            openVocab = null,
-            curatedAnchors = emptyList(),
-            curatedLabels = emptyList(),
-            rejectedUserVectors = emptyList(),
-        )
-        assertNotNull("Stage-1 meme with panel gutter + lexical cues must be ACCEPTED", promotedId)
-        assertEquals(expectedRegions, store.ocrRegions(promotedId!!))
+        val promotedId = requireNotNull(
+            coordinator.evaluateAndApplyStage1GateItem(
+                item = candidate,
+                openVocab = null,
+                curatedAnchors = emptyList(),
+                curatedLabels = emptyList(),
+                rejectedUserVectors = emptyList(),
+            )
+        ) { "Stage-1 meme with panel gutter + lexical cues must be ACCEPTED" }
+        assertEquals(expectedRegions, store.ocrRegions(promotedId))
     }
 
     private class WiringFakeEngine : InferenceEngine {

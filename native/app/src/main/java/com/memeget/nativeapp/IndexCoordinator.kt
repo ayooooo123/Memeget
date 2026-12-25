@@ -27,8 +27,10 @@ import com.memeget.nativeapp.inference.ModelRegistry
 import com.memeget.nativeapp.storage.FrameLikeness
 import com.memeget.nativeapp.storage.MediaIoUtils
 import com.memeget.nativeapp.storage.Mp4Repair
+import com.memeget.nativeapp.knowledge.CuratedLabelDef
 import com.memeget.nativeapp.knowledge.MemeGateEvaluator
 import com.memeget.nativeapp.knowledge.MemeGateVerdict
+import com.memeget.nativeapp.knowledge.NegativeAnchorDef
 import com.memeget.nativeapp.knowledge.OpenVocabConcepts
 import com.memeget.nativeapp.storage.CameraRollAsset
 import com.memeget.nativeapp.storage.CameraRollScanner
