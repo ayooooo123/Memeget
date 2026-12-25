@@ -12,14 +12,27 @@ internal object FuzzySearch {
     }
 
     fun boundedEditDistance(a: String, b: String, maxDist: Int): Int {
+        val lb = b.length
+        if (abs(a.length - lb) > maxDist) return maxDist + 1
+        return boundedEditDistance(a, b, maxDist, IntArray(lb + 1), IntArray(lb + 1))
+    }
+
+    internal fun boundedEditDistance(
+        a: String,
+        b: String,
+        maxDist: Int,
+        rowBufA: IntArray,
+        rowBufB: IntArray,
+    ): Int {
         val la = a.length
         val lb = b.length
         if (abs(la - lb) > maxDist) return maxDist + 1
         if (la == 0) return if (lb <= maxDist) lb else maxDist + 1
         if (lb == 0) return if (la <= maxDist) la else maxDist + 1
 
-        var prev = IntArray(lb + 1) { it }
-        var curr = IntArray(lb + 1)
+        var prev = rowBufA
+        var curr = rowBufB
+        for (j in 0..lb) prev[j] = j
 
         for (i in 1..la) {
             curr[0] = i
@@ -62,9 +75,12 @@ internal class SearchVocab private constructor(private val freq: Map<String, Int
         if (budget == 0) return emptyList()
         data class Hit(val term: String, val dist: Int, val freq: Int)
         val hits = ArrayList<Hit>()
-        for (len in term.length - budget..term.length + budget) {
+        val maxCandLen = term.length + budget
+        val rowA = IntArray(maxCandLen + 1)
+        val rowB = IntArray(maxCandLen + 1)
+        for (len in term.length - budget..maxCandLen) {
             for (candidate in byLength[len] ?: continue) {
-                val d = FuzzySearch.boundedEditDistance(term, candidate, budget)
+                val d = FuzzySearch.boundedEditDistance(term, candidate, budget, rowA, rowB)
                 if (d <= budget) hits += Hit(candidate, d, freq[candidate] ?: 0)
             }
         }

@@ -373,6 +373,36 @@ internal object SearchRanking {
         }
     }
 
+    fun computeCandidateCslsHubnessBatch(
+        imagesFlat: FloatArray,
+        count: Int,
+        queryBankFlat: FloatArray,
+        bankCount: Int,
+        topK: Int = 10,
+    ): FloatArray {
+        val out = FloatArray(count.coerceAtLeast(0))
+        if (count <= 0 || bankCount <= 0) return out
+        if (imagesFlat.size < count * 512 || queryBankFlat.size < bankCount * 512) return out
+        if (nativeQuantizedBatchAvailable) {
+            try {
+                if (com.memeget.nativeapp.inference.NativeBridge.nativeComputeCslsHubnessBatch(
+                        imagesFlat, count, queryBankFlat, bankCount, topK, out
+                    )
+                ) {
+                    return out
+                }
+            } catch (_: LinkageError) {
+                nativeQuantizedBatchAvailable = false
+            }
+        }
+        val row = FloatArray(512)
+        for (i in 0 until count) {
+            System.arraycopy(imagesFlat, i * 512, row, 0, 512)
+            out[i] = computeCandidateCslsHubness(row, queryBankFlat, bankCount, topK)
+        }
+        return out
+    }
+
     fun computeCandidateCslsHubness(imageVec: FloatArray, queryBankFlat: FloatArray, bankCount: Int, topK: Int = 10): Float {
         if (imageVec.size < 512 || bankCount <= 0 || queryBankFlat.size < bankCount * 512) return 0f
         if (nativeQuantizedBatchAvailable) {

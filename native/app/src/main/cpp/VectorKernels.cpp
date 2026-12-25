@@ -459,4 +459,64 @@ Java_com_memeget_nativeapp_inference_NativeBridge_nativeBatchDenseScoresQuantize
     return count;
 }
 
+JNIEXPORT jboolean JNICALL
+Java_com_memeget_nativeapp_inference_NativeBridge_nativeComputeCslsHubnessBatch(
+    JNIEnv* env,
+    jobject /* this */,
+    jfloatArray imagesFlat,
+    jint count,
+    jfloatArray queryBankFlat,
+    jint bankCount,
+    jint topK,
+    jfloatArray outHubness) {
+    if (count <= 0 || bankCount <= 0 || imagesFlat == nullptr || queryBankFlat == nullptr || outHubness == nullptr) {
+        return JNI_FALSE;
+    }
+    const jsize needImages = count * 512;
+    const jsize needBank = bankCount * 512;
+    if (env->GetArrayLength(imagesFlat) < needImages ||
+        env->GetArrayLength(queryBankFlat) < needBank ||
+        env->GetArrayLength(outHubness) < count) {
+        return JNI_FALSE;
+    }
+    std::vector<float> bank(static_cast<size_t>(needBank));
+    env->GetFloatArrayRegion(queryBankFlat, 0, needBank, bank.data());
+    std::vector<float> out(static_cast<size_t>(count), 0.0f);
+    auto* imgs = static_cast<const float*>(env->GetPrimitiveArrayCritical(imagesFlat, nullptr));
+    if (imgs == nullptr) return JNI_FALSE;
+    memeget::core::computeCandidateCslsHubnessBatch(
+        imgs, count, bank.data(), bankCount, 512, topK, out.data());
+    env->ReleasePrimitiveArrayCritical(imagesFlat, const_cast<float*>(imgs), JNI_ABORT);
+    env->SetFloatArrayRegion(outHubness, 0, count, out.data());
+    return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_memeget_nativeapp_inference_NativeBridge_nativeDecodeFp16Be(
+    JNIEnv* env,
+    jobject /* this */,
+    jbyteArray srcBytes,
+    jfloatArray dstFloats,
+    jint dstOffset,
+    jint count) {
+    if (count <= 0 || dstOffset < 0 || srcBytes == nullptr || dstFloats == nullptr) {
+        return JNI_FALSE;
+    }
+    if (env->GetArrayLength(srcBytes) < count * 2 ||
+        env->GetArrayLength(dstFloats) < dstOffset + count) {
+        return JNI_FALSE;
+    }
+    auto* src = static_cast<const uint8_t*>(env->GetPrimitiveArrayCritical(srcBytes, nullptr));
+    if (src == nullptr) return JNI_FALSE;
+    auto* dst = static_cast<float*>(env->GetPrimitiveArrayCritical(dstFloats, nullptr));
+    if (dst == nullptr) {
+        env->ReleasePrimitiveArrayCritical(srcBytes, const_cast<uint8_t*>(src), JNI_ABORT);
+        return JNI_FALSE;
+    }
+    memeget::core::decodeFp16BeToFp32(src, dst + dstOffset, count);
+    env->ReleasePrimitiveArrayCritical(dstFloats, dst, 0);
+    env->ReleasePrimitiveArrayCritical(srcBytes, const_cast<uint8_t*>(src), JNI_ABORT);
+    return JNI_TRUE;
+}
+
 }  // extern "C"

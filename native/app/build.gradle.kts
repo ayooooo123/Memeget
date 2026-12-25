@@ -106,13 +106,19 @@ tasks.named("preBuild") { dependsOn(syncReusableMedia, syncReusableFonts) }
 // The OpenCV-free native code (logo removal's source choices and read checks) built for this machine and run.
 val nativeHostTest by tasks.registering(Exec::class) {
     val source = file("src/test/cpp/NativeHostTest.cpp")
+    val coreSearch = file("../core/ResidentSearchCore.cpp")
     val binary = layout.buildDirectory.file("nativeHostTest/native_host_test").get().asFile
-    inputs.files(source, fileTree("src/main/cpp") { include("CompletionSource.hpp", "MatchPath.hpp", "SampleFootprint.hpp", "OcrFailClosedPolicy.hpp") })
+    inputs.files(
+        source,
+        coreSearch,
+        file("../core/ResidentSearchCore.hpp"),
+        fileTree("src/main/cpp") { include("CompletionSource.hpp", "MatchPath.hpp", "SampleFootprint.hpp", "OcrFailClosedPolicy.hpp") },
+    )
     outputs.file(binary)
     doFirst { binary.parentFile.mkdirs() }
     commandLine(
         "sh", "-c",
-        "c++ -std=c++17 -O1 -Wall -I'${file("src/main/cpp")}' '$source' -o '$binary' && '$binary'"
+        "c++ -std=c++17 -O1 -Wall -I'${file("src/main/cpp")}' -I'${file("../core")}' '$source' '$coreSearch' -o '$binary' && '$binary'"
     )
 }
 tasks.matching { it.name.matches(Regex("test.*UnitTest")) }.configureEach { dependsOn(nativeHostTest) }

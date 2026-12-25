@@ -2,12 +2,14 @@
 #include "CompletionSource.hpp"
 #include "MatchPath.hpp"
 #include "OcrFailClosedPolicy.hpp"
+#include "ResidentSearchCore.hpp"
 #include "SampleFootprint.hpp"
 
 #include <string>
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -177,6 +179,85 @@ void ocrFailClosedPolicyGuardsErrorsWithoutAbortingPartialSuccess() {
     expect(threwAllFailed, "all attempted CRNN boxes failing must throw");
 }
 
+float referenceHalfToFloat(uint32_t hbits) {
+    uint32_t mant = hbits & 0x03ffu;
+    uint32_t exp = hbits & 0x7c00u;
+    if (exp == 0x7c00u) {
+        exp = 0x3fc00u;
+    } else if (exp != 0u) {
+        exp += 0x1c000u;
+        if (mant == 0u && exp > 0x1c400u) {
+            const uint32_t bits = ((hbits & 0x8000u) << 16) | (exp << 13);
+            float f = 0.0f;
+            std::memcpy(&f, &bits, sizeof(float));
+            return f;
+        }
+    } else if (mant != 0u) {
+        exp = 0x1c400u;
+        do {
+            mant <<= 1;
+            exp -= 0x400u;
+        } while ((mant & 0x400u) == 0u);
+        mant &= 0x3ffu;
+    }
+    const uint32_t bits = ((hbits & 0x8000u) << 16) | ((exp | mant) << 13);
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(float));
+    return f;
+}
+
+void fp16BeDecodeMatchesEvery16BitPattern() {
+    constexpr int kTotal = 65536;
+    std::vector<uint8_t> src(kTotal * 2);
+    for (int h = 0; h < kTotal; ++h) {
+        src[h * 2] = static_cast<uint8_t>((h >> 8) & 0xff);
+        src[h * 2 + 1] = static_cast<uint8_t>(h & 0xff);
+    }
+    std::vector<float> dst(kTotal, 0.0f);
+    memeget::core::decodeFp16BeToFp32(src.data(), dst.data(), kTotal);
+    bool allExact = true;
+    for (int h = 0; h < kTotal; ++h) {
+        const float expected = referenceHalfToFloat(static_cast<uint32_t>(h));
+        uint32_t gotBits = 0, expBits = 0;
+        std::memcpy(&gotBits, &dst[h], sizeof(float));
+        std::memcpy(&expBits, &expected, sizeof(float));
+        if (gotBits != expBits) {
+            allExact = false;
+            break;
+        }
+    }
+    expect(allExact, "decodeFp16BeToFp32 matches reference bit-for-bit across all 65,536 fp16 values");
+}
+
+void cslsHubnessBatchMatchesScalar() {
+    constexpr int kDim = 512;
+    constexpr int kBank = 32;
+    constexpr int kCount = 12;
+    std::vector<float> bank(kBank * kDim);
+    for (int i = 0; i < kBank * kDim; ++i) {
+        bank[i] = std::sin(static_cast<float>(i) * 0.017f) * 0.05f;
+    }
+    std::vector<float> imgs(kCount * kDim);
+    for (int i = 0; i < kCount * kDim; ++i) {
+        imgs[i] = std::cos(static_cast<float>(i) * 0.013f) * 0.05f;
+    }
+    std::vector<float> batch(kCount, -999.0f);
+    memeget::core::computeCandidateCslsHubnessBatch(imgs.data(), kCount, bank.data(), kBank, kDim, 10, batch.data());
+    bool allExact = true;
+    for (int i = 0; i < kCount; ++i) {
+        const float scalar = memeget::core::computeCandidateCslsHubness(
+            imgs.data() + i * kDim, bank.data(), kBank, kDim, 10);
+        uint32_t bBits = 0, sBits = 0;
+        std::memcpy(&bBits, &batch[i], sizeof(float));
+        std::memcpy(&sBits, &scalar, sizeof(float));
+        if (bBits != sBits) {
+            allExact = false;
+            break;
+        }
+    }
+    expect(allExact, "computeCandidateCslsHubnessBatch matches scalar bit-for-bit");
+}
+
 } // namespace
 
 int main() {
@@ -187,6 +268,8 @@ int main() {
     cameraPassKeepsWholeFrameMatches();
     repeatsAreToldByColour();
     ocrFailClosedPolicyGuardsErrorsWithoutAbortingPartialSuccess();
+    fp16BeDecodeMatchesEvery16BitPattern();
+    cslsHubnessBatchMatchesScalar();
     if (failures == 0) std::printf("native host tests passed\n");
     return failures == 0 ? 0 : 1;
 }

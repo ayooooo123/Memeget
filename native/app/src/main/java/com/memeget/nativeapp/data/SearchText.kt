@@ -157,6 +157,12 @@ internal object SearchText {
         return paddedHaystack.contains(paddedQuery)
     }
 
+    fun padPhraseDoc(phraseDoc: String): String =
+        if (phraseDoc.isEmpty()) "" else " $phraseDoc "
+
+    fun containsPaddedPhrase(paddedHaystack: String, paddedQuery: String): Boolean =
+        paddedQuery.length > 2 && paddedHaystack.contains(paddedQuery)
+
     fun wordTokenSet(text: String): Set<String> {
         if (text.isBlank()) return emptySet()
         val lower = text.lowercase()

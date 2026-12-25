@@ -472,7 +472,11 @@ internal class OpenVocabConcepts private constructor(
                 val list = ArrayList<Entry>(count)
                 val hybridFlat = FloatArray(count * DIM)
                 val stockFlat = FloatArray(count * DIM)
-                val vecBuf = ByteArray(DIM * 2)
+                val chunkEntries = 256
+                val hybridRaw = ByteArray(chunkEntries * DIM * 2)
+                val stockRaw = ByteArray(chunkEntries * DIM * 2)
+                var chunkStart = 0
+                var inChunk = 0
                 for (i in 0 until count) {
                     val lblLen = input.readUnsignedShort()
                     val catLen = input.readUnsignedShort()
@@ -481,10 +485,9 @@ internal class OpenVocabConcepts private constructor(
                     val std = input.readFloat()
                     val lblBytes = ByteArray(lblLen).also { input.readFully(it) }
                     val catBytes = ByteArray(catLen).also { input.readFully(it) }
-                    input.readFully(vecBuf)
-                    decodeFp16Into(vecBuf, hybridFlat, i * DIM)
-                    input.readFully(vecBuf)
-                    decodeFp16Into(vecBuf, stockFlat, i * DIM)
+                    val rawOff = inChunk * DIM * 2
+                    input.readFully(hybridRaw, rawOff, DIM * 2)
+                    input.readFully(stockRaw, rawOff, DIM * 2)
                     list += Entry(
                         label = String(lblBytes, Charsets.UTF_8),
                         category = String(catBytes, Charsets.UTF_8),
@@ -495,15 +498,17 @@ internal class OpenVocabConcepts private constructor(
                         stockFlat = stockFlat,
                         row = i,
                     )
+                    inChunk++
+                    if (inChunk == chunkEntries || i == count - 1) {
+                        val floatsInChunk = inChunk * DIM
+                        val dstOffset = chunkStart * DIM
+                        decodeFp16Be(hybridRaw, hybridFlat, dstOffset, floatsInChunk)
+                        decodeFp16Be(stockRaw, stockFlat, dstOffset, floatsInChunk)
+                        chunkStart = i + 1
+                        inChunk = 0
+                    }
                 }
                 return OpenVocabConcepts(list, hybridFlat, stockFlat)
-            }
-        }
-
-        private fun decodeFp16Into(bytes: ByteArray, out: FloatArray, offset: Int) {
-            val bb = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
-            for (i in 0 until DIM) {
-                out[offset + i] = halfToFloat(bb.short.toInt() and 0xFFFF)
             }
         }
 
@@ -525,6 +530,21 @@ internal class OpenVocabConcepts private constructor(
                 out[r] = s
             }
         }
+
+    private fun decodeFp16Be(srcBytes: ByteArray, dstFloats: FloatArray, dstOffset: Int, count: Int) {
+        if (nativeMatVecAvailable) {
+            try {
+                if (NativeBridge.nativeDecodeFp16Be(srcBytes, dstFloats, dstOffset, count)) return
+            } catch (_: LinkageError) {
+                nativeMatVecAvailable = false
+            }
+        }
+        for (k in 0 until count) {
+            val hi = srcBytes[k * 2].toInt() and 0xFF
+            val lo = srcBytes[k * 2 + 1].toInt() and 0xFF
+            dstFloats[dstOffset + k] = halfToFloat((hi shl 8) or lo)
+        }
+    }
 
         private fun halfToFloat(hbits: Int): Float {
             var mant = hbits and 0x03ff

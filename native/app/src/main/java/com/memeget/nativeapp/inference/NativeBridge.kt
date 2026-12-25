@@ -171,6 +171,22 @@ internal object NativeBridge {
         topK: Int,
     ): Float
 
+    external fun nativeComputeCslsHubnessBatch(
+        imagesFlat: FloatArray,
+        count: Int,
+        queryBankFlat: FloatArray,
+        bankCount: Int,
+        topK: Int,
+        outHubness: FloatArray,
+    ): Boolean
+
+    external fun nativeDecodeFp16Be(
+        srcBytes: ByteArray,
+        dstFloats: FloatArray,
+        dstOffset: Int,
+        count: Int,
+    ): Boolean
+
     /** [out] row r = dot(row r of the row-major [rows]×[dim] [matrix], [vec]); false on bad sizes. */
     external fun nativeMatVec(matrix: FloatArray, rows: Int, dim: Int, vec: FloatArray, out: FloatArray): Boolean
 

@@ -31,6 +31,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -43,8 +44,10 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.memeget.nativeapp.editor.LocalRemixOpenStartedAtMs
 import com.memeget.nativeapp.editor.RemixStudio
 
@@ -125,7 +128,11 @@ internal fun MemegetApp(
     // Resume pending indexing after an activity cycle. The session belongs to the coordinator, so a configuration
     // change or closing the app's screen stops neither it nor a model download it started.
     LaunchedEffect(Unit) {
-        runCatching { knowledge.loadPersistedVerifierHead() }
+        withFrameNanos { }
+        withContext(Dispatchers.IO) {
+            runCatching { knowledge.loadPersistedVerifierHead() }
+            runCatching { store.warmSearchIndex() }
+        }
         coordinator.resumePending()
     }
 

@@ -32,6 +32,19 @@ float computeCandidateCslsHubness(
     int dim = kDefaultEmbedDim,
     int topK = 10);
 
+// Batch variant of computeCandidateCslsHubness across count contiguous dim-wide image vectors.
+void computeCandidateCslsHubnessBatch(
+    const float* imagesFp32,
+    int count,
+    const float* queryBankFlat,
+    int bankCount,
+    int dim,
+    int topK,
+    float* outHubness);
+
+// Exact IEEE-754 big-endian fp16 -> fp32 decoder matching OpenVocabConcepts.halfToFloat bit-for-bit.
+void decodeFp16BeToFp32(const uint8_t* srcBe, float* dst, int count);
+
 // Sweeps up to 30,000+ quantized resident memes in <1.5 ms on ARM64 NEON, fusing:
 //   1. Global image cosine (with optional RaBitQ popcount pre-screen above 8,192 rows)
 //   2. Multi-panel / MINER sub-crop MaxSim (0.25 * global + 0.75 * bestPanel)
