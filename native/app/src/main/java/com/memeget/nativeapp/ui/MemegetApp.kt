@@ -72,6 +72,7 @@ internal fun MemegetApp(
     // The search or quoted line the viewer was opened for.
     var viewerSearchText by remember { mutableStateOf("") }
     var activeRemixMeme by remember { mutableStateOf<Meme?>(null) }
+    var activeRemixInitialTool by remember { mutableStateOf<String?>(null) }
     // Set by a tag tap in the viewer/Settings or by highlighting/sharing a social post from another app.
     var tagSearchRequest by remember { mutableStateOf<String?>(null) }
     var deletedMemeIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
@@ -195,6 +196,12 @@ internal fun MemegetApp(
                 onClose = { activeViewerMeme = null },
                 onRemix = { m ->
                     activeViewerMeme = null
+                    activeRemixInitialTool = null
+                    activeRemixMeme = m
+                },
+                onEditCaption = { m ->
+                    activeViewerMeme = null
+                    activeRemixInitialTool = "replace-text"
                     activeRemixMeme = m
                 },
                 onSearchTag = { tag ->
@@ -230,9 +237,14 @@ internal fun MemegetApp(
                     meme = meme,
                     engine = engine,
                     files = files,
-                    onClose = { activeRemixMeme = null },
+                    initialTool = activeRemixInitialTool,
+                    onClose = {
+                        activeRemixMeme = null
+                        activeRemixInitialTool = null
+                    },
                     onSaved = { newMemeId ->
                         activeRemixMeme = null
+                        activeRemixInitialTool = null
                         scope.launch {
                             snackbarHostState.showSnackbar("Remix saved to library")
                             val savedMeme = store.meme(newMemeId)

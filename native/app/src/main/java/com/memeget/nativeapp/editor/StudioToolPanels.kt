@@ -71,6 +71,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.memeget.nativeapp.InferenceEngine
 import com.memeget.nativeapp.TextRegion
+import expo.modules.memegetbg.MemeTextDetector
+import expo.modules.memegetbg.NormalizedImageRect
 import expo.modules.memegetbg.SubjectCutoutResult
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -711,6 +713,46 @@ internal fun DrawToolPanel(
     }
 }
 
+private data class SampledSlotStyle(
+    val coverColor: String,
+    val inferredStyle: ProjectCore.InferredTextStyle,
+    val preferCleanRemove: Boolean,
+)
+
+private suspend fun sampleCaptionSlotStyle(
+    context: Context,
+    sourceUri: String,
+    slot: CaptionSlotGrouper.CaptionSlot,
+): SampledSlotStyle = withContext(Dispatchers.IO) {
+    val imgRect = NormalizedImageRect(
+        x = slot.rect.x.toDouble(),
+        y = slot.rect.y.toDouble(),
+        width = slot.rect.width.toDouble(),
+        height = slot.rect.height.toDouble(),
+    )
+    val borderHex = runCatching {
+        MemeTextDetector.sampleBorderColor(context, sourceUri, imgRect).hex
+    }.getOrDefault("#000000")
+    val gridHex = runCatching {
+        CaptionSlotGrouper.normalizeSampledHexColors(
+            MemeTextDetector.samplePixelGrid(context, sourceUri, imgRect, pixelSize = 18).colors
+        )
+    }.getOrDefault(emptyList())
+    val combined = if (gridHex.size >= 4) gridHex else listOf(borderHex, "#FFFFFF", "#000000", borderHex)
+    val uniformBar = CaptionSlotGrouper.isUniformSolidBackground(gridHex)
+    val inferred = ProjectCore.inferOriginalTextStyle(
+        sampledColors = combined,
+        originalText = slot.text,
+        regionHeight = slot.rect.height,
+        lineCount = max(1, slot.lineCount),
+    )
+    SampledSlotStyle(
+        coverColor = if (uniformBar) borderHex else inferred.backgroundColor,
+        inferredStyle = inferred,
+        preferCleanRemove = !uniformBar,
+    )
+}
+
 @Composable
 internal fun TextReplaceToolPanel(
     sourceUri: String,
@@ -718,22 +760,64 @@ internal fun TextReplaceToolPanel(
     base: BaseTransform = BaseTransform(),
     manualMode: Boolean,
     manualRegion: NormalizedRect,
+    autoDetectOnEntry: Boolean = false,
+    isReplacing: Boolean = false,
     onToggleManualMode: (Boolean) -> Unit,
     onUpdateManualRegion: (NormalizedRect) -> Unit,
     onApplyCover: (NormalizedRect, String) -> Unit,
     onApplyPixelate: (NormalizedRect, Int) -> Unit,
-    onApplyReplace: (NormalizedRect, String, String, ProjectCore.InferredTextStyle?) -> Unit,
+    onApplyReplace: (NormalizedRect, String, String, ProjectCore.InferredTextStyle?, Boolean) -> Unit,
+    onAddBlankCaption: ((NormalizedRect, String) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var isDetecting by remember { mutableStateOf(false) }
-    var detectedRegions by remember { mutableStateOf<List<TextRegion>>(emptyList()) }
-    var selectedRegion by remember { mutableStateOf<TextRegion?>(null) }
+    var hasDetected by remember { mutableStateOf(false) }
+    var detectedSlots by remember { mutableStateOf<List<CaptionSlotGrouper.CaptionSlot>>(emptyList()) }
+    var selectedSlot by remember { mutableStateOf<CaptionSlotGrouper.CaptionSlot?>(null) }
     var replaceText by remember { mutableStateOf("") }
     var pixelSize by remember { mutableFloatStateOf(16f) }
     var coverColor by remember { mutableStateOf("#000000") }
+    var cleanRemove by remember { mutableStateOf(true) }
     var inferredStyle by remember { mutableStateOf<ProjectCore.InferredTextStyle?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    fun selectSlot(slot: CaptionSlotGrouper.CaptionSlot) {
+        selectedSlot = slot
+        replaceText = slot.text
+        scope.launch {
+            val sampled = sampleCaptionSlotStyle(context, sourceUri, slot)
+            coverColor = sampled.coverColor
+            inferredStyle = sampled.inferredStyle
+            cleanRemove = sampled.preferCleanRemove
+        }
+    }
+
+    fun runDetect() {
+        if (isDetecting) return
+        scope.launch {
+            isDetecting = true
+            errorMessage = null
+            val recognized = runCatching { engine.recognize(sourceUri) }
+            recognized.onSuccess { regions ->
+                val slots = CaptionSlotGrouper.group(regions)
+                detectedSlots = slots
+                hasDetected = true
+                slots.firstOrNull()?.let(::selectSlot)
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                errorMessage = err.message ?: "Failed to recognize text"
+            }
+            isDetecting = false
+        }
+    }
+
+    LaunchedEffect(sourceUri, autoDetectOnEntry) {
+        if (autoDetectOnEntry && !hasDetected) {
+            runDetect()
+        }
+    }
 
     Column(
         modifier = modifier
@@ -741,61 +825,17 @@ internal fun TextReplaceToolPanel(
             .verticalScroll(rememberScrollState())
             .padding(16.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Button(
-                onClick = {
-                    scope.launch {
-                        isDetecting = true
-                        errorMessage = null
-                        try {
-                            val regions = engine.recognize(sourceUri)
-                            detectedRegions = regions
-                            if (regions.isNotEmpty()) {
-                                selectedRegion = regions.first()
-                                if (replaceText.isBlank()) {
-                                    replaceText = regions.first().text
-                                }
-                            }
-                        } catch (ce: CancellationException) {
-                            throw ce
-                        } catch (e: Exception) {
-                            errorMessage = e.message ?: "Failed to recognize text"
-                        } finally {
-                            isDetecting = false
-                        }
-                    }
-                },
-                modifier = Modifier.weight(1f),
-                enabled = !isDetecting,
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD8FF4A))
-            ) {
-                if (isDetecting) {
-                    CircularProgressIndicator(color = Color.Black, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Detecting...", color = Color.Black)
-                } else {
-                    Text("Auto Detect Text", color = Color.Black, fontWeight = FontWeight.Bold)
-                }
-            }
+        CaptionDetectHeaderRow(
+            isDetecting = isDetecting,
+            manualMode = manualMode,
+            onDetect = ::runDetect,
+            onToggleManualMode = { onToggleManualMode(!manualMode) },
+        )
 
-            OutlinedButton(
-                onClick = { onToggleManualMode(!manualMode) },
-                colors = ButtonDefaults.outlinedButtonColors(
-                    containerColor = if (manualMode) Color(0xFF21262D) else Color.Transparent,
-                    contentColor = if (manualMode) Color(0xFFD8FF4A) else Color.White
-                )
-            ) {
-                Text(if (manualMode) "Manual Box ON" else "Manual Box")
-            }
-        }
-
-        if (errorMessage != null) {
+        errorMessage?.let { msg ->
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = errorMessage!!,
+                text = msg,
                 color = Color(0xFFFF5252),
                 fontSize = 12.sp,
                 textAlign = TextAlign.Center,
@@ -803,135 +843,306 @@ internal fun TextReplaceToolPanel(
             )
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(10.dp))
 
-        // Detected Text Regions List
-        if (detectedRegions.isNotEmpty() && !manualMode) {
-            Text("DETECTED REGIONS", color = Color(0xFF8B949E), fontSize = 11.sp, fontWeight = FontWeight.Bold)
-            Spacer(modifier = Modifier.height(6.dp))
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                for (region in detectedRegions) {
-                    val isSel = selectedRegion == region
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(if (isSel) Color(0xFF21262D) else Color(0xFF161B22))
-                            .border(1.dp, if (isSel) Color(0xFFD8FF4A) else Color(0xFF30363D), RoundedCornerShape(6.dp))
-                            .clickable {
-                                selectedRegion = region
-                                replaceText = region.text
-                                val style = ProjectCore.inferOriginalTextStyle(
-                                    sampledColors = listOf(coverColor, "#FFFFFF", "#000000", coverColor),
-                                    originalText = region.text,
-                                    regionHeight = region.height,
-                                    lineCount = max(1, region.text.split("\n").size)
-                                )
-                                inferredStyle = style
-                                coverColor = style.backgroundColor
-                            }
-                            .padding(8.dp)
-                    ) {
-                        Text(region.text.ifBlank { "[Region]" }, color = Color.White, fontSize = 13.sp)
-                    }
-                }
-            }
-            Spacer(modifier = Modifier.height(12.dp))
-        }
+        CaptionSlotsSection(
+            manualMode = manualMode,
+            hasDetected = hasDetected,
+            detectedSlots = detectedSlots,
+            selectedSlot = selectedSlot,
+            onSelect = ::selectSlot,
+            onAddBlankCaption = onAddBlankCaption,
+        )
 
-        // Active Target Rect mapped through base transform
-        val activeRect = if (manualMode) manualRegion else selectedRegion?.let {
-            ProjectCore.transformRectToWorkingCanvas(
-                NormalizedRect(it.x, it.y, it.width, it.height),
-                base
-            )
+        val activeRect = if (manualMode) manualRegion else selectedSlot?.let {
+            ProjectCore.transformRectToWorkingCanvas(it.rect, base)
         }
 
         if (activeRect != null) {
-            Text("ACTION", color = Color(0xFF8B949E), fontSize = 11.sp, fontWeight = FontWeight.Bold)
-            Spacer(modifier = Modifier.height(8.dp))
-
-            // Replace Text Input
-            OutlinedTextField(
-                value = replaceText,
-                onValueChange = { replaceText = it },
-                label = { Text("Replacement Text") },
-                modifier = Modifier.fillMaxWidth(),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedTextColor = Color.White,
-                    unfocusedTextColor = Color.White,
-                    focusedBorderColor = Color(0xFFD8FF4A),
-                    unfocusedBorderColor = Color(0xFF30363D)
-                )
+            CaptionReplaceControls(
+                replaceText = replaceText,
+                onReplaceTextChange = { replaceText = it },
+                coverColor = coverColor,
+                onCoverColorChange = { coverColor = it },
+                cleanRemove = cleanRemove,
+                onCleanRemoveChange = { cleanRemove = it },
+                pixelSize = pixelSize,
+                onPixelSizeChange = { pixelSize = it },
+                isReplacing = isReplacing,
+                onApplyCover = { onApplyCover(activeRect, coverColor) },
+                onApplyPixelate = { onApplyPixelate(activeRect, pixelSize.roundToInt()) },
+                onApplyReplace = { onApplyReplace(activeRect, coverColor, replaceText, inferredStyle, cleanRemove) },
             )
+        }
+    }
+}
 
-            Spacer(modifier = Modifier.height(10.dp))
-
-            // Cover Color Picker
-            Text("COVER COLOR", color = Color(0xFF8B949E), fontSize = 11.sp, fontWeight = FontWeight.Bold)
-            Spacer(modifier = Modifier.height(6.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                for (hex in TextLayoutBridge.COLOR_SWATCHES) {
-                    val isSel = coverColor.equals(hex, ignoreCase = true)
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(CircleShape)
-                            .background(Color(android.graphics.Color.parseColor(hex)))
-                            .border(if (isSel) 2.dp else 1.dp, if (isSel) Color(0xFFD8FF4A) else Color(0xFF30363D), CircleShape)
-                            .clickable { coverColor = hex }
-                    )
-                }
+@Composable
+private fun CaptionDetectHeaderRow(
+    isDetecting: Boolean,
+    manualMode: Boolean,
+    onDetect: () -> Unit,
+    onToggleManualMode: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Button(
+            onClick = onDetect,
+            modifier = Modifier.weight(1f),
+            enabled = !isDetecting,
+            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD8FF4A))
+        ) {
+            if (isDetecting) {
+                CircularProgressIndicator(color = Color.Black, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Detecting...", color = Color.Black)
+            } else {
+                Text("Detect Captions", color = Color.Black, fontWeight = FontWeight.Bold)
             }
+        }
 
-            Spacer(modifier = Modifier.height(10.dp))
+        OutlinedButton(
+            onClick = onToggleManualMode,
+            colors = ButtonDefaults.outlinedButtonColors(
+                containerColor = if (manualMode) Color(0xFF21262D) else Color.Transparent,
+                contentColor = if (manualMode) Color(0xFFD8FF4A) else Color.White
+            )
+        ) {
+            Text(if (manualMode) "Manual Box ON" else "Manual Box")
+        }
+    }
+}
 
-            // Pixel Size Slider for Pixelate
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Mosaic", color = Color.White, fontSize = 13.sp, modifier = Modifier.width(60.dp))
-                Slider(
-                    value = pixelSize,
-                    onValueChange = { pixelSize = it },
-                    valueRange = 4f..64f,
-                    modifier = Modifier.weight(1f),
-                    colors = SliderDefaults.colors(thumbColor = Color(0xFFD8FF4A), activeTrackColor = Color(0xFFD8FF4A))
+@Composable
+private fun CaptionSlotsSection(
+    manualMode: Boolean,
+    hasDetected: Boolean,
+    detectedSlots: List<CaptionSlotGrouper.CaptionSlot>,
+    selectedSlot: CaptionSlotGrouper.CaptionSlot?,
+    onSelect: (CaptionSlotGrouper.CaptionSlot) -> Unit,
+    onAddBlankCaption: ((NormalizedRect, String) -> Unit)?,
+) {
+    if (manualMode) return
+    if (detectedSlots.isNotEmpty()) {
+        DetectedCaptionSlotsList(
+            slots = detectedSlots,
+            selectedSlot = selectedSlot,
+            onSelect = onSelect,
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+    } else if (hasDetected && onAddBlankCaption != null) {
+        BlankTemplateQuickAddRow(onAddBlankCaption = onAddBlankCaption)
+        Spacer(modifier = Modifier.height(10.dp))
+    }
+}
+
+@Composable
+private fun DetectedCaptionSlotsList(
+    slots: List<CaptionSlotGrouper.CaptionSlot>,
+    selectedSlot: CaptionSlotGrouper.CaptionSlot?,
+    onSelect: (CaptionSlotGrouper.CaptionSlot) -> Unit,
+) {
+    Text("CAPTION SLOTS", color = Color(0xFF8B949E), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+    Spacer(modifier = Modifier.height(6.dp))
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        for (slot in slots) {
+            val isSel = selectedSlot == slot
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(if (isSel) Color(0xFF21262D) else Color(0xFF161B22))
+                    .border(1.dp, if (isSel) Color(0xFFD8FF4A) else Color(0xFF30363D), RoundedCornerShape(6.dp))
+                    .clickable { onSelect(slot) }
+                    .padding(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = slot.label.uppercase(),
+                    color = if (isSel) Color(0xFFD8FF4A) else Color(0xFF8B949E),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
                 )
-                Text("${pixelSize.roundToInt()}px", color = Color(0xFF8B949E), fontSize = 12.sp, modifier = Modifier.width(44.dp))
+                Text(
+                    text = slot.text.replace("\n", " ").ifBlank { "[Region]" },
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                )
             }
+        }
+    }
+}
 
-            Spacer(modifier = Modifier.height(8.dp))
+@Composable
+private fun BlankTemplateQuickAddRow(
+    onAddBlankCaption: (NormalizedRect, String) -> Unit,
+) {
+    Text("NO TEXT FOUND — ADD CAPTION", color = Color(0xFF8B949E), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+    Spacer(modifier = Modifier.height(6.dp))
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Button(
+            onClick = { onAddBlankCaption(CaptionSlotGrouper.defaultBlankCaptionRect(top = true), "TOP CAPTION") },
+            modifier = Modifier.weight(1f),
+            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD8FF4A)),
+        ) {
+            Text("Add Top Caption", color = Color.Black, fontWeight = FontWeight.Bold)
+        }
+        OutlinedButton(
+            onClick = { onAddBlankCaption(CaptionSlotGrouper.defaultBlankCaptionRect(top = false), "BOTTOM CAPTION") },
+            modifier = Modifier.weight(1f),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+        ) {
+            Text("Add Bottom Caption")
+        }
+    }
+}
 
-            // Action Buttons: Cover, Pixelate, Replace
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(
-                    onClick = { onApplyCover(activeRect, coverColor) },
-                    modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF21262D))
-                ) {
-                    Text("Cover", color = Color.White)
-                }
+@Composable
+private fun CaptionReplaceControls(
+    replaceText: String,
+    onReplaceTextChange: (String) -> Unit,
+    coverColor: String,
+    onCoverColorChange: (String) -> Unit,
+    cleanRemove: Boolean,
+    onCleanRemoveChange: (Boolean) -> Unit,
+    pixelSize: Float,
+    onPixelSizeChange: (Float) -> Unit,
+    isReplacing: Boolean,
+    onApplyCover: () -> Unit,
+    onApplyPixelate: () -> Unit,
+    onApplyReplace: () -> Unit,
+) {
+    OutlinedTextField(
+        value = replaceText,
+        onValueChange = onReplaceTextChange,
+        label = { Text("New Caption") },
+        modifier = Modifier.fillMaxWidth(),
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedTextColor = Color.White,
+            unfocusedTextColor = Color.White,
+            focusedBorderColor = Color(0xFFD8FF4A),
+            unfocusedBorderColor = Color(0xFF30363D)
+        )
+    )
 
-                Button(
-                    onClick = { onApplyPixelate(activeRect, pixelSize.roundToInt()) },
-                    modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF21262D))
-                ) {
-                    Text("Pixelate", color = Color.White)
-                }
+    Spacer(modifier = Modifier.height(8.dp))
 
-                Button(
-                    onClick = { onApplyReplace(activeRect, coverColor, replaceText, inferredStyle) },
-                    modifier = Modifier.weight(1.2f),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD8FF4A))
-                ) {
-                    Text("Replace", color = Color.Black, fontWeight = FontWeight.Bold)
-                }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text("Clean photo fill (erase old text)", color = Color.White, fontSize = 13.sp)
+        Switch(
+            checked = cleanRemove,
+            onCheckedChange = onCleanRemoveChange,
+            colors = SwitchDefaults.colors(checkedThumbColor = Color.Black, checkedTrackColor = Color(0xFFD8FF4A)),
+        )
+    }
+
+    if (!cleanRemove) {
+        CaptionColorSwatchesRow(
+            coverColor = coverColor,
+            onCoverColorChange = onCoverColorChange,
+        )
+    }
+
+    Spacer(modifier = Modifier.height(8.dp))
+
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("Mosaic", color = Color.White, fontSize = 13.sp, modifier = Modifier.width(60.dp))
+        Slider(
+            value = pixelSize,
+            onValueChange = onPixelSizeChange,
+            valueRange = 4f..64f,
+            modifier = Modifier.weight(1f),
+            colors = SliderDefaults.colors(thumbColor = Color(0xFFD8FF4A), activeTrackColor = Color(0xFFD8FF4A))
+        )
+        Text("${pixelSize.roundToInt()}px", color = Color(0xFF8B949E), fontSize = 12.sp, modifier = Modifier.width(44.dp))
+    }
+
+    Spacer(modifier = Modifier.height(8.dp))
+
+    CaptionReplaceActionRow(
+        isReplacing = isReplacing,
+        onApplyCover = onApplyCover,
+        onApplyPixelate = onApplyPixelate,
+        onApplyReplace = onApplyReplace,
+    )
+}
+
+@Composable
+private fun CaptionColorSwatchesRow(
+    coverColor: String,
+    onCoverColorChange: (String) -> Unit,
+) {
+    Spacer(modifier = Modifier.height(6.dp))
+    Text("BAR FILL COLOR", color = Color(0xFF8B949E), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+    Spacer(modifier = Modifier.height(6.dp))
+    Row(
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        for (hex in TextLayoutBridge.COLOR_SWATCHES) {
+            val isSel = coverColor.equals(hex, ignoreCase = true)
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .background(Color(android.graphics.Color.parseColor(hex)))
+                    .border(if (isSel) 2.dp else 1.dp, if (isSel) Color(0xFFD8FF4A) else Color(0xFF30363D), CircleShape)
+                    .clickable { onCoverColorChange(hex) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun CaptionReplaceActionRow(
+    isReplacing: Boolean,
+    onApplyCover: () -> Unit,
+    onApplyPixelate: () -> Unit,
+    onApplyReplace: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Button(
+            onClick = onApplyCover,
+            enabled = !isReplacing,
+            modifier = Modifier.weight(1f),
+            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF21262D))
+        ) {
+            Text("Cover", color = Color.White)
+        }
+
+        Button(
+            onClick = onApplyPixelate,
+            enabled = !isReplacing,
+            modifier = Modifier.weight(1f),
+            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF21262D))
+        ) {
+            Text("Pixelate", color = Color.White)
+        }
+
+        Button(
+            onClick = onApplyReplace,
+            enabled = !isReplacing,
+            modifier = Modifier.weight(1.3f),
+            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD8FF4A))
+        ) {
+            if (isReplacing) {
+                CircularProgressIndicator(color = Color.Black, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+            } else {
+                Text("Replace", color = Color.Black, fontWeight = FontWeight.Bold)
             }
         }
     }

@@ -165,4 +165,166 @@ class QueryRankingTest {
         assertTrue(topIds.contains(10L))
         assertTrue(topIds.contains(20L))
     }
+
+    @Test
+    fun singleIncidentalOcrWordCannotHijackStrongVisualMatchInResidentSearch() {
+        // Strong visual match (cos=0.31) with zero OCR match vs weak visual meme (cos=0.17)
+        // that happens to share one query word ("wearing") in its OCR text.
+        val strongVisual = SearchRanking.calibratedResidentScore(
+            semantic = true,
+            baseDenseScore = 0.31f,
+            imageCos = 0.31f,
+            queryVec = null,
+            conceptProto = null,
+            scenesFlat = null,
+            exactTerms = listOf("wearing"),
+            exactTermWeights = floatArrayOf(1.0f),
+            totalExactWeight = 1.0f,
+            semanticTerms = emptySet(),
+            typoTerms = emptyList(),
+            prefixTerms = emptyList(),
+            humanTagWords = emptySet(),
+            tagWords = emptySet(),
+            quoteWords = emptySet(),
+            captionWords = emptySet(),
+            extraWords = emptySet(),
+            allDocWords = emptySet(),
+            phraseMatched = false,
+            pureSlangReaction = false,
+            copyCount = 0,
+        )
+
+        val singleOcrWordHijack = SearchRanking.calibratedResidentScore(
+            semantic = true,
+            baseDenseScore = 0.17f,
+            imageCos = 0.17f,
+            queryVec = null,
+            conceptProto = null,
+            scenesFlat = null,
+            exactTerms = listOf("wearing"),
+            exactTermWeights = floatArrayOf(1.0f),
+            totalExactWeight = 1.0f,
+            semanticTerms = emptySet(),
+            typoTerms = emptyList(),
+            prefixTerms = emptyList(),
+            humanTagWords = emptySet(),
+            tagWords = emptySet(),
+            quoteWords = setOf("wearing", "hats"),
+            captionWords = emptySet(),
+            extraWords = emptySet(),
+            allDocWords = setOf("wearing", "hats"),
+            phraseMatched = false,
+            pureSlangReaction = false,
+            copyCount = 0,
+        )
+
+        assertTrue(
+            "Strong visual hit ($strongVisual) must beat single accidental OCR word ($singleOcrWordHijack)",
+            strongVisual > singleOcrWordHijack,
+        )
+        assertTrue(
+            "Single-word non-tag OCR boost must stay capped at <= ${SearchRanking.MAX_DENSE_SINGLE_TERM_DOC_BONUS}",
+            (singleOcrWordHijack - 0.17f) <= SearchRanking.MAX_DENSE_SINGLE_TERM_DOC_BONUS + 1e-4f,
+        )
+    }
+
+    @Test
+    fun singleIncidentalOcrWordCannotHijackStrongVisualMatchInSqliteSearch() {
+        val q = FloatArray(4).also { it[0] = 1f }
+        val strongImg = FloatArray(4).also { it[0] = 0.31f; it[1] = 0.9507f }
+        val weakImg = FloatArray(4).also { it[0] = 0.17f; it[1] = 0.9854f }
+
+        val strongVisual = SearchRanking.calibratedSearchScore(
+            queryVec = q,
+            conceptProto = null,
+            exactTerms = listOf("fight"),
+            exactTermWeights = floatArrayOf(1.0f),
+            semanticTerms = emptySet(),
+            typoTerms = emptyList(),
+            prefixTerms = emptyList(),
+            imageVec = strongImg,
+            captionVec = null,
+            scenesFlat = null,
+            document = "two silhouettes standing skyline",
+            tagLabels = emptyList(),
+            bm25Exact = 0f,
+            phraseMatched = false,
+        )
+
+        val singleOcrHijack = SearchRanking.calibratedSearchScore(
+            queryVec = q,
+            conceptProto = null,
+            exactTerms = listOf("fight"),
+            exactTermWeights = floatArrayOf(1.0f),
+            semanticTerms = emptySet(),
+            typoTerms = emptyList(),
+            prefixTerms = emptyList(),
+            imageVec = weakImg,
+            captionVec = null,
+            scenesFlat = null,
+            document = "fight me",
+            tagLabels = emptyList(),
+            bm25Exact = 3.0f,
+            phraseMatched = false,
+        )
+
+        assertTrue(
+            "Strong visual hit ($strongVisual) must beat single OCR word ($singleOcrHijack) in SQLite path too",
+            strongVisual > singleOcrHijack,
+        )
+    }
+
+    @Test
+    fun multiWordQuoteAndTaughtTagStillBoostAboveVisualTie() {
+        val multiWordQuote = SearchRanking.calibratedResidentScore(
+            semantic = true,
+            baseDenseScore = 0.22f,
+            imageCos = 0.22f,
+            queryVec = null,
+            conceptProto = null,
+            scenesFlat = null,
+            exactTerms = listOf("always", "been"),
+            exactTermWeights = floatArrayOf(1.0f, 1.0f),
+            totalExactWeight = 2.0f,
+            semanticTerms = emptySet(),
+            typoTerms = emptyList(),
+            prefixTerms = emptyList(),
+            humanTagWords = emptySet(),
+            tagWords = emptySet(),
+            quoteWords = setOf("always", "has", "been"),
+            captionWords = emptySet(),
+            extraWords = emptySet(),
+            allDocWords = setOf("always", "has", "been"),
+            phraseMatched = false,
+            pureSlangReaction = false,
+            copyCount = 0,
+        )
+        val visualOnlyHigher = SearchRanking.calibratedResidentScore(
+            semantic = true,
+            baseDenseScore = 0.30f,
+            imageCos = 0.30f,
+            queryVec = null,
+            conceptProto = null,
+            scenesFlat = null,
+            exactTerms = listOf("always", "been"),
+            exactTermWeights = floatArrayOf(1.0f, 1.0f),
+            totalExactWeight = 2.0f,
+            semanticTerms = emptySet(),
+            typoTerms = emptyList(),
+            prefixTerms = emptyList(),
+            humanTagWords = emptySet(),
+            tagWords = emptySet(),
+            quoteWords = emptySet(),
+            captionWords = emptySet(),
+            extraWords = emptySet(),
+            allDocWords = emptySet(),
+            phraseMatched = false,
+            pureSlangReaction = false,
+            copyCount = 0,
+        )
+        assertTrue(
+            "Full multi-word quote match ($multiWordQuote) must still outrank unmatched visual ($visualOnlyHigher)",
+            multiWordQuote > visualOnlyHigher,
+        )
+    }
 }

@@ -110,6 +110,7 @@ internal fun ViewerModal(
     coordinator: IndexCoordinator,
     onClose: () -> Unit,
     onRemix: (Meme) -> Unit,
+    onEditCaption: (Meme) -> Unit = onRemix,
     onSearchTag: (String) -> Unit,
     onNavigateToMeme: (Meme) -> Unit,
     onMemeDeleted: (Long) -> Unit,
@@ -354,8 +355,16 @@ internal fun ViewerModal(
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        TextButton(onClick = { onEditCaption(currentMeme) }) {
+                            Text(
+                                text = "Caption",
+                                color = MemegetColors.Volt,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
                         IconButton(onClick = { onRemix(currentMeme) }) {
-                            Text("✎", color = MemegetColors.Volt, fontSize = 18.sp)
+                            Text("✎", color = MemegetColors.TextPrimary, fontSize = 18.sp)
                         }
                         IconButton(onClick = {
                             scope.launch {
