@@ -1086,11 +1086,7 @@ private fun TextReplaceToolContent(
         }
         Spacer(modifier = Modifier.height(10.dp))
         CaptionSlotsSection(
-            manualMode = manualMode,
-            isDetecting = detectionState.isDetecting,
-            hasDetected = detectionState.hasDetected,
-            detectedSlots = detectionState.detectedSlots,
-            selectedSlot = detectionState.selectedSlot,
+            detectionState = detectionState.copy(manualMode = manualMode),
             onSelect = onSelectSlot,
             onAddBlankCaption = onAddBlankCaption,
         )
@@ -1156,27 +1152,23 @@ private fun CaptionDetectHeaderRow(
 
 @Composable
 private fun CaptionSlotsSection(
-    manualMode: Boolean,
-    isDetecting: Boolean,
-    hasDetected: Boolean,
-    detectedSlots: List<CaptionSlotGrouper.CaptionSlot>,
-    selectedSlot: CaptionSlotGrouper.CaptionSlot?,
+    detectionState: CaptionDetectionState,
     onSelect: (CaptionSlotGrouper.CaptionSlot) -> Unit,
     onAddBlankCaption: ((NormalizedRect, String) -> Unit)?,
 ) {
-    if (manualMode) return
-    if (detectedSlots.isNotEmpty()) {
+    if (detectionState.manualMode) return
+    if (detectionState.detectedSlots.isNotEmpty()) {
         DetectedCaptionSlotsList(
-            slots = detectedSlots,
-            selectedSlot = selectedSlot,
+            slots = detectionState.detectedSlots,
+            selectedSlot = detectionState.selectedSlot,
             onSelect = onSelect,
         )
         Spacer(modifier = Modifier.height(10.dp))
-    } else if (onAddBlankCaption != null) {
+    } else if (onAddBlankCaption != null && CaptionDetectionController.shouldShowQuickAdd(detectionState)) {
         BlankTemplateQuickAddRow(
-            heading = if (isDetecting) {
+            heading = if (detectionState.isDetecting) {
                 "ADD CAPTION NOW (CHECKING IMAGE TEXT…)"
-            } else if (hasDetected) {
+            } else if (detectionState.hasDetected) {
                 "NO TEXT FOUND — ADD CAPTION"
             } else {
                 "ADD CAPTION"

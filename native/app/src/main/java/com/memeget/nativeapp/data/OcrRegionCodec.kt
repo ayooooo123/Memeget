@@ -42,7 +42,7 @@ internal object OcrRegionCodec {
             val result = ArrayList<TextRegion>(arr.length())
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: return@runCatching null
-                if (REQUIRED_KEYS.any { !obj.has(it) }) {
+                if (REQUIRED_KEYS.any { !obj.has(it) || obj.isNull(it) }) {
                     return@runCatching null
                 }
                 val region = TextRegion(
@@ -67,6 +67,10 @@ internal object OcrRegionCodec {
             region.y.isFinite() &&
             region.width.isFinite() &&
             region.height.isFinite() &&
+            region.x in 0f..1f &&
+            region.y in 0f..1f &&
             region.width > 0f &&
-            region.height > 0f
+            region.width <= 1f &&
+            region.height > 0f &&
+            region.height <= 1f
 }

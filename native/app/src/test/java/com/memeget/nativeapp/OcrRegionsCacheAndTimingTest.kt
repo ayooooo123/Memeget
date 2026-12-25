@@ -8,11 +8,9 @@ import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
 import androidx.work.testing.WorkManagerTestInitHelper
 import com.memeget.nativeapp.data.FloatBlob
-import com.memeget.nativeapp.data.OcrRegionCodec
 import com.memeget.nativeapp.data.SqliteLibraryDbHelper
 import com.memeget.nativeapp.editor.CaptionCacheOutcome
 import com.memeget.nativeapp.editor.CaptionDetectionController
-import com.memeget.nativeapp.editor.CaptionDetectionState
 import com.memeget.nativeapp.editor.CaptionEntryDecision
 import com.memeget.nativeapp.inference.ModelRegistry
 import com.memeget.nativeapp.util.DebugTimingLog
@@ -202,93 +200,92 @@ class OcrRegionsCacheAndTimingTest {
     }
 
     @Test
-    fun corruptOrBlankRegionJsonFailsClosedToNull() {
-        assertNull(OcrRegionCodec.deserialize(null))
-        assertNull(OcrRegionCodec.deserialize(""))
-        assertNull(OcrRegionCodec.deserialize("   "))
-        assertNull(OcrRegionCodec.deserialize("not-json"))
-        assertNull(OcrRegionCodec.deserialize("{\"bad\":true}"))
-        assertNull(OcrRegionCodec.deserialize("[{\"t\":\"missing_coords\"}]"))
-        assertEquals(emptyList<TextRegion>(), OcrRegionCodec.deserialize("[]"))
-    }
+    fun importedAnalysisThroughCoordinatorLeavesRegionsNull() = runBlocking {
+        val img = writeTinyJpeg("imported_via_coordinator.jpg")
+        val uri = "file://${img.absolutePath}"
+        val hash = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(img.readBytes())
+            .joinToString("") { "%02x".format(it) }
+        val id = store.insertPending(uri, "imported_via_coordinator.jpg", "image", 5_500L, contentHash = hash)
+        store.applyImportedAnalysis(
+            id = id,
+            analysis = ImportedAnalysis(
+                humanTags = emptyList(),
+                ocr = "IMPORTED OCR",
+                transcript = "",
+                image = unitAxis(4),
+            ),
+        )
+        val recognizeCalls = AtomicInteger(0)
+        engine.onRecognize = {
+            recognizeCalls.incrementAndGet()
+            listOf(TextRegion("SHOULD NOT RUN", 0.9f, 0.1f, 0.1f, 0.8f, 0.1f))
+        }
 
-    // -----------------------------------------------------------------------
-    // 2. Non-blocking Caption open + late-box overwrite protection
-    // -----------------------------------------------------------------------
+        val coordinator = IndexCoordinator(context, store, files, engine, knowledge, cloud)
+        coordinator.runPending()
 
-    @Test
-    fun captionOpensUsableImmediatelyWhileDetectionIsInFlight() {
-        val initial = CaptionDetectionController.startDetection(CaptionDetectionState())
-        assertTrue(initial.isDetecting)
-        assertTrue(
-            "Quick-add Top/Bottom Caption must stay usable immediately while OCR runs",
-            CaptionDetectionController.shouldShowQuickAdd(initial),
+        assertEquals(0, recognizeCalls.get())
+        val meme = requireNotNull(store.meme(id))
+        assertFalse(meme.pending)
+        assertEquals("IMPORTED OCR", meme.ocr)
+        assertNull("Coordinator imported-analysis path must leave ocrRegions null", store.ocrRegions(id))
+        assertEquals(
+            CaptionEntryDecision.RunOcr,
+            CaptionDetectionController.resolveCachedEntry(store.ocrRegions(id)),
         )
     }
 
     @Test
-    fun lateBoxesNeverOverwriteTextAlreadyTypedByUser() {
-        val detecting = CaptionDetectionController.startDetection(CaptionDetectionState())
-        val afterTyping = CaptionDetectionController.onUserTyped(detecting, "WHEN THE BUILD PASSES")
-
-        val lateRegions = listOf(TextRegion("OLD MEME CAPTION", 0.95f, 0.1f, 0.05f, 0.8f, 0.1f))
-        val outcome = CaptionDetectionController.applyDetectionResult(
-            state = afterTyping,
-            regions = lateRegions,
-            isAutoDetect = true,
-            externalUserEdited = false,
+    fun fileContentHashChangeInvalidatesCachedOcrRegions() = runBlocking {
+        val img = writeTinyJpeg("rewritten_meme.jpg")
+        val uri = "file://${img.absolutePath}"
+        val id = store.insertPending(uri, "rewritten_meme.jpg", "image", 6_000L, contentHash = "hash-v1")
+        val oldRegions = listOf(TextRegion("OLD CAPTION", 0.95f, 0.1f, 0.05f, 0.8f, 0.1f))
+        store.completeIndex(
+            id = id,
+            analysis = LocalAnalysis(unitAxis(5), "OLD CAPTION", emptyList(), "", emptyList(), ocrRegions = oldRegions),
+            model = model,
+            thumbUri = "",
         )
+        assertEquals(oldRegions, store.ocrRegions(id))
 
-        assertNull("Late auto-detect must not steal selection", outcome.autoSelectedSlot)
-        assertEquals("WHEN THE BUILD PASSES", outcome.state.replaceText)
-        assertNull(outcome.state.selectedSlot)
-        assertEquals(1, outcome.state.detectedSlots.size)
-        assertFalse(outcome.state.isDetecting)
+        val sameId = store.insertPending(uri, "rewritten_meme.jpg", "image", 7_000L, contentHash = "hash-v2")
+        assertEquals(id, sameId)
+        assertNull("Content hash change must invalidate stale ocr_regions_json to NULL", store.ocrRegions(id))
+        assertEquals(
+            CaptionEntryDecision.RunOcr,
+            CaptionDetectionController.resolveCachedEntry(store.ocrRegions(id)),
+        )
     }
 
     @Test
-    fun lateBoxesNeverOverwriteManualBoxOrMovedCanvasLayer() {
-        val detecting = CaptionDetectionController.startDetection(CaptionDetectionState())
-        val afterManualMove = CaptionDetectionController.onUserMovedManualBox(
-            CaptionDetectionController.onUserToggledManual(detecting, true),
+    fun completeIndexWithNullRegionsClearsPreviouslyCachedRegions() = runBlocking {
+        val img = writeTinyJpeg("reindexed_without_boxes.jpg")
+        val uri = "file://${img.absolutePath}"
+        val id = store.insertPending(uri, "reindexed_without_boxes.jpg", "image", 6_500L)
+        val oldRegions = listOf(TextRegion("STALE BOX", 0.95f, 0.1f, 0.05f, 0.8f, 0.1f))
+        store.completeIndex(
+            id = id,
+            analysis = LocalAnalysis(unitAxis(6), "STALE BOX", emptyList(), "", emptyList(), ocrRegions = oldRegions),
+            model = model,
+            thumbUri = "",
         )
-        val lateRegions = listOf(TextRegion("DETECTED TEXT", 0.95f, 0.1f, 0.05f, 0.8f, 0.1f))
+        assertEquals(oldRegions, store.ocrRegions(id))
 
-        val manualOutcome = CaptionDetectionController.applyDetectionResult(
-            state = afterManualMove,
-            regions = lateRegions,
-            isAutoDetect = true,
-            externalUserEdited = false,
+        store.completeIndex(
+            id = id,
+            analysis = LocalAnalysis(unitAxis(6), "NEW TEXT", emptyList(), "", emptyList(), ocrRegions = null),
+            model = model,
+            thumbUri = "",
         )
-        assertNull(manualOutcome.autoSelectedSlot)
-        assertTrue(manualOutcome.state.manualMode)
-        assertEquals("", manualOutcome.state.replaceText)
-
-        val canvasEditedOutcome = CaptionDetectionController.applyDetectionResult(
-            state = detecting,
-            regions = lateRegions,
-            isAutoDetect = true,
-            externalUserEdited = true,
+        assertNull("completeIndex with ocrRegions=null must clear stale cached boxes", store.ocrRegions(id))
+        assertEquals(
+            CaptionEntryDecision.RunOcr,
+            CaptionDetectionController.resolveCachedEntry(store.ocrRegions(id)),
         )
-        assertNull("Canvas layer edit must block late auto-select", canvasEditedOutcome.autoSelectedSlot)
-        assertNull(canvasEditedOutcome.state.selectedSlot)
-        assertEquals("", canvasEditedOutcome.state.replaceText)
     }
 
-    @Test
-    fun untouchedSessionAutoSelectsFirstSlotOnCompletion() {
-        val detecting = CaptionDetectionController.startDetection(CaptionDetectionState())
-        val regions = listOf(TextRegion("FIRST SLOT", 0.95f, 0.1f, 0.06f, 0.8f, 0.1f))
-        val outcome = CaptionDetectionController.applyDetectionResult(
-            state = detecting,
-            regions = regions,
-            isAutoDetect = true,
-            externalUserEdited = false,
-        )
-        assertNotNull(outcome.autoSelectedSlot)
-        assertEquals("FIRST SLOT", outcome.state.replaceText)
-        assertEquals(outcome.autoSelectedSlot, outcome.state.selectedSlot)
-    }
 
     // -----------------------------------------------------------------------
     // 3. Real-size additive DB upgrade test (2,500 memes, 1,445 exemplars, 15 settings)

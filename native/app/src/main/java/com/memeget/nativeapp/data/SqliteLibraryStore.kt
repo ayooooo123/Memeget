@@ -1035,6 +1035,7 @@ internal class SqliteLibraryStore(val context: Context) : LibraryStore {
                             put("pending", 1)
                             put("index_error", "")
                             put("vision_state", "pending")
+                            putNull("ocr_regions_json")
                         }
                         db.update("memes", updateCv, "id = ?", arrayOf(existingId.toString()))
                         val hashCv = ContentValues().apply {
@@ -1683,6 +1684,8 @@ internal class SqliteLibraryStore(val context: Context) : LibraryStore {
                     put("ocr_text", analysis.ocr)
                     if (analysis.ocrRegions != null) {
                         put("ocr_regions_json", OcrRegionCodec.serialize(analysis.ocrRegions))
+                    } else {
+                        putNull("ocr_regions_json")
                     }
                     if (safeCaption != currentMeme.caption) put("caption", safeCaption)
                     put("tags", serializeTags(result.tags))

@@ -400,7 +400,7 @@ std::vector<OcrItem> ModelRunner::recognize(
 
     cv::Mat imageBGR = rnexecutorch::image_processing::readImage(imagePath);
     if (imageBGR.empty()) {
-        return {};
+        throw std::runtime_error("Failed to read image for OCR: " + imagePath);
     }
     const int origWidth = imageBGR.cols;
     const int origHeight = imageBGR.rows;
@@ -459,7 +459,9 @@ std::vector<OcrItem> ModelRunner::recognize(
     results.reserve(bboxesList.size());
 
     for (auto& box : bboxesList) {
-        if (cancelled_.load()) break;
+        if (cancelled_.load()) {
+            throw std::runtime_error("OCR recognition cancelled");
+        }
 
         cv::Mat croppedImage = ocr::utils::cropImage(box, imgGray, ocr::constants::kRecognizerHeight);
         if (croppedImage.empty()) continue;
@@ -473,7 +475,9 @@ std::vector<OcrItem> ModelRunner::recognize(
         TensorPtr recogInput = rnexecutorch::image_processing::getTensorFromMatrixGray(recogShape, croppedImage);
 
         auto recogResult = crnn_module_->execute(methodName, {EValue(*recogInput)});
-        if (!recogResult.ok()) continue;
+        if (!recogResult.ok()) {
+            throw std::runtime_error("CRNN recognizer forward pass failed");
+        }
 
         Tensor recogOut = (*recogResult)[0].toTensor();
         const int32_t alphabetSize = recogOut.size(2);
