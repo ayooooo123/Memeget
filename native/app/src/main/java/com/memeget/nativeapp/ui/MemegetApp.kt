@@ -50,6 +50,11 @@ internal enum class AppTab {
     Settings,
 }
 
+internal const val CAPTION_EDIT_INITIAL_TOOL = "replace-text"
+
+internal fun resolveCaptionEditLaunchTool(meme: Meme): String? =
+    if (shouldShowQuickCaptionAction(meme.kind)) CAPTION_EDIT_INITIAL_TOOL else null
+
 @Composable
 internal fun MemegetApp(
     store: LibraryStore,
@@ -201,7 +206,7 @@ internal fun MemegetApp(
                 },
                 onEditCaption = { m ->
                     activeViewerMeme = null
-                    activeRemixInitialTool = "replace-text"
+                    activeRemixInitialTool = resolveCaptionEditLaunchTool(m)
                     activeRemixMeme = m
                 },
                 onSearchTag = { tag ->

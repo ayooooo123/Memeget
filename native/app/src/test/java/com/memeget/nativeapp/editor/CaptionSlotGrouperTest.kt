@@ -66,18 +66,26 @@ class CaptionSlotGrouperTest {
                 )
             ).isEmpty()
         )
+        val withGenericCornerNoise = CaptionSlotGrouper.group(
+            listOf(
+                TextRegion("MAIN CAPTION", 0.95f, 0.10f, 0.05f, 0.80f, 0.08f),
+                TextRegion("TINY BUG", 0.90f, 0.02f, 0.94f, 0.14f, 0.03f),
+            )
+        )
+        assertEquals(listOf("MAIN CAPTION"), withGenericCornerNoise.map { it.text })
     }
 
     @Test
     fun keepsRealCaptionsContainingWatermarkSubstringsOrNonCornerBrandWords() {
         val regions = listOf(
-            TextRegion("MY NEIGHBOR", 0.95f, 0.15f, 0.05f, 0.70f, 0.06f),
+            TextRegion("MY NEIGHBOR", 0.95f, 0.02f, 0.03f, 0.30f, 0.06f),
             TextRegion("NETFLIX AND CHILL", 0.94f, 0.10f, 0.45f, 0.80f, 0.06f),
+            TextRegion("example.community", 0.92f, 0.20f, 0.62f, 0.45f, 0.06f),
             TextRegion("DASHBOARD LIGHTS UP", 0.93f, 0.12f, 0.84f, 0.76f, 0.06f),
         )
         val slots = CaptionSlotGrouper.group(regions)
         assertEquals(
-            listOf("MY NEIGHBOR", "NETFLIX AND CHILL", "DASHBOARD LIGHTS UP"),
+            listOf("MY NEIGHBOR", "NETFLIX AND CHILL", "example.community", "DASHBOARD LIGHTS UP"),
             slots.map { it.text },
         )
     }

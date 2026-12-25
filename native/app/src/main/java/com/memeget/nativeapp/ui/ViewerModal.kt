@@ -96,6 +96,8 @@ import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
 
+internal fun shouldShowQuickCaptionAction(kind: String): Boolean = kind == "image"
+
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 internal fun ViewerModal(
@@ -355,7 +357,7 @@ internal fun ViewerModal(
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (currentMeme.kind == "image") {
+                        if (shouldShowQuickCaptionAction(currentMeme.kind)) {
                             TextButton(onClick = { onEditCaption(currentMeme) }) {
                                 Text(
                                     text = "Caption",

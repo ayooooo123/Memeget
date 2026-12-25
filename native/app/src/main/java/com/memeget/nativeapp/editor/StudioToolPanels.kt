@@ -713,13 +713,33 @@ internal fun DrawToolPanel(
     }
 }
 
-private data class SampledSlotStyle(
+internal data class SampledSlotStyle(
     val coverColor: String,
     val inferredStyle: ProjectCore.InferredTextStyle,
     val preferCleanRemove: Boolean,
 )
 
-private suspend fun sampleCaptionSlotStyle(
+internal object CaptionDetectEntry {
+    fun shouldAutoDetect(autoDetectOnEntry: Boolean, hasDetected: Boolean): Boolean =
+        autoDetectOnEntry && !hasDetected
+
+    suspend fun runDetectPass(
+        sourceUri: String,
+        recognize: suspend (String) -> List<TextRegion>,
+        onSlots: (List<CaptionSlotGrouper.CaptionSlot>) -> Unit,
+        onError: (String) -> Unit,
+    ) {
+        val recognized = runCatching { recognize(sourceUri) }
+        recognized.onSuccess { regions ->
+            onSlots(CaptionSlotGrouper.group(regions))
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
+            onError(err.message ?: "Failed to recognize text")
+        }
+    }
+}
+
+internal suspend fun sampleCaptionSlotStyle(
     context: Context,
     sourceUri: String,
     slot: CaptionSlotGrouper.CaptionSlot,
@@ -799,22 +819,25 @@ internal fun TextReplaceToolPanel(
         scope.launch {
             isDetecting = true
             errorMessage = null
-            val recognized = runCatching { engine.recognize(sourceUri) }
-            recognized.onSuccess { regions ->
-                val slots = CaptionSlotGrouper.group(regions)
-                detectedSlots = slots
-                hasDetected = true
-                slots.firstOrNull()?.let(::selectSlot)
-            }.onFailure { err ->
-                if (err is CancellationException) throw err
-                errorMessage = err.message ?: "Failed to recognize text"
+            try {
+                CaptionDetectEntry.runDetectPass(
+                    sourceUri = sourceUri,
+                    recognize = { engine.recognize(it) },
+                    onSlots = { slots ->
+                        detectedSlots = slots
+                        hasDetected = true
+                        slots.firstOrNull()?.let(::selectSlot)
+                    },
+                    onError = { errorMessage = it },
+                )
+            } finally {
+                isDetecting = false
             }
-            isDetecting = false
         }
     }
 
     LaunchedEffect(sourceUri, autoDetectOnEntry) {
-        if (autoDetectOnEntry && !hasDetected) {
+        if (CaptionDetectEntry.shouldAutoDetect(autoDetectOnEntry, hasDetected)) {
             runDetect()
         }
     }
