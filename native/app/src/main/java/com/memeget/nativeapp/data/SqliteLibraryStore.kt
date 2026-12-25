@@ -24,6 +24,9 @@ import com.memeget.nativeapp.storage.TeachingPackIo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.currentCoroutineContext
@@ -401,6 +404,15 @@ internal class SqliteLibraryStore(val context: Context) : LibraryStore {
             LinkedHashSet(cur)
         }
 
+        private fun hasDirtySearchIds(db: SQLiteDatabase): Boolean = synchronized(dirtySearchByDb) {
+            !dirtySearchByDb[db].isNullOrEmpty()
+        }
+
+        private val EMPTY_BYTES = ByteArray(0)
+        private val EMPTY_LONGS = LongArray(0)
+        private val EMPTY_BOOLEANS = BooleanArray(0)
+        private val EMPTY_FLOATS = FloatArray(0)
+
         fun updateFtsRow(
             db: SQLiteDatabase,
             id: Long,
@@ -471,7 +483,9 @@ internal class SqliteLibraryStore(val context: Context) : LibraryStore {
         val extraWords: Set<String>,
         val docWords: Set<String>,
         val realPhraseDoc: String,
-    )
+    ) {
+        val paddedPhraseDoc: String = SearchText.padPhraseDoc(realPhraseDoc)
+    }
 
     private class ResidentSearchIndex(
         val byId: LinkedHashMap<Long, ResidentSearchEntry>,
@@ -490,6 +504,7 @@ internal class SqliteLibraryStore(val context: Context) : LibraryStore {
         val capHubness: FloatArray,
     ) {
         @Volatile var formats: List<FormatGroup>? = null
+        var vectorsReady: Boolean = true
     }
 
     @Volatile private var cachedCslsBank: FloatArray? = null
@@ -502,6 +517,8 @@ internal class SqliteLibraryStore(val context: Context) : LibraryStore {
 
     private val maxResidentMemes = 30_000
     private val residentLock = ReentrantLock()
+    private val residentBuildMutex = Mutex()
+    private val residentBuildEpoch = AtomicLong(0L)
     private inline fun <T> withResidentLock(block: () -> T): T {
         residentLock.lock()
         try { return block() } finally { residentLock.unlock() }
@@ -511,21 +528,25 @@ internal class SqliteLibraryStore(val context: Context) : LibraryStore {
 
     override suspend fun warmSearchIndex() = withContext(Dispatchers.IO) {
         val db = getReadableDb()
+        // Stage 1: publish metadata + tokenized lexical index first so text matches return in ~150 ms.
+        ensureResidentIndex(db, signal = null, needVectors = false)
+        // Stage 2: hydrate primary vector blobs + fp16 concepts + batched CSLS hubness in parallel.
+        ensureResidentIndex(db, signal = null, needVectors = true)
+        // Compact FTS only after the resident index is live so write locks never stall startup or first search.
         if (!ftsCompactedOnce) {
             ftsCompactedOnce = true
             runCatching {
                 getWritableDb().execSQL("INSERT INTO meme_search_fts(meme_search_fts) VALUES('merge=300,6')")
             }
         }
-        residentIndexIfEligible(db, CancellationSignal())
         Unit
     }
 
     override suspend fun memeFormats(): List<FormatGroup> {
-        // Wait for the index rather than answer "no groups": a caller asking before it was built (the Folders
-        // screen on a fresh launch) would keep that empty answer until the library next changed.
-        val resident = cachedResidentIndex
-            ?: withContext(Dispatchers.IO) { residentIndexIfEligible(getReadableDb(), CancellationSignal()) }
+        // Wait for the vector-hydrated index rather than answer "no groups": a caller asking before Stage 2 finishes
+        // (the Folders screen on a fresh launch) would otherwise keep an empty answer until the library next changed.
+        val resident = cachedResidentIndex?.takeIf { it.vectorsReady }
+            ?: withContext(Dispatchers.IO) { ensureResidentIndex(getReadableDb(), CancellationSignal(), needVectors = true) }
             ?: return emptyList()
         resident.formats?.let { return it }
         return withContext(Dispatchers.Default) {
@@ -574,23 +595,30 @@ internal class SqliteLibraryStore(val context: Context) : LibraryStore {
     private fun evictResidentIds(ids: List<Long>) {
         if (ids.isEmpty()) return
         withResidentLock {
+            residentBuildEpoch.incrementAndGet()
             val idx = cachedResidentIndex ?: return
+            val nextMap = LinkedHashMap(idx.byId)
             var removed = false
-            for (id in ids) if (idx.byId.remove(id) != null) removed = true
+            for (id in ids) if (nextMap.remove(id) != null) removed = true
             if (removed) {
-                cachedResidentIndex = if (idx.byId.isEmpty()) null else packResidentIndex(idx.byId)
+                cachedResidentIndex = if (nextMap.isEmpty()) {
+                    null
+                } else {
+                    packResidentIndex(nextMap, vectorsReady = idx.vectorsReady)
+                }
             }
         }
     }
 
     private fun clearResidentIndex() {
         withResidentLock {
+            residentBuildEpoch.incrementAndGet()
             cachedResidentIndex = null
         }
         copyQueryCache.clear()
     }
 
-    private fun buildResidentEntry(meme: Meme, img: FloatArray, cap: FloatArray?, scn: FloatArray?, compat: Boolean): ResidentSearchEntry {
+    private fun buildTextEntry(meme: Meme): ResidentSearchEntry {
         val labels = meme.tags.map { it.label }
         val humanLabels = meme.tags.filter(TagMerge::isHumanTag).map { it.label }
         val normTags = labels.mapTo(HashSet(labels.size * 2)) { TagMerge.normalizeTagLabel(it) }
@@ -607,45 +635,18 @@ internal class SqliteLibraryStore(val context: Context) : LibraryStore {
             addAll(tagW); addAll(quoteW); addAll(capW); addAll(extraW)
         }
         val realPhrase = SearchText.phraseKey(doc)
-
-        val imgI8 = ByteArray(512)
-        val rabit = LongArray(8)
-        val cslsHub: Float
-        if (compat && img.size == 512) {
-            SearchRanking.quantizeUnitVec512(img, imgI8, 0, rabit, 0)
-            val bank = ensureCslsBank()
-            cslsHub = if (bank.isNotEmpty()) SearchRanking.computeCandidateCslsHubness(img, bank, bank.size / 512, 10) else 0f
-        } else {
-            cslsHub = 0f
-        }
-
-        val capI8 = if (compat && cap != null && cap.size == 512) {
-            ByteArray(512).also { SearchRanking.quantizeUnitVec512(cap, it) }
-        } else null
-
-        val sCount = if (compat && scn != null && scn.size >= 512) scn.size / 512 else 0
-        val scnI8 = if (sCount > 0 && scn != null) {
-            ByteArray(sCount * 512).also { buf ->
-                val tmp = FloatArray(512)
-                for (s in 0 until sCount) {
-                    System.arraycopy(scn, s * 512, tmp, 0, 512)
-                    SearchRanking.quantizeUnitVec512(tmp, buf, s * 512)
-                }
-            }
-        } else null
-
         return ResidentSearchEntry(
             meme = meme,
             labels = labels,
             normalizedTagSet = normTags,
-            compatibleModel = compat,
-            imageInt8 = imgI8,
-            imageRabit64 = rabit,
-            cslsHubness = cslsHub,
-            captionInt8 = capI8,
-            captionFp32ForMean = if (capI8 != null) cap else null,
-            scenesInt8 = scnI8,
-            sceneCount = sCount,
+            compatibleModel = false,
+            imageInt8 = EMPTY_BYTES,
+            imageRabit64 = EMPTY_LONGS,
+            cslsHubness = 0f,
+            captionInt8 = null,
+            captionFp32ForMean = null,
+            scenesInt8 = null,
+            sceneCount = 0,
             document = doc,
             humanTagWords = humanTagW,
             tagWords = tagW,
@@ -657,7 +658,225 @@ internal class SqliteLibraryStore(val context: Context) : LibraryStore {
         )
     }
 
-    private fun packResidentIndex(byId: LinkedHashMap<Long, ResidentSearchEntry>): ResidentSearchIndex {
+    private fun quantizeSceneVectors(scn: FloatArray, count: Int): ByteArray {
+        val buf = ByteArray(count * 512)
+        val tmp = FloatArray(512)
+        for (s in 0 until count) {
+            System.arraycopy(scn, s * 512, tmp, 0, 512)
+            SearchRanking.quantizeUnitVec512(tmp, buf, s * 512)
+        }
+        return buf
+    }
+
+    private fun attachEntryVectors(
+        base: ResidentSearchEntry,
+        vec: Triple<FloatArray, FloatArray?, FloatArray?>?,
+        cslsHub: Float,
+    ): ResidentSearchEntry {
+        val img = vec?.first?.takeIf { it.size == 512 }
+        val compat = img != null
+        val imgI8 = if (compat) ByteArray(512) else EMPTY_BYTES
+        val rabit = if (compat) LongArray(8) else EMPTY_LONGS
+        if (img != null) SearchRanking.quantizeUnitVec512(img, imgI8, 0, rabit, 0)
+        val cap = if (compat) vec?.second?.takeIf { it.size == 512 } else null
+        val capI8 = cap?.let { ByteArray(512).also { dst -> SearchRanking.quantizeUnitVec512(it, dst) } }
+        val scn = if (compat) vec?.third?.takeIf { it.size >= 512 } else null
+        val sCount = if (scn != null) scn.size / 512 else 0
+        val scnI8 = if (scn != null && sCount > 0) quantizeSceneVectors(scn, sCount) else null
+        return ResidentSearchEntry(
+            meme = base.meme,
+            labels = base.labels,
+            normalizedTagSet = base.normalizedTagSet,
+            compatibleModel = compat,
+            imageInt8 = imgI8,
+            imageRabit64 = rabit,
+            cslsHubness = if (compat) cslsHub else 0f,
+            captionInt8 = capI8,
+            captionFp32ForMean = cap,
+            scenesInt8 = scnI8,
+            sceneCount = sCount,
+            document = base.document,
+            humanTagWords = base.humanTagWords,
+            tagWords = base.tagWords,
+            quoteWords = base.quoteWords,
+            captionWords = base.captionWords,
+            extraWords = base.extraWords,
+            docWords = base.docWords,
+            realPhraseDoc = base.realPhraseDoc,
+        )
+    }
+
+    private fun hydrateEntryChunk(
+        chunk: List<ResidentSearchEntry>,
+        vecsById: Map<Long, Triple<FloatArray, FloatArray?, FloatArray?>>,
+        cslsBank: FloatArray,
+    ): List<ResidentSearchEntry> {
+        val compatIndices = IntArray(chunk.size)
+        var compatCount = 0
+        for (i in chunk.indices) {
+            val v = vecsById[chunk[i].meme.id]
+            if (v != null && v.first.size == 512) {
+                compatIndices[compatCount++] = i
+            }
+        }
+        val hubs = if (compatCount > 0 && cslsBank.isNotEmpty()) {
+            val flat = FloatArray(compatCount * 512)
+            for (k in 0 until compatCount) {
+                val img = vecsById[chunk[compatIndices[k]].meme.id]?.first ?: continue
+                System.arraycopy(img, 0, flat, k * 512, 512)
+            }
+            SearchRanking.computeCandidateCslsHubnessBatch(flat, compatCount, cslsBank, cslsBank.size / 512, 10)
+        } else EMPTY_FLOATS
+        val hubByPos = FloatArray(chunk.size)
+        for (k in 0 until compatCount) {
+            if (k < hubs.size) hubByPos[compatIndices[k]] = hubs[k]
+        }
+        return List(chunk.size) { i ->
+            attachEntryVectors(chunk[i], vecsById[chunk[i].meme.id], hubByPos[i])
+        }
+    }
+
+    private suspend fun tokenizeMemesParallel(memes: List<Meme>): List<ResidentSearchEntry> {
+        if (memes.size < 256) return memes.map(::buildTextEntry)
+        val workers = minOf(4, Runtime.getRuntime().availableProcessors().coerceAtLeast(2))
+        val step = (memes.size + workers - 1) / workers
+        return coroutineScope {
+            (0 until workers).mapNotNull { w ->
+                val from = w * step
+                val to = minOf(memes.size, from + step)
+                if (from >= to) null else async(Dispatchers.Default) {
+                    val slice = ArrayList<ResidentSearchEntry>(to - from)
+                    for (i in from until to) slice.add(buildTextEntry(memes[i]))
+                    slice
+                }
+            }.awaitAll().flatten()
+        }
+    }
+
+    private suspend fun hydrateEntriesParallel(
+        entries: List<ResidentSearchEntry>,
+        vecsById: Map<Long, Triple<FloatArray, FloatArray?, FloatArray?>>,
+        cslsBank: FloatArray,
+    ): List<ResidentSearchEntry> {
+        if (entries.size < 128) return hydrateEntryChunk(entries, vecsById, cslsBank)
+        val workers = minOf(4, Runtime.getRuntime().availableProcessors().coerceAtLeast(2))
+        val step = (entries.size + workers - 1) / workers
+        return coroutineScope {
+            (0 until workers).mapNotNull { w ->
+                val from = w * step
+                val to = minOf(entries.size, from + step)
+                if (from >= to) null else async(Dispatchers.Default) {
+                    hydrateEntryChunk(entries.subList(from, to), vecsById, cslsBank)
+                }
+            }.awaitAll().flatten()
+        }
+    }
+
+    private fun packTextOnlyIndex(byId: LinkedHashMap<Long, ResidentSearchEntry>): ResidentSearchIndex {
+        val list = ArrayList(byId.values)
+        val df = HashMap<String, Int>(4096)
+        val allTagLabels = LinkedHashSet<String>()
+        for (e in list) {
+            for (l in e.labels) if (l.isNotBlank()) allTagLabels.add(l)
+            for (w in e.docWords) df[w] = (df[w] ?: 0) + 1
+        }
+        return ResidentSearchIndex(
+            byId = byId,
+            entries = list,
+            vocab = SearchVocab.fromCounts(df),
+            docFreq = df,
+            tagLabels = allTagLabels.sorted(),
+            imageMatInt8 = EMPTY_BYTES,
+            imageRabit64 = EMPTY_LONGS,
+            hasImage = EMPTY_BOOLEANS,
+            imgCslsHubness = EMPTY_FLOATS,
+            scenePoolInt8 = null,
+            sceneOffsets = IntArray(1),
+            captionMatInt8 = null,
+            hasCaption = EMPTY_BOOLEANS,
+            capHubness = EMPTY_FLOATS,
+        ).apply { vectorsReady = false }
+    }
+
+    private fun computeTextStats(
+        list: List<ResidentSearchEntry>,
+    ): Triple<SearchVocab, Map<String, Int>, List<String>> {
+        val df = HashMap<String, Int>(4096)
+        val allTagLabels = LinkedHashSet<String>()
+        for (e in list) {
+            for (l in e.labels) if (l.isNotBlank()) allTagLabels.add(l)
+            for (w in e.docWords) df[w] = (df[w] ?: 0) + 1
+        }
+        return Triple(SearchVocab.fromCounts(df), df, allTagLabels.sorted())
+    }
+
+    private fun packScenePool(list: List<ResidentSearchEntry>, offsets: IntArray, totalScenes: Int): ByteArray? {
+        if (totalScenes <= 0) return null
+        val pool = ByteArray(totalScenes * 512)
+        for ((i, e) in list.withIndex()) {
+            val sb = e.scenesInt8 ?: continue
+            if (e.sceneCount > 0) System.arraycopy(sb, 0, pool, offsets[i] * 512, e.sceneCount * 512)
+        }
+        return pool
+    }
+
+    private fun computeCaptionHubness(
+        capMatI8: ByteArray,
+        hasCap: BooleanArray,
+        capMean: FloatArray,
+    ): FloatArray {
+        val n = hasCap.size
+        val dim = 512
+        val capHub = FloatArray(n)
+        var normSq = 0.0
+        for (d in 0 until dim) normSq += capMean[d].toDouble() * capMean[d]
+        val inv = if (normSq > 1e-12) (1.0 / kotlin.math.sqrt(normSq)).toFloat() else 0f
+        if (inv <= 0f) return capHub
+        for (d in 0 until dim) capMean[d] *= inv
+        for (i in 0 until n) {
+            if (!hasCap[i]) continue
+            val off = i * dim
+            var dot = 0f
+            for (d in 0 until dim) dot += (capMatI8[off + d].toFloat() / 127f) * capMean[d]
+            capHub[i] = dot
+        }
+        return capHub
+    }
+
+    private fun packCaptionMatrices(
+        list: List<ResidentSearchEntry>,
+    ): Triple<ByteArray?, BooleanArray, FloatArray> {
+        val n = list.size
+        val dim = 512
+        val hasCap = BooleanArray(n)
+        val capMean = FloatArray(dim)
+        var capCount = 0
+        for ((i, e) in list.withIndex()) {
+            val cb = e.captionInt8 ?: continue
+            hasCap[i] = true
+            capCount++
+            val fp = e.captionFp32ForMean
+            if (fp != null && fp.size == dim) {
+                for (d in 0 until dim) capMean[d] += fp[d]
+            } else {
+                for (d in 0 until dim) capMean[d] += cb[d].toFloat() / 127f
+            }
+        }
+        if (capCount == 0) return Triple(null, hasCap, FloatArray(n))
+        val capMatI8 = ByteArray(n * dim)
+        for ((i, e) in list.withIndex()) {
+            val cb = e.captionInt8 ?: continue
+            System.arraycopy(cb, 0, capMatI8, i * dim, dim)
+        }
+        return Triple(capMatI8, hasCap, computeCaptionHubness(capMatI8, hasCap, capMean))
+    }
+
+    private fun packResidentIndex(
+        byId: LinkedHashMap<Long, ResidentSearchEntry>,
+        vectorsReady: Boolean = true,
+        reuseTextStatsFrom: ResidentSearchIndex? = null,
+    ): ResidentSearchIndex {
+        if (!vectorsReady) return packTextOnlyIndex(byId)
         val list = ArrayList(byId.values)
         val n = list.size
         val dim = 512
@@ -667,80 +886,30 @@ internal class SqliteLibraryStore(val context: Context) : LibraryStore {
         val imgCsls = FloatArray(n)
         val sceneOffsets = IntArray(n + 1)
         var totalScenes = 0
-        var anyCap = false
-        val hasCap = BooleanArray(n)
-        val capMean = FloatArray(dim)
-        var capCount = 0
-        val df = HashMap<String, Int>(4096)
-        val allTagLabels = LinkedHashSet<String>()
-
         for ((i, e) in list.withIndex()) {
             sceneOffsets[i] = totalScenes
             totalScenes += e.sceneCount
-            for (l in e.labels) if (l.isNotBlank()) allTagLabels.add(l)
-            for (w in e.docWords) df[w] = (df[w] ?: 0) + 1
             if (e.compatibleModel) {
                 System.arraycopy(e.imageInt8, 0, imgMatI8, i * dim, dim)
                 System.arraycopy(e.imageRabit64, 0, imgRabit, i * 8, 8)
                 hasImg[i] = true
                 imgCsls[i] = e.cslsHubness
             }
-            if (e.captionInt8 != null) {
-                anyCap = true
-                hasCap[i] = true
-                val fp = e.captionFp32ForMean
-                if (fp != null && fp.size == dim) {
-                    for (d in 0 until dim) capMean[d] += fp[d]
-                } else {
-                    for (d in 0 until dim) capMean[d] += e.captionInt8[d].toFloat() / 127f
-                }
-                capCount++
-            }
         }
         sceneOffsets[n] = totalScenes
-
-        val scenePoolI8 = if (totalScenes > 0) {
-            ByteArray(totalScenes * dim).also { pool ->
-                for ((i, e) in list.withIndex()) {
-                    val sb = e.scenesInt8
-                    if (sb != null && e.sceneCount > 0) {
-                        System.arraycopy(sb, 0, pool, sceneOffsets[i] * dim, e.sceneCount * dim)
-                    }
-                }
-            }
-        } else null
-
-        val capMatI8 = if (anyCap) {
-            ByteArray(n * dim).also { mat ->
-                for ((i, e) in list.withIndex()) {
-                    val cb = e.captionInt8 ?: continue
-                    System.arraycopy(cb, 0, mat, i * dim, dim)
-                }
-            }
-        } else null
-
-        val capHub = FloatArray(n)
-        if (capCount > 0 && capMatI8 != null) {
-            var normSq = 0.0
-            for (d in 0 until dim) normSq += capMean[d].toDouble() * capMean[d]
-            val inv = if (normSq > 1e-12) (1.0 / kotlin.math.sqrt(normSq)).toFloat() else 0f
-            if (inv > 0f) {
-                for (d in 0 until dim) capMean[d] *= inv
-                for (i in 0 until n) {
-                    if (!hasCap[i]) continue
-                    val off = i * dim
-                    var dot = 0f
-                    for (d in 0 until dim) dot += (capMatI8[off + d].toFloat() / 127f) * capMean[d]
-                    capHub[i] = dot
-                }
-            }
+        val scenePoolI8 = packScenePool(list, sceneOffsets, totalScenes)
+        val (capMatI8, hasCap, capHub) = packCaptionMatrices(list)
+        val stats = if (reuseTextStatsFrom != null) {
+            Triple(reuseTextStatsFrom.vocab, reuseTextStatsFrom.docFreq, reuseTextStatsFrom.tagLabels)
+        } else {
+            computeTextStats(list)
         }
         return ResidentSearchIndex(
             byId = byId,
             entries = list,
-            vocab = SearchVocab.fromCounts(df),
-            docFreq = df,
-            tagLabels = allTagLabels.sorted(),
+            vocab = stats.first,
+            docFreq = stats.second,
+            tagLabels = stats.third,
             imageMatInt8 = imgMatI8,
             imageRabit64 = imgRabit,
             hasImage = hasImg,
@@ -750,23 +919,20 @@ internal class SqliteLibraryStore(val context: Context) : LibraryStore {
             captionMatInt8 = capMatI8,
             hasCaption = hasCap,
             capHubness = capHub,
-        )
+        ).apply { this.vectorsReady = true }
     }
 
-    private fun loadRowsIntoMap(
+    private fun readMemesMetadata(
         db: SQLiteDatabase,
-        target: LinkedHashMap<Long, ResidentSearchEntry>,
         onlyIds: Set<Long>?,
         signal: CancellationSignal?,
-    ) {
-        val emptyVec = FloatArray(0)
+    ): List<Meme> {
         val whereSql = if (onlyIds != null) {
-            if (onlyIds.isEmpty()) return
+            if (onlyIds.isEmpty()) return emptyList()
             " WHERE id IN (${onlyIds.joinToString(",")})"
         } else ""
-
+        val out = ArrayList<Meme>(onlyIds?.size ?: 2500)
         // Pass 1: compact metadata columns only (omitting large cloud_observation JSON to avoid 2 MB CursorWindow faults).
-        val memesById = LinkedHashMap<Long, Meme>(onlyIds?.size ?: 2500)
         // ast-grep-ignore: kt-no-raw-sql-interpolation -- internal WHERE clause over validated Long IDs
         db.rawQuery(
             """
@@ -779,23 +945,25 @@ internal class SqliteLibraryStore(val context: Context) : LibraryStore {
             null,
             signal,
         ).use { cursor ->
-            while (cursor.moveToNext()) {
-                val m = cursorToMeme(cursor)
-                memesById[m.id] = m
-            }
+            while (cursor.moveToNext()) out.add(cursorToMeme(cursor))
         }
-        if (onlyIds != null) {
-            for (id in onlyIds) if (id !in memesById) target.remove(id)
-        }
-        if (memesById.isEmpty()) return
+        return out
+    }
 
-        // Pass 2: primary search vectors only (skipping 768-d DINO visual blobs cuts cursor transfer in half!).
+    private fun readPrimaryVectors(
+        db: SQLiteDatabase,
+        onlyIds: Set<Long>?,
+        signal: CancellationSignal?,
+    ): HashMap<Long, Triple<FloatArray, FloatArray?, FloatArray?>> {
+        val emptyVec = EMPTY_FLOATS
         val vecWhere = if (onlyIds != null) {
+            if (onlyIds.isEmpty()) return HashMap()
             "WHERE model IN (?, ?) AND id IN (${onlyIds.joinToString(",")})"
         } else {
             "WHERE model IN (?, ?)"
         }
-        val vecsById = HashMap<Long, Triple<FloatArray, FloatArray?, FloatArray?>>(memesById.size * 2)
+        val vecsById = HashMap<Long, Triple<FloatArray, FloatArray?, FloatArray?>>(onlyIds?.size?.times(2) ?: 4096)
+        // Pass 2: primary search vectors only (skipping 768-d DINO visual blobs cuts cursor transfer in half!).
         // ast-grep-ignore: kt-no-raw-sql-interpolation -- internal WHERE clause with bound fingerprint args
         db.rawQuery(
             "SELECT id, image, caption, scenes FROM vectors $vecWhere",
@@ -810,53 +978,148 @@ internal class SqliteLibraryStore(val context: Context) : LibraryStore {
                 vecsById[id] = Triple(img, cap, scn)
             }
         }
-
-        for ((id, m) in memesById) {
-            val v = vecsById[id]
-            target[id] = buildResidentEntry(
-                meme = m,
-                img = v?.first ?: emptyVec,
-                cap = v?.second,
-                scn = v?.third,
-                compat = v != null && v.first.size == 512,
-            )
-        }
+        return vecsById
     }
 
-    /**
-     * With [waitForBuild] false (searches), a call arriving while another thread builds or patches the index returns
-     * the last packed snapshot, or null for the SQLite path, instead of queueing every keystroke behind the build.
-     */
-    private fun residentIndexIfEligible(db: SQLiteDatabase, signal: CancellationSignal?, waitForBuild: Boolean = true): ResidentSearchIndex? {
-        if (waitForBuild) residentLock.lock() else if (!residentLock.tryLock()) return cachedResidentIndex
-        try {
-            val dirty = drainDirtySearchIds(db)
-            val existing = cachedResidentIndex
-            if (existing != null) {
-                if (dirty.isEmpty()) return existing
-                if (existing.byId.size + dirty.size <= maxResidentMemes && dirty.size <= 256) {
-                    loadRowsIntoMap(db, existing.byId, dirty, signal)
-                    return if (existing.byId.isEmpty() || existing.byId.size > maxResidentMemes) {
-                        cachedResidentIndex = null
-                        null
-                    } else {
-                        packResidentIndex(existing.byId).also { cachedResidentIndex = it }
+    private suspend fun patchDirtyIntoMap(
+        db: SQLiteDatabase,
+        target: LinkedHashMap<Long, ResidentSearchEntry>,
+        onlyIds: Set<Long>,
+        includeVectors: Boolean,
+        signal: CancellationSignal?,
+    ) {
+        if (onlyIds.isEmpty()) return
+        val memes = readMemesMetadata(db, onlyIds, signal)
+        val presentIds = HashSet<Long>(memes.size * 2)
+        for (m in memes) presentIds.add(m.id)
+        for (id in onlyIds) if (id !in presentIds) target.remove(id)
+        if (memes.isEmpty()) return
+        val textEntries = tokenizeMemesParallel(memes)
+        val finalEntries = if (includeVectors) {
+            val vecs = readPrimaryVectors(db, onlyIds, signal)
+            val bank = ensureCslsBank()
+            hydrateEntriesParallel(textEntries, vecs, bank)
+        } else textEntries
+        for (e in finalEntries) target[e.meme.id] = e
+    }
+
+    private fun publishResidentSnapshot(snapshot: ResidentSearchIndex, startEpoch: Long): ResidentSearchIndex {
+        withResidentLock {
+            if (residentBuildEpoch.get() != startEpoch) return snapshot
+            val prior = cachedResidentIndex
+            if (prior != null) {
+                for ((id, oldEntry) in prior.byId) {
+                    val fresh = snapshot.byId[id] ?: continue
+                    if (oldEntry.meme.copyCount > fresh.meme.copyCount) {
+                        fresh.meme = fresh.meme.copy(
+                            copyCount = oldEntry.meme.copyCount,
+                            lastCopiedAt = oldEntry.meme.lastCopiedAt,
+                        )
                     }
                 }
             }
-            val total = db.rawQuery("SELECT COUNT(*) FROM memes", null).use { c ->
-                if (c.moveToNext()) c.getInt(0) else 0
+            cachedResidentIndex = snapshot
+        }
+        return snapshot
+    }
+
+    private suspend fun hydrateStage1ToStage2(
+        db: SQLiteDatabase,
+        stage1: ResidentSearchIndex,
+        signal: CancellationSignal?,
+        startEpoch: Long,
+    ): ResidentSearchIndex {
+        val (bank, vecsById) = coroutineScope {
+            val bankDef = async(Dispatchers.Default) { ensureCslsBank() }
+            val vecsDef = async(Dispatchers.IO) { readPrimaryVectors(db, onlyIds = null, signal = signal) }
+            bankDef.await() to vecsDef.await()
+        }
+        val hydrated = hydrateEntriesParallel(stage1.entries, vecsById, bank)
+        val map = LinkedHashMap<Long, ResidentSearchEntry>(hydrated.size * 2)
+        for (e in hydrated) map[e.meme.id] = e
+        val lateDirty = drainDirtySearchIds(db)
+        if (lateDirty.isNotEmpty()) {
+            patchDirtyIntoMap(db, map, lateDirty, includeVectors = true, signal = signal)
+        }
+        val packed = packResidentIndex(
+            byId = map,
+            vectorsReady = true,
+            reuseTextStatsFrom = if (lateDirty.isEmpty()) stage1 else null,
+        )
+        return publishResidentSnapshot(packed, startEpoch)
+    }
+
+    /**
+     * Two-stage non-blocking resident index loader:
+     * - Stage 1 (`needVectors = false`): loads metadata + tokenized text only (~150 ms) so lexical search stays in-RAM.
+     * - Stage 2 (`needVectors = true`): hydrates primary vectors + fp16 concepts + batched CSLS in parallel (~500 ms).
+     * Readers targeting an already-published stage return lock-free; concurrent builders coalesce via [residentBuildMutex].
+     */
+    private suspend fun updateExistingResidentIndex(
+        db: SQLiteDatabase,
+        existing: ResidentSearchIndex,
+        dirty: Set<Long>,
+        signal: CancellationSignal?,
+        needVectors: Boolean,
+        startEpoch: Long,
+    ): ResidentSearchIndex? {
+        if (dirty.isEmpty()) {
+            return if (!needVectors || existing.vectorsReady) existing
+            else hydrateStage1ToStage2(db, existing, signal, startEpoch)
+        }
+        val canPatch = dirty.size <= 256 && existing.byId.size + dirty.size <= maxResidentMemes
+        if (!canPatch) return null
+        val base = if (!existing.vectorsReady && needVectors) {
+            hydrateStage1ToStage2(db, existing, signal, startEpoch)
+        } else existing
+        val patched = LinkedHashMap(base.byId)
+        patchDirtyIntoMap(db, patched, dirty, includeVectors = base.vectorsReady, signal = signal)
+        if (patched.isEmpty() || patched.size > maxResidentMemes) {
+            clearResidentIndex()
+            return null
+        }
+        return publishResidentSnapshot(packResidentIndex(patched, vectorsReady = base.vectorsReady), startEpoch)
+    }
+
+    private suspend fun buildColdResidentIndex(
+        db: SQLiteDatabase,
+        signal: CancellationSignal?,
+        needVectors: Boolean,
+        startEpoch: Long,
+    ): ResidentSearchIndex? {
+        val total = db.rawQuery("SELECT COUNT(*) FROM memes", null).use { c ->
+            if (c.moveToNext()) c.getInt(0) else 0
+        }
+        if (total <= 0 || total > maxResidentMemes) {
+            clearResidentIndex()
+            return null
+        }
+        val memes = readMemesMetadata(db, onlyIds = null, signal = signal)
+        if (memes.isEmpty()) return null
+        val textEntries = tokenizeMemesParallel(memes)
+        val textMap = LinkedHashMap<Long, ResidentSearchEntry>(textEntries.size * 2)
+        for (e in textEntries) textMap[e.meme.id] = e
+        val stage1 = publishResidentSnapshot(packResidentIndex(textMap, vectorsReady = false), startEpoch)
+        return if (!needVectors) stage1 else hydrateStage1ToStage2(db, stage1, signal, startEpoch)
+    }
+
+    private suspend fun ensureResidentIndex(
+        db: SQLiteDatabase,
+        signal: CancellationSignal?,
+        needVectors: Boolean,
+    ): ResidentSearchIndex? {
+        val fast = cachedResidentIndex
+        val fastSatisfies = fast != null && (!needVectors || fast.vectorsReady)
+        if (fastSatisfies && !hasDirtySearchIds(db)) return fast
+        return residentBuildMutex.withLock {
+            val startEpoch = residentBuildEpoch.get()
+            val dirty = drainDirtySearchIds(db)
+            val existing = cachedResidentIndex
+            if (existing != null) {
+                val updated = updateExistingResidentIndex(db, existing, dirty, signal, needVectors, startEpoch)
+                if (updated != null || cachedResidentIndex == null) return@withLock updated
             }
-            if (total <= 0 || total > maxResidentMemes) {
-                cachedResidentIndex = null
-                return null
-            }
-            val freshMap = LinkedHashMap<Long, ResidentSearchEntry>(total * 2)
-            loadRowsIntoMap(db, freshMap, onlyIds = null, signal = signal)
-            if (freshMap.isEmpty()) return null
-            return packResidentIndex(freshMap).also { cachedResidentIndex = it }
-        } finally {
-            residentLock.unlock()
+            buildColdResidentIndex(db, signal, needVectors, startEpoch)
         }
     }
 
@@ -1175,8 +1438,9 @@ internal class SqliteLibraryStore(val context: Context) : LibraryStore {
         val emptyVector = FloatArray(0)
         val tagKey = tag?.takeIf { it.isNotBlank() }?.let(TagMerge::normalizeTagLabel)
         try {
-            val resident = residentIndexIfEligible(db, signal, waitForBuild = false)
+            val resident = ensureResidentIndex(db, signal, needVectors = semantic)
             if (resident != null) {
+                val paddedPhrase = if (hasPhrase) " $phrase " else ""
                 // 100% RAM-only fast path: zero SQLite queries, zero FTS segment merges, NEON batch dense cosines!
                 val rEntries = resident.entries
                 val totalDocs = rEntries.size.coerceAtLeast(1)
@@ -1230,7 +1494,7 @@ internal class SqliteLibraryStore(val context: Context) : LibraryStore {
                     val meme = entry.meme
                     if (!kind.isNullOrBlank() && meme.kind != kind) continue
                     if (tagKey != null && tagKey !in entry.normalizedTagSet) continue
-                    val phraseHit = hasPhrase && SearchText.containsPhrase(entry.realPhraseDoc, phrase)
+                    val phraseHit = hasPhrase && SearchText.containsPaddedPhrase(entry.paddedPhraseDoc, paddedPhrase)
                     val baseDense = if (denseScores != null) denseScores[idx] else 0f
                     val score = SearchRanking.calibratedResidentScore(
                         semantic = semantic,

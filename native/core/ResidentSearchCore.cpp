@@ -228,4 +228,55 @@ int batchDenseScoresQuantized512(
     return count;
 }
 
+void computeCandidateCslsHubnessBatch(
+    const float* imagesFp32,
+    int count,
+    const float* queryBankFlat,
+    int bankCount,
+    int dim,
+    int topK,
+    float* outHubness) {
+    if (imagesFp32 == nullptr || outHubness == nullptr || count <= 0) return;
+    for (int i = 0; i < count; ++i) {
+        outHubness[i] = computeCandidateCslsHubness(
+            imagesFp32 + static_cast<size_t>(i) * static_cast<size_t>(dim),
+            queryBankFlat,
+            bankCount,
+            dim,
+            topK);
+    }
+}
+
+void decodeFp16BeToFp32(const uint8_t* srcBe, float* dst, int count) {
+    if (srcBe == nullptr || dst == nullptr || count <= 0) return;
+    for (int i = 0; i < count; ++i) {
+        const uint32_t hbits = (static_cast<uint32_t>(srcBe[i * 2]) << 8) | static_cast<uint32_t>(srcBe[i * 2 + 1]);
+        uint32_t mant = hbits & 0x03ffu;
+        uint32_t exp = hbits & 0x7c00u;
+        if (exp == 0x7c00u) {
+            exp = 0x3fc00u;
+        } else if (exp != 0u) {
+            exp += 0x1c000u;
+            if (mant == 0u && exp > 0x1c400u) {
+                const uint32_t bits = ((hbits & 0x8000u) << 16) | (exp << 13);
+                float f = 0.0f;
+                std::memcpy(&f, &bits, sizeof(float));
+                dst[i] = f;
+                continue;
+            }
+        } else if (mant != 0u) {
+            exp = 0x1c400u;
+            do {
+                mant <<= 1;
+                exp -= 0x400u;
+            } while ((mant & 0x400u) == 0u);
+            mant &= 0x3ffu;
+        }
+        const uint32_t bits = ((hbits & 0x8000u) << 16) | ((exp | mant) << 13);
+        float f = 0.0f;
+        std::memcpy(&f, &bits, sizeof(float));
+        dst[i] = f;
+    }
+}
+
 } // namespace memeget::core

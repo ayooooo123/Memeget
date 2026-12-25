@@ -57,6 +57,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -72,6 +73,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -338,15 +341,19 @@ internal fun LibraryScreen(
         }
     }
 
-    // Pre-warm the MobileCLIP-S2 text encoder and the resident search index on mount, side by side. The text tower
-    // has its own native lock outside the indexing model lease, so it warms even while background work runs.
-    // Searches typed before the index is built use the SQLite/FTS path instead of waiting for it.
+    // Pre-warm the MobileCLIP-S2 text encoder and the two-stage resident search index right after the first frame
+    // draws so cold startup never stalls Compose rendering, then let background scanning start without lock contention.
+    var searchWarmupDone by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
-        launch(Dispatchers.Default) { runCatching { engine.warmTextEncoder() } }
-        withContext(Dispatchers.IO) { runCatching { store.warmSearchIndex() } }
+        withFrameNanos { }
+        coroutineScope {
+            launch(Dispatchers.Default) { runCatching { engine.warmTextEncoder() } }
+            launch(Dispatchers.IO) { runCatching { store.warmSearchIndex() } }
+        }
+        searchWarmupDone = true
     }
-    LaunchedEffect(hasCameraRollAccess) {
-        if (hasCameraRollAccess && !coordinator.progress.value.running) {
+    LaunchedEffect(hasCameraRollAccess, searchWarmupDone) {
+        if (searchWarmupDone && hasCameraRollAccess && !coordinator.progress.value.running) {
             withContext(Dispatchers.IO) {
                 runCatching { coordinator.scanAndStart() }
             }
@@ -456,14 +463,15 @@ internal fun LibraryScreen(
             hasMore = more
             loadingFirstPage = false
         }
-        // Fetch `wanted + 1` in ONE call (`<= 256`) instead of clamping at `PAGE_SIZE = 90` and scanning the whole library twice!
+        // Fetch `wanted + 1` in ONE call (`<= 256`) and stop as soon as the store returns fewer rows than requested.
         suspend fun searchWindow(vector: FloatArray?, effectiveKind: String?): Triple<List<Meme>, SearchCursor?, Boolean> = withContext(Dispatchers.IO) {
             val hits = ArrayList<SearchHit>(wanted + 1)
             var cursor: SearchCursor? = null
             while (hits.size <= wanted) {
-                val page = store.search(key.first, vector, effectiveKind, selectedTag, minOf(256, wanted + 1 - hits.size), cursor)
+                val requestLimit = minOf(256, wanted + 1 - hits.size)
+                val page = store.search(key.first, vector, effectiveKind, selectedTag, requestLimit, cursor)
                 hits.addAll(page)
-                if (page.isEmpty() || hits.size > wanted) break
+                if (page.size < requestLimit || hits.size > wanted) break
                 val last = page.last()
                 cursor = SearchCursor(last.score, last.meme.modifiedAt, last.meme.id)
             }
@@ -502,39 +510,73 @@ internal fun LibraryScreen(
                 // With the query vector already known (a refresh, or a query typed before) go straight to hybrid:
                 // publishing the lexical order first and then the hybrid order flipped the grid on every re-run.
                 var currentResults = emptyList<Meme>()
+                val vector: FloatArray?
                 if (cachedVec == null) {
-                    val lexQueryStartMs = SystemClock.elapsedRealtime()
-                    val lexical = searchWindow(null, searchKind)
-                    val lexEndMs = SystemClock.elapsedRealtime()
-                    searchCursor = lexical.second
-                    publish(lexical.first, lexical.third)
-                    currentResults = lexical.first
-                    DebugTimingLog.logSearch(
-                        pass = SearchPassKind.LEXICAL,
-                        totalMs = lexEndMs - searchStartMs,
-                        queryMs = lexEndMs - lexQueryStartMs,
-                        cachedVec = false,
-                        hits = lexical.first.size,
-                    )
-                }
-                var debounceMs = 0L
-                var embedMs = 0L
-                val vector = cachedVec ?: try {
-                    // Wait for a brief thumb pause so typing a 12-letter query doesn't queue 10 neural CPU forwards.
-                    val debounceStartMs = SystemClock.elapsedRealtime()
-                    delay(150)
-                    val embedStartMs = SystemClock.elapsedRealtime()
-                    debounceMs = embedStartMs - debounceStartMs
-                    val computed = engine.embedText(distilled.embedText)
-                    embedMs = SystemClock.elapsedRealtime() - embedStartMs
-                    computed
-                } catch (failure: Exception) {
-                    if (failure is CancellationException) throw failure
-                    searchError = "Text matches shown; semantic search unavailable: ${failure.message}"
-                    null
-                }
-                queryVector = vector
-                if (vector != null) {
+                    // Overlap the 150 ms debounce + off-Main text embedding + hybrid query with the instant lexical pass
+                    // so Compose tile layout never delays the neural forward pass and text results appear first.
+                    val hybridJob = async(Dispatchers.Default) {
+                        val debounceStartMs = SystemClock.elapsedRealtime()
+                        delay(150)
+                        val embedStartMs = SystemClock.elapsedRealtime()
+                        val debounceMs = embedStartMs - debounceStartMs
+                        val computed = engine.embedText(distilled.embedText)
+                        val embedMs = SystemClock.elapsedRealtime() - embedStartMs
+                        val hybridQueryStartMs = SystemClock.elapsedRealtime()
+                        val hybrid = searchWindow(computed, searchKind)
+                        val hybridEndMs = SystemClock.elapsedRealtime()
+                        HybridPassOutcome(
+                            vector = computed,
+                            window = hybrid,
+                            debounceMs = debounceMs,
+                            embedMs = embedMs,
+                            queryMs = hybridEndMs - hybridQueryStartMs,
+                            endMs = hybridEndMs,
+                        )
+                    }
+                    try {
+                        val lexQueryStartMs = SystemClock.elapsedRealtime()
+                        val lexical = searchWindow(null, searchKind)
+                        val lexEndMs = SystemClock.elapsedRealtime()
+                        searchCursor = lexical.second
+                        publish(lexical.first, lexical.third)
+                        currentResults = lexical.first
+                        DebugTimingLog.logSearch(
+                            pass = SearchPassKind.LEXICAL,
+                            totalMs = lexEndMs - searchStartMs,
+                            queryMs = lexEndMs - lexQueryStartMs,
+                            cachedVec = false,
+                            hits = lexical.first.size,
+                        )
+                    } catch (failure: Exception) {
+                        hybridJob.cancel()
+                        throw failure
+                    }
+                    val hybridOutcome = try {
+                        hybridJob.await()
+                    } catch (failure: Exception) {
+                        if (failure is CancellationException) throw failure
+                        searchError = "Text matches shown; semantic search unavailable: ${failure.message}"
+                        null
+                    }
+                    vector = hybridOutcome?.vector
+                    queryVector = vector
+                    if (hybridOutcome != null) {
+                        searchCursor = hybridOutcome.window.second
+                        publish(hybridOutcome.window.first, hybridOutcome.window.third)
+                        currentResults = hybridOutcome.window.first
+                        DebugTimingLog.logSearch(
+                            pass = SearchPassKind.HYBRID,
+                            totalMs = hybridOutcome.endMs - searchStartMs,
+                            debounceMs = hybridOutcome.debounceMs,
+                            embedMs = hybridOutcome.embedMs,
+                            queryMs = hybridOutcome.queryMs,
+                            cachedVec = false,
+                            hits = hybridOutcome.window.first.size,
+                        )
+                    }
+                } else {
+                    vector = cachedVec
+                    queryVector = vector
                     val hybridQueryStartMs = SystemClock.elapsedRealtime()
                     val hybrid = searchWindow(vector, searchKind)
                     val hybridEndMs = SystemClock.elapsedRealtime()
@@ -544,10 +586,10 @@ internal fun LibraryScreen(
                     DebugTimingLog.logSearch(
                         pass = SearchPassKind.HYBRID,
                         totalMs = hybridEndMs - searchStartMs,
-                        debounceMs = debounceMs,
-                        embedMs = embedMs,
+                        debounceMs = 0L,
+                        embedMs = 0L,
                         queryMs = hybridEndMs - hybridQueryStartMs,
-                        cachedVec = cachedVec != null,
+                        cachedVec = true,
                         hits = hybrid.first.size,
                     )
                 }
@@ -1534,3 +1576,12 @@ private fun rememberSettledRevision(revision: StateFlow<Long>, settleMillis: Lon
     }
     return settled
 }
+
+private data class HybridPassOutcome(
+    val vector: FloatArray,
+    val window: Triple<List<Meme>, SearchCursor?, Boolean>,
+    val debounceMs: Long,
+    val embedMs: Long,
+    val queryMs: Long,
+    val endMs: Long,
+)
