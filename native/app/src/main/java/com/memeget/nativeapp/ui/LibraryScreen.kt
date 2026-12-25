@@ -2,7 +2,10 @@ package com.memeget.nativeapp
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.SystemClock
 import android.widget.Toast
+import com.memeget.nativeapp.util.DebugTimingLog
+import com.memeget.nativeapp.util.SearchPassKind
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -492,6 +495,7 @@ internal fun LibraryScreen(
                 }
                 publish(rows, more)
             } else {
+                val searchStartMs = SystemClock.elapsedRealtime()
                 val distilled = SocialReplyIntent.distill(key.first)
                 val cachedVec = queryVector ?: engine.cachedTextVector(distilled.embedText)
                 // Lexical + social-slang pass from the resident RAM index first (tens of ms), then the hybrid pass.
@@ -499,15 +503,31 @@ internal fun LibraryScreen(
                 // publishing the lexical order first and then the hybrid order flipped the grid on every re-run.
                 var currentResults = emptyList<Meme>()
                 if (cachedVec == null) {
+                    val lexQueryStartMs = SystemClock.elapsedRealtime()
                     val lexical = searchWindow(null, searchKind)
+                    val lexEndMs = SystemClock.elapsedRealtime()
                     searchCursor = lexical.second
                     publish(lexical.first, lexical.third)
                     currentResults = lexical.first
+                    DebugTimingLog.logSearch(
+                        pass = SearchPassKind.LEXICAL,
+                        totalMs = lexEndMs - searchStartMs,
+                        queryMs = lexEndMs - lexQueryStartMs,
+                        cachedVec = false,
+                        hits = lexical.first.size,
+                    )
                 }
+                var debounceMs = 0L
+                var embedMs = 0L
                 val vector = cachedVec ?: try {
                     // Wait for a brief thumb pause so typing a 12-letter query doesn't queue 10 neural CPU forwards.
+                    val debounceStartMs = SystemClock.elapsedRealtime()
                     delay(150)
-                    engine.embedText(distilled.embedText)
+                    val embedStartMs = SystemClock.elapsedRealtime()
+                    debounceMs = embedStartMs - debounceStartMs
+                    val computed = engine.embedText(distilled.embedText)
+                    embedMs = SystemClock.elapsedRealtime() - embedStartMs
+                    computed
                 } catch (failure: Exception) {
                     if (failure is CancellationException) throw failure
                     searchError = "Text matches shown; semantic search unavailable: ${failure.message}"
@@ -515,10 +535,21 @@ internal fun LibraryScreen(
                 }
                 queryVector = vector
                 if (vector != null) {
+                    val hybridQueryStartMs = SystemClock.elapsedRealtime()
                     val hybrid = searchWindow(vector, searchKind)
+                    val hybridEndMs = SystemClock.elapsedRealtime()
                     searchCursor = hybrid.second
                     publish(hybrid.first, hybrid.third)
                     currentResults = hybrid.first
+                    DebugTimingLog.logSearch(
+                        pass = SearchPassKind.HYBRID,
+                        totalMs = hybridEndMs - searchStartMs,
+                        debounceMs = debounceMs,
+                        embedMs = embedMs,
+                        queryMs = hybridEndMs - hybridQueryStartMs,
+                        cachedVec = cachedVec != null,
+                        hits = hybrid.first.size,
+                    )
                 }
                 if (searchKind != null && currentResults.isEmpty()) {
                     val relaxed = searchWindow(vector, null)

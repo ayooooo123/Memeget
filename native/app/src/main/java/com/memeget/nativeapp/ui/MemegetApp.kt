@@ -1,5 +1,6 @@
 package com.memeget.nativeapp
 
+import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -22,6 +23,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -43,6 +45,7 @@ import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import com.memeget.nativeapp.editor.LocalRemixOpenStartedAtMs
 import com.memeget.nativeapp.editor.RemixStudio
 
 internal enum class AppTab {
@@ -78,6 +81,7 @@ internal fun MemegetApp(
     var viewerSearchText by remember { mutableStateOf("") }
     var activeRemixMeme by remember { mutableStateOf<Meme?>(null) }
     var activeRemixInitialTool by remember { mutableStateOf<String?>(null) }
+    var activeRemixOpenedAtMs by remember { mutableStateOf(0L) }
     // Set by a tag tap in the viewer/Settings or by highlighting/sharing a social post from another app.
     var tagSearchRequest by remember { mutableStateOf<String?>(null) }
     var deletedMemeIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
@@ -202,11 +206,13 @@ internal fun MemegetApp(
                 onRemix = { m ->
                     activeViewerMeme = null
                     activeRemixInitialTool = null
+                    activeRemixOpenedAtMs = SystemClock.elapsedRealtime()
                     activeRemixMeme = m
                 },
                 onEditCaption = { m ->
                     activeViewerMeme = null
                     activeRemixInitialTool = resolveCaptionEditLaunchTool(m)
+                    activeRemixOpenedAtMs = SystemClock.elapsedRealtime()
                     activeRemixMeme = m
                 },
                 onSearchTag = { tag ->
@@ -238,28 +244,30 @@ internal fun MemegetApp(
                     decorFitsSystemWindows = false,
                 ),
             ) {
-                RemixStudio(
-                    meme = meme,
-                    engine = engine,
-                    files = files,
-                    initialTool = activeRemixInitialTool,
-                    onClose = {
-                        activeRemixMeme = null
-                        activeRemixInitialTool = null
-                    },
-                    onSaved = { newMemeId ->
-                        activeRemixMeme = null
-                        activeRemixInitialTool = null
-                        scope.launch {
-                            snackbarHostState.showSnackbar("Remix saved to library")
-                            val savedMeme = store.meme(newMemeId)
-                            if (savedMeme != null) {
-                                viewerPages = listOf(savedMeme)
-                                activeViewerMeme = savedMeme
+                CompositionLocalProvider(LocalRemixOpenStartedAtMs provides activeRemixOpenedAtMs) {
+                    RemixStudio(
+                        meme = meme,
+                        engine = engine,
+                        files = files,
+                        initialTool = activeRemixInitialTool,
+                        onClose = {
+                            activeRemixMeme = null
+                            activeRemixInitialTool = null
+                        },
+                        onSaved = { newMemeId ->
+                            activeRemixMeme = null
+                            activeRemixInitialTool = null
+                            scope.launch {
+                                snackbarHostState.showSnackbar("Remix saved to library")
+                                val savedMeme = store.meme(newMemeId)
+                                if (savedMeme != null) {
+                                    viewerPages = listOf(savedMeme)
+                                    activeViewerMeme = savedMeme
+                                }
                             }
-                        }
-                    },
-                )
+                        },
+                    )
+                }
             }
         }
     }

@@ -46,7 +46,8 @@ internal class SqliteLibraryDbHelper(context: Context, dbName: String = DATABASE
                 analysis_imported INTEGER NOT NULL DEFAULT 0,
                 vlm_ocr TEXT NOT NULL DEFAULT '',
                 copy_count INTEGER NOT NULL DEFAULT 0,
-                last_copied_at INTEGER NOT NULL DEFAULT 0
+                last_copied_at INTEGER NOT NULL DEFAULT 0,
+                ocr_regions_json TEXT DEFAULT NULL
             );
             """.trimIndent()
         )
@@ -287,6 +288,7 @@ internal class SqliteLibraryDbHelper(context: Context, dbName: String = DATABASE
         addCol("vlm_ocr", "TEXT NOT NULL DEFAULT ''")
         addCol("copy_count", "INTEGER NOT NULL DEFAULT 0")
         addCol("last_copied_at", "INTEGER NOT NULL DEFAULT 0")
+        addCol("ocr_regions_json", "TEXT DEFAULT NULL")
         db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS vectors (

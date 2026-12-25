@@ -436,10 +436,16 @@ internal class IndexCoordinator(
                             currentCoroutineContext().ensureActive()
                             mutableProgress.value = WorkProgress("reading text", completed, completed + prepared.size, item.meme.name, true, memeId = item.meme.id)
                             try {
+                                var persistedRegions: List<TextRegion>? = null
                                 val ocr = if (item.imported) item.meme.ocr else {
+                                    val singleImageFrame = item.meme.kind == "image" && item.frames.size == 1
                                     val texts = ArrayList<String>(item.frames.size)
                                     for (uri in item.frames) {
-                                        val text = engine.recognize(uri).joinToString(" ") { it.text }.trim()
+                                        val recognized = engine.recognize(uri)
+                                        if (singleImageFrame) {
+                                            persistedRegions = recognized
+                                        }
+                                        val text = recognized.joinToString(" ") { it.text }.trim()
                                         if (text.isNotEmpty() && texts.none { it.contains(text, ignoreCase = true) }) {
                                             texts.removeAll { text.contains(it, ignoreCase = true) }
                                             texts += text
@@ -454,7 +460,14 @@ internal class IndexCoordinator(
                                 store.setContentHash(item.meme.id, item.hash)
                                 store.completeIndex(
                                     item.meme.id,
-                                    LocalAnalysis(item.image, ocr, tags, terms, item.sceneVectors),
+                                    LocalAnalysis(
+                                        image = item.image,
+                                        ocr = ocr,
+                                        tags = tags,
+                                        extraTerms = terms,
+                                        sceneImages = item.sceneVectors,
+                                        ocrRegions = persistedRegions,
+                                    ),
                                     engine.primaryModel,
                                     item.thumbnail,
                                 )
@@ -993,7 +1006,15 @@ internal class IndexCoordinator(
                             .orEmpty().joinToString(", ") { it.label }
                         when (s1.verdict) {
                             MemeGateVerdict.ACCEPTED -> {
-                                val memeId = promoteGatedMeme(item.asset, item.imageVec, item.sceneVecs, ocrText, twoDomainRaw = null)
+                                val persistedRegions = if (item.asset.kind == "image") regions else null
+                                val memeId = promoteGatedMeme(
+                                    asset = item.asset,
+                                    imageVec = item.imageVec,
+                                    sceneVecs = item.sceneVecs,
+                                    ocrText = ocrText,
+                                    twoDomainRaw = null,
+                                    ocrRegions = persistedRegions,
+                                )
                                 store.upsertCameraRollGate(
                                     CameraRollGateItem(
                                         sourceKey = item.asset.sourceKey, uri = item.asset.uri, name = item.asset.name,
@@ -1144,6 +1165,7 @@ internal class IndexCoordinator(
         sceneVecs: List<FloatArray>,
         ocrText: String,
         twoDomainRaw: String?,
+        ocrRegions: List<TextRegion>? = null,
     ): Long {
         val existing = store.memeByUri(asset.uri)
         val memeId = existing?.id ?: store.insertPending(asset.uri, asset.name, asset.kind, asset.modifiedAt)
@@ -1156,7 +1178,7 @@ internal class IndexCoordinator(
         } else asset.uri
         store.completeIndex(
             memeId,
-            LocalAnalysis(imageVec, ocrText, combinedTags, combinedTerms, sceneVecs),
+            LocalAnalysis(imageVec, ocrText, combinedTags, combinedTerms, sceneVecs, ocrRegions),
             engine.primaryModel,
             thumb,
         )
