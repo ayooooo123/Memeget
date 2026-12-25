@@ -96,6 +96,8 @@ import java.text.DateFormat
 import java.util.Date
 import java.util.Locale
 
+internal fun shouldShowQuickCaptionAction(kind: String): Boolean = kind == "image"
+
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 internal fun ViewerModal(
@@ -110,6 +112,7 @@ internal fun ViewerModal(
     coordinator: IndexCoordinator,
     onClose: () -> Unit,
     onRemix: (Meme) -> Unit,
+    onEditCaption: (Meme) -> Unit = onRemix,
     onSearchTag: (String) -> Unit,
     onNavigateToMeme: (Meme) -> Unit,
     onMemeDeleted: (Long) -> Unit,
@@ -354,8 +357,18 @@ internal fun ViewerModal(
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
+                        if (shouldShowQuickCaptionAction(currentMeme.kind)) {
+                            TextButton(onClick = { onEditCaption(currentMeme) }) {
+                                Text(
+                                    text = "Caption",
+                                    color = MemegetColors.Volt,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        }
                         IconButton(onClick = { onRemix(currentMeme) }) {
-                            Text("✎", color = MemegetColors.Volt, fontSize = 18.sp)
+                            Text("✎", color = MemegetColors.TextPrimary, fontSize = 18.sp)
                         }
                         IconButton(onClick = {
                             scope.launch {

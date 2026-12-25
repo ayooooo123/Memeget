@@ -165,4 +165,400 @@ class QueryRankingTest {
         assertTrue(topIds.contains(10L))
         assertTrue(topIds.contains(20L))
     }
+
+    @Test
+    fun singleIncidentalOcrWordCannotHijackStrongVisualMatchInResidentSearch() {
+        // Strong visual match (cos=0.31) with zero OCR match vs weak visual meme (cos=0.17)
+        // that happens to share one query word ("wearing") in its OCR text.
+        val strongVisual = SearchRanking.calibratedResidentScore(
+            semantic = true,
+            baseDenseScore = 0.31f,
+            imageCos = 0.31f,
+            queryVec = null,
+            conceptProto = null,
+            scenesFlat = null,
+            exactTerms = listOf("wearing"),
+            exactTermWeights = floatArrayOf(1.0f),
+            totalExactWeight = 1.0f,
+            semanticTerms = emptySet(),
+            typoTerms = emptyList(),
+            prefixTerms = emptyList(),
+            humanTagWords = emptySet(),
+            tagWords = emptySet(),
+            quoteWords = emptySet(),
+            captionWords = emptySet(),
+            extraWords = emptySet(),
+            allDocWords = emptySet(),
+            phraseMatched = false,
+            pureSlangReaction = false,
+            copyCount = 0,
+        )
+
+        val singleOcrWordHijack = SearchRanking.calibratedResidentScore(
+            semantic = true,
+            baseDenseScore = 0.17f,
+            imageCos = 0.17f,
+            queryVec = null,
+            conceptProto = null,
+            scenesFlat = null,
+            exactTerms = listOf("wearing"),
+            exactTermWeights = floatArrayOf(1.0f),
+            totalExactWeight = 1.0f,
+            semanticTerms = emptySet(),
+            typoTerms = emptyList(),
+            prefixTerms = emptyList(),
+            humanTagWords = emptySet(),
+            tagWords = emptySet(),
+            quoteWords = setOf("wearing", "hats"),
+            captionWords = emptySet(),
+            extraWords = emptySet(),
+            allDocWords = setOf("wearing", "hats"),
+            phraseMatched = false,
+            pureSlangReaction = false,
+            copyCount = 0,
+        )
+
+        assertTrue(
+            "Strong visual hit ($strongVisual) must beat single accidental OCR word ($singleOcrWordHijack)",
+            strongVisual > singleOcrWordHijack,
+        )
+        assertTrue(
+            "Single-word non-tag OCR boost must stay capped at <= ${SearchRanking.MAX_DENSE_SINGLE_TERM_DOC_BONUS}",
+            (singleOcrWordHijack - 0.17f) <= SearchRanking.MAX_DENSE_SINGLE_TERM_DOC_BONUS + 1e-4f,
+        )
+    }
+
+    @Test
+    fun singleIncidentalOcrWordCannotHijackStrongVisualMatchInSqliteSearch() {
+        val q = FloatArray(4).also { it[0] = 1f }
+        val strongImg = FloatArray(4).also { it[0] = 0.31f; it[1] = 0.9507f }
+        val weakImg = FloatArray(4).also { it[0] = 0.17f; it[1] = 0.9854f }
+
+        val strongVisual = SearchRanking.calibratedSearchScore(
+            queryVec = q,
+            conceptProto = null,
+            exactTerms = listOf("fight"),
+            exactTermWeights = floatArrayOf(1.0f),
+            semanticTerms = emptySet(),
+            typoTerms = emptyList(),
+            prefixTerms = emptyList(),
+            imageVec = strongImg,
+            captionVec = null,
+            scenesFlat = null,
+            document = "two silhouettes standing skyline",
+            tagLabels = emptyList(),
+            bm25Exact = 0f,
+            phraseMatched = false,
+        )
+
+        val singleOcrHijack = SearchRanking.calibratedSearchScore(
+            queryVec = q,
+            conceptProto = null,
+            exactTerms = listOf("fight"),
+            exactTermWeights = floatArrayOf(1.0f),
+            semanticTerms = emptySet(),
+            typoTerms = emptyList(),
+            prefixTerms = emptyList(),
+            imageVec = weakImg,
+            captionVec = null,
+            scenesFlat = null,
+            document = "fight me",
+            tagLabels = emptyList(),
+            bm25Exact = 3.0f,
+            phraseMatched = false,
+        )
+
+        assertTrue(
+            "Strong visual hit ($strongVisual) must beat single OCR word ($singleOcrHijack) in SQLite path too",
+            strongVisual > singleOcrHijack,
+        )
+    }
+
+    @Test
+    fun multiWordQuoteAndTaughtTagStillBoostAboveVisualTie() {
+        val multiWordQuote = SearchRanking.calibratedResidentScore(
+            semantic = true,
+            baseDenseScore = 0.22f,
+            imageCos = 0.22f,
+            queryVec = null,
+            conceptProto = null,
+            scenesFlat = null,
+            exactTerms = listOf("always", "been"),
+            exactTermWeights = floatArrayOf(1.0f, 1.0f),
+            totalExactWeight = 2.0f,
+            semanticTerms = emptySet(),
+            typoTerms = emptyList(),
+            prefixTerms = emptyList(),
+            humanTagWords = emptySet(),
+            tagWords = emptySet(),
+            quoteWords = setOf("always", "has", "been"),
+            captionWords = emptySet(),
+            extraWords = emptySet(),
+            allDocWords = setOf("always", "has", "been"),
+            phraseMatched = false,
+            pureSlangReaction = false,
+            copyCount = 0,
+        )
+        val visualOnlyHigher = SearchRanking.calibratedResidentScore(
+            semantic = true,
+            baseDenseScore = 0.30f,
+            imageCos = 0.30f,
+            queryVec = null,
+            conceptProto = null,
+            scenesFlat = null,
+            exactTerms = listOf("always", "been"),
+            exactTermWeights = floatArrayOf(1.0f, 1.0f),
+            totalExactWeight = 2.0f,
+            semanticTerms = emptySet(),
+            typoTerms = emptyList(),
+            prefixTerms = emptyList(),
+            humanTagWords = emptySet(),
+            tagWords = emptySet(),
+            quoteWords = emptySet(),
+            captionWords = emptySet(),
+            extraWords = emptySet(),
+            allDocWords = emptySet(),
+            phraseMatched = false,
+            pureSlangReaction = false,
+            copyCount = 0,
+        )
+        assertTrue(
+            "Full multi-word quote match ($multiWordQuote) must still outrank unmatched visual ($visualOnlyHigher)",
+            multiWordQuote > visualOnlyHigher,
+        )
+    }
+
+    @Test
+    fun singleWordTaughtTagIsExemptFromSingleTermDocBonusCap() {
+        val residentTagged = SearchRanking.calibratedResidentScore(
+            semantic = true,
+            baseDenseScore = 0.20f,
+            imageCos = 0.20f,
+            queryVec = null,
+            conceptProto = null,
+            scenesFlat = null,
+            exactTerms = listOf("cat"),
+            exactTermWeights = floatArrayOf(1.0f),
+            totalExactWeight = 1.0f,
+            semanticTerms = emptySet(),
+            typoTerms = emptyList(),
+            prefixTerms = emptyList(),
+            humanTagWords = setOf("cat"),
+            tagWords = setOf("cat"),
+            quoteWords = setOf("cat"),
+            captionWords = emptySet(),
+            extraWords = emptySet(),
+            allDocWords = setOf("cat"),
+            phraseMatched = false,
+            pureSlangReaction = false,
+            copyCount = 0,
+        )
+        // Base 0.20 + tagBonus (0.06 + 0.30 = 0.36) + uncapped rawDocBonus (0.05 + 0.022*2.2 + 0.22 + 0.08 ~= 0.398).
+        // If the hasTagMatch exemption were removed, rawDocBonus would be capped to 0.08 -> score ~0.64.
+        assertTrue(
+            "Resident single-word taught tag ($residentTagged) must keep uncapped doc bonus (> 0.85)",
+            residentTagged > 0.85f,
+        )
+
+        val q = FloatArray(4).also { it[0] = 1f }
+        val img = FloatArray(4).also { it[0] = 0.20f; it[1] = 0.9798f }
+        val sqliteTagged = SearchRanking.calibratedSearchScore(
+            queryVec = q,
+            conceptProto = null,
+            exactTerms = listOf("cat"),
+            exactTermWeights = floatArrayOf(1.0f),
+            semanticTerms = emptySet(),
+            typoTerms = emptyList(),
+            prefixTerms = emptyList(),
+            imageVec = img,
+            captionVec = null,
+            scenesFlat = null,
+            document = "cat",
+            tagLabels = listOf("cat"),
+            bm25Exact = 2.0f,
+            phraseMatched = false,
+        )
+        // Base 0.20 + tagBonus (0.36) + uncapped rawDocBonus (0.05 + 0.22 + 0.03 = 0.30) = 0.86.
+        // Without hasTagMatch exemption, rawDocBonus caps at 0.08 -> 0.64.
+        assertTrue(
+            "SQLite single-word taught tag ($sqliteTagged) must keep uncapped doc bonus (> 0.80)",
+            sqliteTagged > 0.80f,
+        )
+    }
+
+    @Test
+    fun multiWordQuoteBoostAndSingleTermCapArePinnedOnBothSqliteAndResidentPaths() {
+        val q = FloatArray(4).also { it[0] = 1f }
+        val img = FloatArray(4).also { it[0] = 0.20f; it[1] = 0.9798f }
+
+        // 1) SQLite multi-word quote keeps full boost (0.05 + 0.22 = 0.27); fails if matchedExactCount++ or >= 2 breaks.
+        val sqliteUnmatched = SearchRanking.calibratedSearchScore(
+            queryVec = q,
+            conceptProto = null,
+            exactTerms = listOf("always", "been"),
+            exactTermWeights = floatArrayOf(1.0f, 1.0f),
+            semanticTerms = emptySet(),
+            typoTerms = emptyList(),
+            prefixTerms = emptyList(),
+            imageVec = img,
+            captionVec = null,
+            scenesFlat = null,
+            document = "",
+            tagLabels = emptyList(),
+            bm25Exact = 0f,
+            phraseMatched = false,
+        )
+        val sqliteMultiWord = SearchRanking.calibratedSearchScore(
+            queryVec = q,
+            conceptProto = null,
+            exactTerms = listOf("always", "been"),
+            exactTermWeights = floatArrayOf(1.0f, 1.0f),
+            semanticTerms = emptySet(),
+            typoTerms = emptyList(),
+            prefixTerms = emptyList(),
+            imageVec = img,
+            captionVec = null,
+            scenesFlat = null,
+            document = "always has been",
+            tagLabels = emptyList(),
+            bm25Exact = 0f,
+            phraseMatched = false,
+        )
+        assertEquals(
+            "SQLite multi-word quote must receive full 0.27 doc boost",
+            0.27f,
+            sqliteMultiWord - sqliteUnmatched,
+            0.005f,
+        )
+
+    }
+
+    @Test
+    fun sqliteSingleTermNonTagOcrCapsAtPoint08AndSkipsFullBoost() {
+        val q = FloatArray(4).also { it[0] = 1f }
+        val img = FloatArray(4).also { it[0] = 0.20f; it[1] = 0.9798f }
+        // SQLite single-term OCR with max BM25 (raw 0.05 + 0.045 = 0.095) must clamp to MAX_DENSE_SINGLE_TERM_DOC_BONUS (0.08).
+        val sqliteSingleBase = SearchRanking.calibratedSearchScore(
+            queryVec = q,
+            conceptProto = null,
+            exactTerms = listOf("fight"),
+            exactTermWeights = floatArrayOf(1.0f),
+            semanticTerms = emptySet(),
+            typoTerms = emptyList(),
+            prefixTerms = emptyList(),
+            imageVec = img,
+            captionVec = null,
+            scenesFlat = null,
+            document = "",
+            tagLabels = emptyList(),
+            bm25Exact = 0f,
+            phraseMatched = false,
+        )
+        val sqliteSingleCapped = SearchRanking.calibratedSearchScore(
+            queryVec = q,
+            conceptProto = null,
+            exactTerms = listOf("fight"),
+            exactTermWeights = floatArrayOf(1.0f),
+            semanticTerms = emptySet(),
+            typoTerms = emptyList(),
+            prefixTerms = emptyList(),
+            imageVec = img,
+            captionVec = null,
+            scenesFlat = null,
+            document = "fight me",
+            tagLabels = emptyList(),
+            bm25Exact = 3.0f,
+            phraseMatched = false,
+        )
+        assertEquals(
+            "SQLite single-term OCR bonus must cap at 0.08 even at max BM25",
+            SearchRanking.MAX_DENSE_SINGLE_TERM_DOC_BONUS,
+            sqliteSingleCapped - sqliteSingleBase,
+            0.001f,
+        )
+
+        // With bm25Exact = 0f, single-term OCR skips full boost (0.05, not capped 0.08).
+        val sqliteSingleZeroBm25 = SearchRanking.calibratedSearchScore(
+            queryVec = q,
+            conceptProto = null,
+            exactTerms = listOf("fight"),
+            exactTermWeights = floatArrayOf(1.0f),
+            semanticTerms = emptySet(),
+            typoTerms = emptyList(),
+            prefixTerms = emptyList(),
+            imageVec = img,
+            captionVec = null,
+            scenesFlat = null,
+            document = "fight me",
+            tagLabels = emptyList(),
+            bm25Exact = 0f,
+            phraseMatched = false,
+        )
+        assertEquals(
+            "SQLite single-term OCR without BM25 must stay at 0.05 coverage (skip full boost)",
+            SearchRanking.DENSE_DOC_COV_WEIGHT,
+            sqliteSingleZeroBm25 - sqliteSingleBase,
+            0.001f,
+        )
+    }
+
+    @Test
+    fun residentSingleTermNonTagOcrSkipsFullBoost() {
+        // Resident single-term non-tag OCR match must not receive DENSE_DOC_FULL_BOOST (+0.22),
+        // staying at 0.05 coverage instead of bumping up to the 0.08 cap.
+        val residentSingleBase = SearchRanking.calibratedResidentScore(
+            semantic = true,
+            baseDenseScore = 0.20f,
+            imageCos = 0.20f,
+            queryVec = null,
+            conceptProto = null,
+            scenesFlat = null,
+            exactTerms = listOf("fight"),
+            exactTermWeights = floatArrayOf(1.0f),
+            totalExactWeight = 1.0f,
+            semanticTerms = emptySet(),
+            typoTerms = emptyList(),
+            prefixTerms = emptyList(),
+            humanTagWords = emptySet(),
+            tagWords = emptySet(),
+            quoteWords = emptySet(),
+            captionWords = emptySet(),
+            extraWords = emptySet(),
+            allDocWords = emptySet(),
+            phraseMatched = false,
+            pureSlangReaction = false,
+            copyCount = 0,
+        )
+        val residentSingleOcr = SearchRanking.calibratedResidentScore(
+            semantic = true,
+            baseDenseScore = 0.20f,
+            imageCos = 0.20f,
+            queryVec = null,
+            conceptProto = null,
+            scenesFlat = null,
+            exactTerms = listOf("fight"),
+            exactTermWeights = floatArrayOf(1.0f),
+            totalExactWeight = 1.0f,
+            semanticTerms = emptySet(),
+            typoTerms = emptyList(),
+            prefixTerms = emptyList(),
+            humanTagWords = emptySet(),
+            tagWords = emptySet(),
+            quoteWords = setOf("fight"),
+            captionWords = emptySet(),
+            extraWords = emptySet(),
+            allDocWords = setOf("fight"),
+            phraseMatched = false,
+            pureSlangReaction = false,
+            copyCount = 0,
+        )
+        // covAny=1.0 -> 0.05 + approxBm25(0.8)*0.022 = 0.0676f; if either full-boost or quote-boost gate breaks,
+        // rawDocBonus jumps above 0.08f and clamps to 0.08f instead of 0.0676f.
+        assertEquals(
+            "Resident single-term non-tag OCR must skip full/quote boost (0.0676, not capped 0.08)",
+            SearchRanking.DENSE_DOC_COV_WEIGHT + 0.022f * 0.8f,
+            residentSingleOcr - residentSingleBase,
+            0.001f,
+        )
+    }
 }

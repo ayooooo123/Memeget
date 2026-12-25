@@ -31,6 +31,19 @@ internal object SearchRanking {
     const val DENSE_DOC_FULL_BOOST = 0.22f
     const val DENSE_TAG_FULL_BOOST = 0.30f
     const val DENSE_PHRASE_BOOST = 0.45f
+    // Cap pure document/OCR bonuses during dense semantic search so one incidental caption word
+    // cannot outrank a strong visual match; multi-word quotes and tags keep full weight.
+    const val MAX_DENSE_SINGLE_TERM_DOC_BONUS = 0.08f
+
+    private fun cappedDenseDocLexicalBonus(
+        matchedExactCount: Int,
+        hasTagMatch: Boolean,
+        rawDocBonus: Float,
+    ): Float {
+        if (hasTagMatch) return rawDocBonus
+        if (matchedExactCount <= 1) return min(MAX_DENSE_SINGLE_TERM_DOC_BONUS, rawDocBonus)
+        return rawDocBonus
+    }
 
     fun copyQueryBoost(count: Int): Float =
         if (count > 0) min(0.35f, 0.18f * ln(1f + count.toFloat())) else 0f
@@ -225,23 +238,36 @@ internal object SearchRanking {
             var totalW = 0f
             var docW = 0f
             var tagW = 0f
+            var matchedExactCount = 0
             for (i in exactTerms.indices) {
                 val t = exactTerms[i]
                 val w = if (i < exactTermWeights.size) exactTermWeights[i] else 1f
                 totalW += w
-                if (t in docWords) docW += w
-                if (t in tagWords) tagW += w
+                val inDoc = t in docWords
+                val inTag = t in tagWords
+                if (inDoc) docW += w
+                if (inTag) tagW += w
+                if (inDoc || inTag) matchedExactCount++
             }
-            if (totalW > 0f && docW > 0f) {
+            if (totalW > 0f && (docW > 0f || tagW > 0f)) {
                 matchedLexicalOrExpansion = true
                 val covDoc = docW / totalW
                 val covTag = tagW / totalW
-                score += DENSE_DOC_COV_WEIGHT * covDoc + DENSE_TAG_COV_WEIGHT * covTag
-                if (docW >= 0.999f * totalW) score += DENSE_DOC_FULL_BOOST
-                if (tagW >= 0.999f * totalW) score += DENSE_TAG_FULL_BOOST
-                if (bm25Exact > 0f) {
-                    score += 0.015f * min(3.0f, bm25Exact)
+                val fullDocMatch = docW >= 0.999f * totalW
+                var rawDocBonus = DENSE_DOC_COV_WEIGHT * covDoc
+                if (fullDocMatch && (matchedExactCount >= 2 || tagW > 0f)) {
+                    rawDocBonus += DENSE_DOC_FULL_BOOST
                 }
+                if (bm25Exact > 0f) {
+                    rawDocBonus += 0.015f * min(3.0f, bm25Exact)
+                }
+                var tagBonus = DENSE_TAG_COV_WEIGHT * covTag
+                if (tagW >= 0.999f * totalW) tagBonus += DENSE_TAG_FULL_BOOST
+                score += tagBonus + cappedDenseDocLexicalBonus(
+                    matchedExactCount = matchedExactCount,
+                    hasTagMatch = tagW > 0f,
+                    rawDocBonus = rawDocBonus,
+                )
             } else {
                 // Fallback recall when literal query words didn't appear verbatim (social slang, aliases, typos)
                 if (semanticTerms.isNotEmpty() && semanticTerms.any { it in docWords }) {
@@ -572,6 +598,7 @@ internal object SearchRanking {
             var tagW = 0f
             var quoteW = 0f
             var anyW = 0f
+            var matchedExactCount = 0
             for (i in exactTerms.indices) {
                 val t = exactTerms[i]
                 val w = if (i < exactTermWeights.size) exactTermWeights[i] else 1f
@@ -586,11 +613,14 @@ internal object SearchRanking {
                 if (inHt || inT || inQ) {
                     coreW += w
                     anyW += w
+                    matchedExactCount++
                 } else if (inC) {
                     coreW += w * 0.92f
                     anyW += w
+                    matchedExactCount++
                 } else if (inE || inAll) {
                     anyW += w
+                    matchedExactCount++
                 }
             }
             val denom = max(1e-4f, totalExactWeight)
@@ -599,12 +629,22 @@ internal object SearchRanking {
                 val covCore = min(1f, coreW / denom)
                 val covTag = min(1f, tagW / denom)
                 val covAny = min(1f, anyW / denom)
+                val fullDocMatch = covCore >= 0.985f || covAny >= 0.985f
                 val approxBm25 = min(3.6f, tagW * 1.4f + coreW * 0.8f + max(0f, anyW - coreW) * 0.6f)
-                score += DENSE_DOC_COV_WEIGHT * covAny + DENSE_TAG_COV_WEIGHT * covTag + 0.022f * approxBm25
-                if (covCore >= 0.985f) score += DENSE_DOC_FULL_BOOST
-                else if (covAny >= 0.985f) score += DENSE_DOC_FULL_BOOST
-                if (covTag >= 0.985f) score += DENSE_TAG_FULL_BOOST
-                if (quoteW >= 0.985f * denom) score += 0.08f
+                var rawDocBonus = DENSE_DOC_COV_WEIGHT * covAny + 0.022f * approxBm25
+                if (fullDocMatch && (matchedExactCount >= 2 || tagW > 0f)) {
+                    rawDocBonus += DENSE_DOC_FULL_BOOST
+                }
+                if (quoteW >= 0.985f * denom && (matchedExactCount >= 2 || tagW > 0f)) {
+                    rawDocBonus += 0.08f
+                }
+                var tagBonus = DENSE_TAG_COV_WEIGHT * covTag
+                if (covTag >= 0.985f) tagBonus += DENSE_TAG_FULL_BOOST
+                score += tagBonus + cappedDenseDocLexicalBonus(
+                    matchedExactCount = matchedExactCount,
+                    hasTagMatch = tagW > 0f,
+                    rawDocBonus = rawDocBonus,
+                )
             } else {
                 if (semanticTerms.isNotEmpty() && semanticTerms.any { it in allDocWords }) {
                     matchedLexicalOrExpansion = true

@@ -76,7 +76,173 @@ import java.util.UUID
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-private enum class StudioExportDestination { LIBRARY, CLIPBOARD, DOWNLOADS }
+internal enum class StudioExportDestination { SHARE, LIBRARY, CLIPBOARD, DOWNLOADS }
+
+internal const val CAPTION_REPLACE_ERROR_MESSAGE = "Could not replace caption — try again"
+
+internal fun resolveInitialRemixTool(kind: MediaEditKind, initialTool: String?): String {
+    val defaultTool = if (kind == MediaEditKind.VIDEO) "timeline" else "text"
+    return if (kind == MediaEditKind.VIDEO && initialTool == "replace-text") {
+        defaultTool
+    } else {
+        initialTool ?: defaultTool
+    }
+}
+
+internal fun shouldAutoDetectCaptionOnEntry(initialTool: String?): Boolean =
+    initialTool == "replace-text"
+
+internal fun buildBlankCaptionLayer(
+    rect: NormalizedRect,
+    defaultText: String,
+    id: String = "text_${System.currentTimeMillis()}",
+): MemeEditLayer.Text = MemeEditLayer.Text(
+    id = id,
+    text = defaultText,
+    width = rect.width.coerceIn(
+        ProjectLimits.MIN_TEXT_WRAP_WIDTH,
+        ProjectLimits.MAX_TEXT_WRAP_WIDTH,
+    ),
+    fontSize = 0.095f,
+    style = TextStyle(preset = "impact"),
+    keyframes = listOf(
+        TransformKeyframe(
+            center = NormalizedPoint(
+                rect.x + rect.width / 2f,
+                rect.y + rect.height / 2f,
+            )
+        )
+    ),
+)
+
+internal suspend fun runCaptionReplaceAction(
+    block: suspend () -> Unit,
+    onFailure: (String) -> Unit,
+) {
+    try {
+        block()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        Log.w("RemixStudio", "Caption replace failed", failure)
+        onFailure(CAPTION_REPLACE_ERROR_MESSAGE)
+    }
+}
+
+internal suspend fun <I : AutoCloseable> buildCleanCaptionCoverLayerWith(
+    sourceKind: MediaEditKind,
+    workingRect: NormalizedRect,
+    fallbackColor: String,
+    buildMask: suspend () -> LogoMask.Built?,
+    openInpainter: suspend () -> I?,
+    fillPatch: suspend (LogoMask.Built, I) -> String?,
+    coverId: String = "cover_${System.currentTimeMillis()}",
+): MemeEditLayer.Cover {
+    if (sourceKind != MediaEditKind.IMAGE) {
+        return MemeEditLayer.Cover(id = coverId, rect = workingRect, mode = "solid", color = fallbackColor)
+    }
+    val built = try {
+        buildMask()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
+    } ?: return MemeEditLayer.Cover(id = coverId, rect = workingRect, mode = "solid", color = fallbackColor)
+    val inpainter = try {
+        openInpainter()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
+    } ?: return MemeEditLayer.Cover(id = coverId, rect = workingRect, mode = "solid", color = fallbackColor)
+    val patchUri = try {
+        fillPatch(built, inpainter)
+    } finally {
+        inpainter.close()
+    }
+    return MemeEditLayer.Cover(
+        id = coverId,
+        rect = built.workingRect,
+        mode = "remove",
+        maskUri = built.uri,
+        patchUri = patchUri,
+    )
+}
+
+private suspend fun buildCleanCaptionCoverLayer(
+    context: Context,
+    engine: InferenceEngine,
+    project: MemeEditProject,
+    workingRect: NormalizedRect,
+    playheadUs: Long,
+    fallbackColor: String,
+): MemeEditLayer.Cover {
+    val (workW, workH) = ProjectCore.visibleImageDimensions(project.source.width, project.source.height, project.base)
+    val stroke = LogoMask.strokeCovering(workingRect, workW, workH)
+    val uri = project.materializedSourceUri ?: project.source.uri
+    return buildCleanCaptionCoverLayerWith(
+        sourceKind = project.source.kind,
+        workingRect = workingRect,
+        fallbackColor = fallbackColor,
+        buildMask = { LogoMask.build(context, project, listOf(stroke), playheadUs) },
+        openInpainter = { MiganInpainter.open(engine.inpaintModel()) },
+        fillPatch = { built, inpainter ->
+            val picture = withContext(Dispatchers.IO) {
+                VideoBackgroundEffect.decodeOrientedBitmap(context, uri, 4096)
+            }
+            try {
+                LogoFill.image(context, picture, built.sourceRect, built.pixels, built.width, built.height, inpainter)
+            } finally {
+                picture.recycle()
+            }
+        },
+    )
+}
+
+internal suspend fun dispatchStudioExport(
+    destination: StudioExportDestination,
+    output: File,
+    displayName: String,
+    isVideo: Boolean,
+    files: LibraryFiles,
+    context: Context,
+    onLibrarySaved: suspend (Long) -> Unit = {},
+    onClipboardCopied: (String) -> Unit = {},
+    onDownloadsExported: suspend () -> Unit = {},
+    onShared: () -> Unit = {},
+    shareFile: suspend (File, String, String) -> Unit = { file, name, mime ->
+        files.shareRenderedFile(
+            context = context,
+            renderedFile = file,
+            displayName = name,
+            mimeType = mime,
+        )
+    },
+) {
+    val uri = Uri.fromFile(output).toString()
+    val kind = if (isVideo) "video" else "image"
+    val mimeType = if (isVideo) "video/mp4" else "image/png"
+    when (destination) {
+        StudioExportDestination.SHARE -> {
+            shareFile(output, displayName, mimeType)
+            onShared()
+        }
+        StudioExportDestination.LIBRARY -> {
+            val savedId = files.saveNew(uri, displayName, kind)
+            onLibrarySaved(savedId)
+        }
+        StudioExportDestination.CLIPBOARD -> {
+            files.copyToClipboard(uri, displayName)
+            val message = if (isVideo) "Video copied — paste in apps that accept videos"
+                else "Meme copied — paste it in another app"
+            onClipboardCopied(message)
+        }
+        StudioExportDestination.DOWNLOADS -> {
+            files.exportToDownloads(uri, displayName, mimeType)
+            onDownloadsExported()
+        }
+    }
+}
 
 internal sealed interface StudioLoadingState {
     object Probing : StudioLoadingState
@@ -91,6 +257,7 @@ internal fun RemixStudio(
     meme: Meme,
     engine: InferenceEngine,
     files: LibraryFiles,
+    initialTool: String? = null,
     onClose: () -> Unit,
     onSaved: (Long) -> Unit
 ) {
@@ -242,8 +409,9 @@ internal fun RemixStudio(
 
     // UI state
     var activeTool by remember {
-        mutableStateOf(if (activeProject.source.kind == MediaEditKind.VIDEO) "timeline" else "text")
+        mutableStateOf(resolveInitialRemixTool(activeProject.source.kind, initialTool))
     }
+    var isReplacingCaption by remember { mutableStateOf(false) }
     var selectedLayerId by remember { mutableStateOf<String?>(null) }
     var beforeMode by remember { mutableStateOf(false) }
     var playheadUs by remember { mutableLongStateOf(0L) }
@@ -301,30 +469,31 @@ internal fun RemixStudio(
                     exportStage = progress.stage
                 }
                 renderedFile = output
-                val uri = Uri.fromFile(output).toString()
                 val name = "Remix_${meme.name.substringBeforeLast('.')}.${output.extension}"
                 val isVideo = activeProject.source.kind == MediaEditKind.VIDEO
-                when (destination) {
-                    StudioExportDestination.LIBRARY -> {
-                        val savedId = files.saveNew(uri, name, if (isVideo) "video" else "image")
+                dispatchStudioExport(
+                    destination = destination,
+                    output = output,
+                    displayName = name,
+                    isVideo = isVideo,
+                    files = files,
+                    context = context,
+                    onShared = { showExportDialog = false },
+                    onLibrarySaved = { savedId ->
                         DraftJournalStore.discardDraft(context, sessionId)
                         showExportDialog = false
                         onSaved(savedId)
-                    }
-                    StudioExportDestination.CLIPBOARD -> {
-                        files.copyToClipboard(uri, name)
+                    },
+                    onClipboardCopied = { message ->
                         showExportDialog = false
-                        val message = if (isVideo) "Video copied — paste in apps that accept videos"
-                            else "Meme copied — paste it in another app"
                         Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
-                    }
-                    StudioExportDestination.DOWNLOADS -> {
-                        files.exportToDownloads(uri, name, if (isVideo) "video/mp4" else "image/png")
+                    },
+                    onDownloadsExported = {
                         DraftJournalStore.discardDraft(context, sessionId)
                         showExportDialog = false
                         Toast.makeText(context, "Exported to Downloads", Toast.LENGTH_SHORT).show()
-                    }
-                }
+                    },
+                )
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -426,14 +595,22 @@ internal fun RemixStudio(
                             modifier = Modifier.align(Alignment.CenterHorizontally)
                         )
                     } else {
-                        Text("Choose how you want to export this meme:", color = Color(0xFF8B949E), fontSize = 13.sp)
+                        Text("Choose how you want to share or save this meme:", color = Color(0xFF8B949E), fontSize = 13.sp)
 
                         Button(
-                            onClick = { exportTo(StudioExportDestination.LIBRARY) },
+                            onClick = { exportTo(StudioExportDestination.SHARE) },
                             modifier = Modifier.fillMaxWidth(),
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD8FF4A))
                         ) {
-                            Text("Save to Library", color = Color.Black, fontWeight = FontWeight.Bold)
+                            Text("Share Meme", color = Color.Black, fontWeight = FontWeight.Bold)
+                        }
+
+                        OutlinedButton(
+                            onClick = { exportTo(StudioExportDestination.LIBRARY) },
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White)
+                        ) {
+                            Text("Save to Library")
                         }
 
                         OutlinedButton(
@@ -534,13 +711,26 @@ internal fun RemixStudio(
                 }
             }
 
-            // Export / Save Button
-            Button(
-                onClick = { showExportDialog = true },
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD8FF4A)),
-                shape = RoundedCornerShape(8.dp)
-            ) {
-                Text("Export", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(
+                    onClick = { showExportDialog = true },
+                    enabled = !isExporting,
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text("Save", fontSize = 12.sp)
+                }
+                Button(
+                    onClick = {
+                        showExportDialog = true
+                        exportTo(StudioExportDestination.SHARE)
+                    },
+                    enabled = !isExporting,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD8FF4A)),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text("Share", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                }
             }
         }
 
@@ -719,6 +909,8 @@ internal fun RemixStudio(
                         base = activeProject.base,
                         manualMode = manualOcrMode,
                         manualRegion = manualOcrRegion,
+                        autoDetectOnEntry = shouldAutoDetectCaptionOnEntry(initialTool),
+                        isReplacing = isReplacingCaption,
                         onToggleManualMode = { manualOcrMode = it },
                         onUpdateManualRegion = { manualOcrRegion = it },
                         onApplyCover = { rect, color ->
@@ -741,37 +933,80 @@ internal fun RemixStudio(
                             history = applyProjectAction(currentHistory, ProjectAction.AddLayer(layer))
                             Toast.makeText(context, "Pixelation applied", Toast.LENGTH_SHORT).show()
                         },
-                        onApplyReplace = { rect, coverCol, repText, inferred ->
-                            val cover = MemeEditLayer.Cover(
-                                id = "cover_${System.currentTimeMillis()}",
-                                rect = rect,
-                                mode = "solid",
-                                color = coverCol
-                            )
-                            val textStyle = inferred?.let {
-                                TextStyle(
-                                    preset = it.preset,
-                                    color = it.color,
-                                    outlineColor = it.outlineColor,
-                                    outlineScale = it.outlineScale,
-                                    uppercase = it.uppercase
-                                )
-                            } ?: TextStyle(preset = "impact")
-
-                            val textLayer = MemeEditLayer.Text(
-                                id = "text_${System.currentTimeMillis()}",
-                                text = repText,
-                                width = rect.width.coerceIn(ProjectLimits.MIN_TEXT_WRAP_WIDTH, ProjectLimits.MAX_TEXT_WRAP_WIDTH),
-                                fontSize = inferred?.fontSize ?: 0.08f,
-                                style = textStyle,
-                                keyframes = listOf(TransformKeyframe(
-                                    center = NormalizedPoint(rect.x + rect.width / 2f, rect.y + rect.height / 2f)
-                                ))
-                            )
-                            history = applyProjectAction(currentHistory, ProjectAction.AddLayers(listOf(cover, textLayer)))
+                        onApplyReplace = { rect, coverCol, repText, inferred, cleanRemove ->
+                            if (!isReplacingCaption) {
+                                scope.launch {
+                                    isReplacingCaption = true
+                                    try {
+                                        runCaptionReplaceAction(
+                                            block = {
+                                                val cover = if (cleanRemove) {
+                                                    buildCleanCaptionCoverLayer(
+                                                        context = context,
+                                                        engine = engine,
+                                                        project = activeProject,
+                                                        workingRect = rect,
+                                                        playheadUs = playheadUs,
+                                                        fallbackColor = coverCol,
+                                                    )
+                                                } else {
+                                                    MemeEditLayer.Cover(
+                                                        id = "cover_${System.currentTimeMillis()}",
+                                                        rect = rect,
+                                                        mode = "solid",
+                                                        color = coverCol,
+                                                    )
+                                                }
+                                                val textStyle = inferred?.let {
+                                                    TextStyle(
+                                                        preset = it.preset,
+                                                        color = it.color,
+                                                        outlineColor = it.outlineColor,
+                                                        outlineScale = it.outlineScale,
+                                                        uppercase = it.uppercase,
+                                                    )
+                                                } ?: TextStyle(preset = "impact")
+                                                val textLayer = MemeEditLayer.Text(
+                                                    id = "text_${System.currentTimeMillis()}",
+                                                    text = repText,
+                                                    width = rect.width.coerceIn(
+                                                        ProjectLimits.MIN_TEXT_WRAP_WIDTH,
+                                                        ProjectLimits.MAX_TEXT_WRAP_WIDTH,
+                                                    ),
+                                                    fontSize = inferred?.fontSize ?: 0.08f,
+                                                    style = textStyle,
+                                                    keyframes = listOf(
+                                                        TransformKeyframe(
+                                                            center = NormalizedPoint(
+                                                                rect.x + rect.width / 2f,
+                                                                rect.y + rect.height / 2f,
+                                                            )
+                                                        )
+                                                    ),
+                                                )
+                                                history = applyProjectAction(
+                                                    checkNotNull(history),
+                                                    ProjectAction.AddLayers(listOf(cover, textLayer)),
+                                                )
+                                                selectedLayerId = textLayer.id
+                                                Toast.makeText(context, "Caption replaced", Toast.LENGTH_SHORT).show()
+                                            },
+                                            onFailure = { message ->
+                                                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                                            },
+                                        )
+                                    } finally {
+                                        isReplacingCaption = false
+                                    }
+                                }
+                            }
+                        },
+                        onAddBlankCaption = { rect, defaultText ->
+                            val textLayer = buildBlankCaptionLayer(rect = rect, defaultText = defaultText)
+                            history = applyProjectAction(currentHistory, ProjectAction.AddLayer(textLayer))
                             selectedLayerId = textLayer.id
-                            Toast.makeText(context, "Text replaced", Toast.LENGTH_SHORT).show()
-                        }
+                            activeTool = "text"
+                        },
                     )
                 }
                 "remove" -> {

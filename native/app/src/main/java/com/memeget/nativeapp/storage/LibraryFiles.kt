@@ -1205,6 +1205,38 @@ internal class LibraryFiles(
         withContext(Dispatchers.Main) { context.startActivity(chooser) }
     }
 
+    /**
+     * Stages a freshly rendered editor output file into `cache/share` and opens Android's native
+     * share sheet so the caller can safely delete its temporary render output immediately after.
+     */
+    suspend fun shareRenderedFile(
+        context: Context,
+        renderedFile: File,
+        displayName: String,
+        mimeType: String,
+    ) {
+        val shareUri = withContext(Dispatchers.IO) {
+            val shareDir = File(this@LibraryFiles.context.cacheDir, "share")
+            shareDir.mkdirs()
+            val stale = System.currentTimeMillis() - SHARE_STAGING_MILLIS
+            shareDir.listFiles()?.forEach { if (it.lastModified() < stale) it.delete() }
+            val safeName = displayName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "meme_remix.png" }
+            val staged = File(shareDir, "remix_${System.currentTimeMillis()}_$safeName")
+            renderedFile.copyTo(staged, overwrite = true)
+            MediaIoUtils.shareableUriForFile(this@LibraryFiles.context, staged)
+        }
+
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = mimeType
+            putExtra(Intent.EXTRA_STREAM, shareUri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(intent, "Share meme").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        withContext(Dispatchers.Main) { context.startActivity(chooser) }
+    }
+
     /** An H.264/AAC MP4 copy of a WebM video, or null when it isn't WebM. The caller deletes the copy. */
     private suspend fun mp4ForWebm(uri: String, name: String, exportId: String): File? {
         val mime = context.contentResolver.getType(Uri.parse(uri)) ?: MediaIoUtils.mimeForName(name)
