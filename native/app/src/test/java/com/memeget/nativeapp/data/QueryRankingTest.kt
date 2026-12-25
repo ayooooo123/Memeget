@@ -327,4 +327,62 @@ class QueryRankingTest {
             multiWordQuote > visualOnlyHigher,
         )
     }
+
+    @Test
+    fun singleWordTaughtTagIsExemptFromSingleTermDocBonusCap() {
+        val residentTagged = SearchRanking.calibratedResidentScore(
+            semantic = true,
+            baseDenseScore = 0.20f,
+            imageCos = 0.20f,
+            queryVec = null,
+            conceptProto = null,
+            scenesFlat = null,
+            exactTerms = listOf("cat"),
+            exactTermWeights = floatArrayOf(1.0f),
+            totalExactWeight = 1.0f,
+            semanticTerms = emptySet(),
+            typoTerms = emptyList(),
+            prefixTerms = emptyList(),
+            humanTagWords = setOf("cat"),
+            tagWords = setOf("cat"),
+            quoteWords = setOf("cat"),
+            captionWords = emptySet(),
+            extraWords = emptySet(),
+            allDocWords = setOf("cat"),
+            phraseMatched = false,
+            pureSlangReaction = false,
+            copyCount = 0,
+        )
+        // Base 0.20 + tagBonus (0.06 + 0.30 = 0.36) + uncapped rawDocBonus (0.05 + 0.022*2.2 + 0.22 + 0.08 ~= 0.398).
+        // If the hasTagMatch exemption were removed, rawDocBonus would be capped to 0.08 -> score ~0.64.
+        assertTrue(
+            "Resident single-word taught tag ($residentTagged) must keep uncapped doc bonus (> 0.85)",
+            residentTagged > 0.85f,
+        )
+
+        val q = FloatArray(4).also { it[0] = 1f }
+        val img = FloatArray(4).also { it[0] = 0.20f; it[1] = 0.9798f }
+        val sqliteTagged = SearchRanking.calibratedSearchScore(
+            queryVec = q,
+            conceptProto = null,
+            exactTerms = listOf("cat"),
+            exactTermWeights = floatArrayOf(1.0f),
+            semanticTerms = emptySet(),
+            typoTerms = emptyList(),
+            prefixTerms = emptyList(),
+            imageVec = img,
+            captionVec = null,
+            scenesFlat = null,
+            document = "cat",
+            tagLabels = listOf("cat"),
+            bm25Exact = 2.0f,
+            phraseMatched = false,
+        )
+        // Base 0.20 + tagBonus (0.36) + uncapped rawDocBonus (0.05 + 0.22 + 0.03 = 0.30) = 0.86.
+        // Without hasTagMatch exemption, rawDocBonus caps at 0.08 -> 0.64.
+        assertTrue(
+            "SQLite single-word taught tag ($sqliteTagged) must keep uncapped doc bonus (> 0.80)",
+            sqliteTagged > 0.80f,
+        )
+    }
 }

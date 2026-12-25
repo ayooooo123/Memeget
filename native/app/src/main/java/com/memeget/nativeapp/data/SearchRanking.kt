@@ -34,17 +34,14 @@ internal object SearchRanking {
     // Cap pure document/OCR bonuses during dense semantic search so one incidental caption word
     // cannot outrank a strong visual match; multi-word quotes and tags keep full weight.
     const val MAX_DENSE_SINGLE_TERM_DOC_BONUS = 0.08f
-    const val MAX_DENSE_PARTIAL_DOC_BONUS = 0.16f
 
     private fun cappedDenseDocLexicalBonus(
         matchedExactCount: Int,
-        fullDocMatch: Boolean,
         hasTagMatch: Boolean,
         rawDocBonus: Float,
     ): Float {
         if (hasTagMatch) return rawDocBonus
         if (matchedExactCount <= 1) return min(MAX_DENSE_SINGLE_TERM_DOC_BONUS, rawDocBonus)
-        if (!fullDocMatch) return min(MAX_DENSE_PARTIAL_DOC_BONUS, rawDocBonus)
         return rawDocBonus
     }
 
@@ -268,7 +265,6 @@ internal object SearchRanking {
                 if (tagW >= 0.999f * totalW) tagBonus += DENSE_TAG_FULL_BOOST
                 score += tagBonus + cappedDenseDocLexicalBonus(
                     matchedExactCount = matchedExactCount,
-                    fullDocMatch = fullDocMatch,
                     hasTagMatch = tagW > 0f,
                     rawDocBonus = rawDocBonus,
                 )
@@ -646,7 +642,6 @@ internal object SearchRanking {
                 if (covTag >= 0.985f) tagBonus += DENSE_TAG_FULL_BOOST
                 score += tagBonus + cappedDenseDocLexicalBonus(
                     matchedExactCount = matchedExactCount,
-                    fullDocMatch = fullDocMatch,
                     hasTagMatch = tagW > 0f,
                     rawDocBonus = rawDocBonus,
                 )

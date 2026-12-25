@@ -92,23 +92,32 @@ private suspend fun buildCleanCaptionCoverLayer(
     }
     val (workW, workH) = ProjectCore.visibleImageDimensions(project.source.width, project.source.height, project.base)
     val stroke = LogoMask.strokeCovering(workingRect, workW, workH)
-    val built = runCatching { LogoMask.build(context, project, listOf(stroke), playheadUs) }.getOrNull()
-        ?: return MemeEditLayer.Cover(id = coverId, rect = workingRect, mode = "solid", color = fallbackColor)
+    val built = try {
+        LogoMask.build(context, project, listOf(stroke), playheadUs)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
+    } ?: return MemeEditLayer.Cover(id = coverId, rect = workingRect, mode = "solid", color = fallbackColor)
     val uri = project.materializedSourceUri ?: project.source.uri
-    val inpainter = runCatching { MiganInpainter.open(engine.inpaintModel()) }.getOrNull()
+    val inpainter = try {
+        MiganInpainter.open(engine.inpaintModel())
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
+    } ?: return MemeEditLayer.Cover(id = coverId, rect = workingRect, mode = "solid", color = fallbackColor)
     val patchUri = try {
-        inpainter?.let { model ->
-            val picture = withContext(Dispatchers.IO) {
-                VideoBackgroundEffect.decodeOrientedBitmap(context, uri, 4096)
-            }
-            try {
-                LogoFill.image(context, picture, built.sourceRect, built.pixels, built.width, built.height, model)
-            } finally {
-                picture.recycle()
-            }
+        val picture = withContext(Dispatchers.IO) {
+            VideoBackgroundEffect.decodeOrientedBitmap(context, uri, 4096)
+        }
+        try {
+            LogoFill.image(context, picture, built.sourceRect, built.pixels, built.width, built.height, inpainter)
+        } finally {
+            picture.recycle()
         }
     } finally {
-        inpainter?.close()
+        inpainter.close()
     }
     return MemeEditLayer.Cover(
         id = coverId,
@@ -284,9 +293,13 @@ internal fun RemixStudio(
 
     // UI state
     var activeTool by remember {
-        mutableStateOf(
-            initialTool ?: if (activeProject.source.kind == MediaEditKind.VIDEO) "timeline" else "text"
-        )
+        val defaultTool = if (activeProject.source.kind == MediaEditKind.VIDEO) "timeline" else "text"
+        val safeInitial = if (activeProject.source.kind == MediaEditKind.VIDEO && initialTool == "replace-text") {
+            defaultTool
+        } else {
+            initialTool ?: defaultTool
+        }
+        mutableStateOf(safeInitial)
     }
     var isReplacingCaption by remember { mutableStateOf(false) }
     var selectedLayerId by remember { mutableStateOf<String?>(null) }
@@ -873,6 +886,15 @@ internal fun RemixStudio(
                                         )
                                         selectedLayerId = textLayer.id
                                         Toast.makeText(context, "Caption replaced", Toast.LENGTH_SHORT).show()
+                                    } catch (cancelled: CancellationException) {
+                                        throw cancelled
+                                    } catch (failure: Exception) {
+                                        Log.w("RemixStudio", "Caption replace failed", failure)
+                                        Toast.makeText(
+                                            context,
+                                            "Could not replace caption — try again",
+                                            Toast.LENGTH_LONG,
+                                        ).show()
                                     } finally {
                                         isReplacingCaption = false
                                     }

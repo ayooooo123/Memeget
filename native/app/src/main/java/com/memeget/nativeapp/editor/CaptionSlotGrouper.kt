@@ -18,16 +18,13 @@ internal object CaptionSlotGrouper {
         val lineCount: Int,
     )
 
-    private val WATERMARK_HINTS = listOf(
-        "imgflip",
-        "mematic",
-        "ifunny",
-        "watermark",
-        ".com",
-        ".net",
-        "podcasts",
-        "netflix",
-        "hbo",
+    private val SITE_WATERMARK_REGEX = Regex(
+        """\b(?:imgflip|mematic|ifunny|watermark)\b|\.(?:com|net)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val CORNER_BRAND_WATERMARK_REGEX = Regex(
+        """\b(?:podcasts|netflix|hbo)\b""",
+        RegexOption.IGNORE_CASE,
     )
 
     /**
@@ -113,12 +110,14 @@ internal object CaptionSlotGrouper {
     private fun isNoiseOrCornerWatermark(region: TextRegion, maxHeight: Float): Boolean {
         val trimmed = region.text.trim()
         if (trimmed.length <= 1) return true
-        val lower = trimmed.lowercase()
-        val hasHint = WATERMARK_HINTS.any { it in lower } || lower.startsWith("@")
-        if (hasHint && region.height < 0.09f) return true
         val right = region.x + region.width
         val bottom = region.y + region.height
         val inCorner = (region.x > 0.65f || right < 0.35f) && (region.y > 0.78f || bottom < 0.16f)
+        val hasSiteWatermark = trimmed.startsWith("@") || SITE_WATERMARK_REGEX.containsMatchIn(trimmed)
+        if (hasSiteWatermark && region.height < 0.09f) return true
+        if (inCorner && region.height < 0.09f && CORNER_BRAND_WATERMARK_REGEX.containsMatchIn(trimmed)) {
+            return true
+        }
         return inCorner && region.height < 0.65f * maxHeight && region.height < 0.075f
     }
 

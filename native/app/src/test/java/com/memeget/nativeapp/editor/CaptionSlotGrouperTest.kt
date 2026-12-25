@@ -62,8 +62,23 @@ class CaptionSlotGrouperTest {
                 listOf(
                     TextRegion("C", 0.9f, 0.4f, 0.4f, 0.03f, 0.03f),
                     TextRegion("imgflip.com", 0.9f, 0.01f, 0.95f, 0.15f, 0.03f),
+                    TextRegion("HBO", 0.9f, 0.80f, 0.86f, 0.14f, 0.04f),
                 )
             ).isEmpty()
+        )
+    }
+
+    @Test
+    fun keepsRealCaptionsContainingWatermarkSubstringsOrNonCornerBrandWords() {
+        val regions = listOf(
+            TextRegion("MY NEIGHBOR", 0.95f, 0.15f, 0.05f, 0.70f, 0.06f),
+            TextRegion("NETFLIX AND CHILL", 0.94f, 0.10f, 0.45f, 0.80f, 0.06f),
+            TextRegion("DASHBOARD LIGHTS UP", 0.93f, 0.12f, 0.84f, 0.76f, 0.06f),
+        )
+        val slots = CaptionSlotGrouper.group(regions)
+        assertEquals(
+            listOf("MY NEIGHBOR", "NETFLIX AND CHILL", "DASHBOARD LIGHTS UP"),
+            slots.map { it.text },
         )
     }
 }

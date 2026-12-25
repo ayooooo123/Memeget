@@ -355,13 +355,15 @@ internal fun ViewerModal(
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        TextButton(onClick = { onEditCaption(currentMeme) }) {
-                            Text(
-                                text = "Caption",
-                                color = MemegetColors.Volt,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold,
-                            )
+                        if (currentMeme.kind == "image") {
+                            TextButton(onClick = { onEditCaption(currentMeme) }) {
+                                Text(
+                                    text = "Caption",
+                                    color = MemegetColors.Volt,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
                         }
                         IconButton(onClick = { onRemix(currentMeme) }) {
                             Text("✎", color = MemegetColors.TextPrimary, fontSize = 18.sp)
