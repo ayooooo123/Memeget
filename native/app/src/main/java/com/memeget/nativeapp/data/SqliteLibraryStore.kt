@@ -11,6 +11,7 @@ import com.memeget.nativeapp.data.SearchText
 import com.memeget.nativeapp.data.SearchVocab
 import com.memeget.nativeapp.data.SocialReplyIntent
 import com.memeget.nativeapp.data.SqliteLibraryDbHelper
+import com.memeget.nativeapp.data.OcrRegionCodec
 import com.memeget.nativeapp.data.TagMerge
 import com.memeget.nativeapp.data.TagPropagation
 import com.memeget.nativeapp.data.MemeClusters
@@ -380,6 +381,9 @@ internal class SqliteLibraryStore(val context: Context) : LibraryStore {
                 vlmOcr = c.getColumnIndex("vlm_ocr").let { if (it >= 0 && !c.isNull(it)) c.getString(it) ?: "" else "" },
                 copyCount = c.getColumnIndex("copy_count").let { if (it >= 0 && !c.isNull(it)) c.getInt(it) else 0 },
                 lastCopiedAt = c.getColumnIndex("last_copied_at").let { if (it >= 0 && !c.isNull(it)) c.getLong(it) else 0L },
+                ocrRegions = c.getColumnIndex("ocr_regions_json").let { idx ->
+                    if (idx >= 0 && !c.isNull(idx)) OcrRegionCodec.deserialize(c.getString(idx)) else null
+                },
             )
         }
 
@@ -1031,6 +1035,7 @@ internal class SqliteLibraryStore(val context: Context) : LibraryStore {
                             put("pending", 1)
                             put("index_error", "")
                             put("vision_state", "pending")
+                            putNull("ocr_regions_json")
                         }
                         db.update("memes", updateCv, "id = ?", arrayOf(existingId.toString()))
                         val hashCv = ContentValues().apply {
@@ -1677,6 +1682,11 @@ internal class SqliteLibraryStore(val context: Context) : LibraryStore {
 
                 val memeCv = ContentValues().apply {
                     put("ocr_text", analysis.ocr)
+                    if (analysis.ocrRegions != null) {
+                        put("ocr_regions_json", OcrRegionCodec.serialize(analysis.ocrRegions))
+                    } else {
+                        putNull("ocr_regions_json")
+                    }
                     if (safeCaption != currentMeme.caption) put("caption", safeCaption)
                     put("tags", serializeTags(result.tags))
                     put("extra_terms", result.terms)
@@ -1752,6 +1762,25 @@ internal class SqliteLibraryStore(val context: Context) : LibraryStore {
             }
             bumpRevision()
             if (labeled) bumpLabels()
+        }
+    }
+
+    override suspend fun ocrRegions(id: Long): List<TextRegion>? = withContext(Dispatchers.IO) {
+        getReadableDb().rawQuery(
+            "SELECT ocr_regions_json FROM memes WHERE id = ?",
+            arrayOf(id.toString()),
+        ).use { c ->
+            if (!c.moveToFirst() || c.isNull(0)) return@withContext null
+            OcrRegionCodec.deserialize(c.getString(0))
+        }
+    }
+
+    override suspend fun setOcrRegions(id: Long, regions: List<TextRegion>): Unit = withContext(Dispatchers.IO) {
+        val serialized = OcrRegionCodec.serialize(regions)
+        writeMutex.withLock {
+            val db = getWritableDb()
+            val cv = ContentValues().apply { put("ocr_regions_json", serialized) }
+            db.update("memes", cv, "id = ?", arrayOf(id.toString()))
         }
     }
 
@@ -3299,6 +3328,9 @@ internal class SqliteLibraryStore(val context: Context) : LibraryStore {
                         put("rejected_labels", serializeStrings(meme.rejectedLabels))
                         put("copy_count", meme.copyCount)
                         put("last_copied_at", meme.lastCopiedAt)
+                        if (meme.ocrRegions != null) {
+                            put("ocr_regions_json", OcrRegionCodec.serialize(meme.ocrRegions))
+                        }
                         if (meme.cloudObservation != null) {
                             put("cloud_observation", serializeCloudResult(meme.cloudObservation))
                         }
@@ -3343,6 +3375,9 @@ internal class SqliteLibraryStore(val context: Context) : LibraryStore {
                     val rejectedSet = mergedRejected.map { TagMerge.normalizeTagLabel(it) }.toSet()
 
                     if (existing.ocr.isBlank() && meme.ocr.isNotBlank()) cv.put("ocr_text", meme.ocr)
+                    if (existing.ocrRegions == null && meme.ocrRegions != null) {
+                        cv.put("ocr_regions_json", OcrRegionCodec.serialize(meme.ocrRegions))
+                    }
                     if (existing.vlmOcr.isBlank() && meme.vlmOcr.isNotBlank()) cv.put("vlm_ocr", meme.vlmOcr)
                     val captionToRestore = existing.caption.isBlank() && meme.caption.isNotBlank()
                     if (captionToRestore) cv.put("caption", meme.caption)

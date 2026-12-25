@@ -67,6 +67,10 @@ internal class LibraryFiles(
     private val mutableImportStatus = MutableStateFlow(ImportStatus())
     val importStatus: StateFlow<ImportStatus> = mutableImportStatus.asStateFlow()
 
+    suspend fun ocrRegions(id: Long): List<TextRegion>? = store.ocrRegions(id)
+
+    suspend fun setOcrRegions(id: Long, regions: List<TextRegion>) = store.setOcrRegions(id, regions)
+
     private fun allocateUniqueFile(dir: File, baseName: String): File {
         val candidate = File(dir, baseName)
         if (!candidate.exists()) return candidate

@@ -12,9 +12,11 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.util.UUID
 import android.net.Uri
+import android.os.SystemClock
 import android.widget.Toast
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -59,6 +61,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,6 +74,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.memeget.nativeapp.InferenceEngine
 import com.memeget.nativeapp.TextRegion
+import com.memeget.nativeapp.util.DebugTimingLog
 import expo.modules.memegetbg.MemeTextDetector
 import expo.modules.memegetbg.NormalizedImageRect
 import expo.modules.memegetbg.SubjectCutoutResult
@@ -788,6 +792,11 @@ internal fun TextReplaceToolPanel(
     manualMode: Boolean,
     manualRegion: NormalizedRect,
     autoDetectOnEntry: Boolean = false,
+    initialOcrRegions: List<TextRegion>? = null,
+    loadCachedOcrRegions: (suspend () -> List<TextRegion>?)? = null,
+    onPersistOcrRegions: (suspend (List<TextRegion>) -> Unit)? = null,
+    hasUserEditedCanvas: Boolean = false,
+    openStartedAtMs: Long = 0L,
     isReplacing: Boolean = false,
     onToggleManualMode: (Boolean) -> Unit,
     onUpdateManualRegion: (NormalizedRect) -> Unit,
@@ -799,20 +808,29 @@ internal fun TextReplaceToolPanel(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var isDetecting by remember { mutableStateOf(false) }
-    var hasDetected by remember { mutableStateOf(false) }
-    var detectedSlots by remember { mutableStateOf<List<CaptionSlotGrouper.CaptionSlot>>(emptyList()) }
-    var selectedSlot by remember { mutableStateOf<CaptionSlotGrouper.CaptionSlot?>(null) }
-    var replaceText by remember { mutableStateOf("") }
+    val latestCanvasEdited by rememberUpdatedState(hasUserEditedCanvas)
+    val panelMountedAtMs = remember(sourceUri) { SystemClock.elapsedRealtime() }
+    val initialManualRegion = remember(sourceUri) { manualRegion }
+    var detectionState by remember(sourceUri) {
+        mutableStateOf(CaptionDetectionState(manualMode = manualMode))
+    }
     var pixelSize by remember { mutableFloatStateOf(16f) }
     var coverColor by remember { mutableStateOf("#000000") }
     var cleanRemove by remember { mutableStateOf(true) }
     var inferredStyle by remember { mutableStateOf<ProjectCore.InferredTextStyle?>(null) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    fun selectSlot(slot: CaptionSlotGrouper.CaptionSlot) {
-        selectedSlot = slot
-        replaceText = slot.text
+    LaunchedEffect(manualMode) {
+        if (detectionState.manualMode != manualMode) {
+            detectionState = CaptionDetectionController.onUserToggledManual(detectionState, manualMode)
+        }
+    }
+    LaunchedEffect(manualRegion) {
+        if (manualRegion != initialManualRegion) {
+            detectionState = CaptionDetectionController.onUserMovedManualBox(detectionState)
+        }
+    }
+
+    fun sampleSlotStyle(slot: CaptionSlotGrouper.CaptionSlot) {
         scope.launch {
             val sampled = sampleCaptionSlotStyle(context, sourceUri, slot)
             coverColor = sampled.coverColor
@@ -821,34 +839,232 @@ internal fun TextReplaceToolPanel(
         }
     }
 
-    fun runDetect() {
-        if (isDetecting) return
+    fun selectSlotByUser(slot: CaptionSlotGrouper.CaptionSlot) {
+        detectionState = CaptionDetectionController.onUserSelectedSlot(detectionState, slot)
+        sampleSlotStyle(slot)
+    }
+
+    fun triggerLiveOcr(isAutoDetect: Boolean, flowStartMs: Long, cacheLookupMs: Long) {
+        if (detectionState.isDetecting) return
         scope.launch {
-            isDetecting = true
-            errorMessage = null
-            try {
-                CaptionDetectEntry.runDetectPass(
-                    sourceUri = sourceUri,
-                    recognize = { engine.recognize(it) },
-                    onSlots = { slots ->
-                        detectedSlots = slots
-                        hasDetected = true
-                        slots.firstOrNull()?.let(::selectSlot)
-                    },
-                    onError = { errorMessage = it },
-                )
-            } finally {
-                isDetecting = false
-            }
+            runCaptionOcrAndUpdate(
+                sourceUri = sourceUri,
+                engine = engine,
+                isAutoDetect = isAutoDetect,
+                flowStartMs = flowStartMs,
+                cacheLookupMs = cacheLookupMs,
+                onPersistOcrRegions = onPersistOcrRegions,
+                readState = { detectionState },
+                writeState = { detectionState = it },
+                isCanvasEdited = { latestCanvasEdited },
+                onAutoSelect = ::sampleSlotStyle,
+            )
         }
     }
 
     LaunchedEffect(sourceUri, autoDetectOnEntry) {
-        if (CaptionDetectEntry.shouldAutoDetect(autoDetectOnEntry, hasDetected)) {
-            runDetect()
+        if (!CaptionDetectEntry.shouldAutoDetect(autoDetectOnEntry, detectionState.hasDetected)) {
+            return@LaunchedEffect
         }
+        val flowStartMs = if (openStartedAtMs > 0L) openStartedAtMs else panelMountedAtMs
+        resolveAutoDetectEntry(
+            initialOcrRegions = initialOcrRegions,
+            loadCachedOcrRegions = loadCachedOcrRegions,
+            flowStartMs = flowStartMs,
+            readState = { detectionState },
+            writeState = { detectionState = it },
+            isCanvasEdited = { latestCanvasEdited },
+            onAutoSelect = ::sampleSlotStyle,
+            onRunLiveOcr = { lookupMs -> triggerLiveOcr(true, flowStartMs, lookupMs) },
+        )
     }
 
+    TextReplaceToolContent(
+        detectionState = detectionState,
+        manualMode = manualMode,
+        manualRegion = manualRegion,
+        base = base,
+        coverColor = coverColor,
+        cleanRemove = cleanRemove,
+        pixelSize = pixelSize,
+        isReplacing = isReplacing,
+        onDetect = { triggerLiveOcr(false, SystemClock.elapsedRealtime(), 0L) },
+        onToggleManualMode = {
+            val next = !manualMode
+            detectionState = CaptionDetectionController.onUserToggledManual(detectionState, next)
+            onToggleManualMode(next)
+        },
+        onSelectSlot = ::selectSlotByUser,
+        onAddBlankCaption = onAddBlankCaption?.let { addBlank ->
+            { rect, text ->
+                detectionState = CaptionDetectionController.onUserCanvasAction(detectionState)
+                addBlank(rect, text)
+            }
+        },
+        onReplaceTextChange = {
+            detectionState = CaptionDetectionController.onUserTyped(detectionState, it)
+        },
+        onCoverColorChange = { coverColor = it },
+        onCleanRemoveChange = { cleanRemove = it },
+        onPixelSizeChange = { pixelSize = it },
+        onApplyCover = { rect ->
+            detectionState = CaptionDetectionController.onUserCanvasAction(detectionState)
+            onApplyCover(rect, coverColor)
+        },
+        onApplyPixelate = { rect ->
+            detectionState = CaptionDetectionController.onUserCanvasAction(detectionState)
+            onApplyPixelate(rect, pixelSize.roundToInt())
+        },
+        onApplyReplace = { rect ->
+            detectionState = CaptionDetectionController.onUserCanvasAction(detectionState)
+            onApplyReplace(rect, coverColor, detectionState.replaceText, inferredStyle, cleanRemove)
+        },
+        modifier = modifier,
+    )
+}
+
+internal suspend fun resolveAutoDetectEntry(
+    initialOcrRegions: List<TextRegion>? = null,
+    loadCachedOcrRegions: (suspend () -> List<TextRegion>?)? = null,
+    flowStartMs: Long = 0L,
+    readState: () -> CaptionDetectionState = { CaptionDetectionState() },
+    writeState: (CaptionDetectionState) -> Unit = {},
+    isCanvasEdited: () -> Boolean = { false },
+    onAutoSelect: (CaptionSlotGrouper.CaptionSlot) -> Unit = {},
+    onRunLiveOcr: (Long) -> Unit = {},
+) {
+    val lookupStartMs = SystemClock.elapsedRealtime()
+    val cached = initialOcrRegions ?: loadCachedOcrRegions?.let { runCatching { it() }.getOrNull() }
+    val cacheLookupMs = SystemClock.elapsedRealtime() - lookupStartMs
+    when (CaptionDetectionController.resolveCachedEntry(cached)) {
+        CaptionEntryDecision.SkipOcrEmpty -> {
+            val outcome = CaptionDetectionController.applyDetectionResult(
+                state = readState(),
+                regions = emptyList(),
+                isAutoDetect = true,
+                externalUserEdited = isCanvasEdited(),
+            )
+            writeState(outcome.state)
+            DebugTimingLog.logCaptionOpen(
+                totalMs = SystemClock.elapsedRealtime() - flowStartMs,
+                cacheLookupMs = cacheLookupMs,
+                ocrMs = 0L,
+                groupMs = 0L,
+                cache = CaptionCacheOutcome.HIT_EMPTY,
+                slots = 0,
+            )
+        }
+        is CaptionEntryDecision.UseCachedSlots -> {
+            val groupStartMs = SystemClock.elapsedRealtime()
+            val outcome = CaptionDetectionController.applyDetectionResult(
+                state = readState(),
+                regions = cached.orEmpty(),
+                isAutoDetect = true,
+                externalUserEdited = isCanvasEdited(),
+            )
+            val groupEndMs = SystemClock.elapsedRealtime()
+            writeState(outcome.state)
+            outcome.autoSelectedSlot?.let(onAutoSelect)
+            DebugTimingLog.logCaptionOpen(
+                totalMs = groupEndMs - flowStartMs,
+                cacheLookupMs = cacheLookupMs,
+                ocrMs = 0L,
+                groupMs = groupEndMs - groupStartMs,
+                cache = CaptionCacheOutcome.HIT_REGIONS,
+                slots = outcome.state.detectedSlots.size,
+            )
+        }
+        CaptionEntryDecision.RunOcr -> onRunLiveOcr(cacheLookupMs)
+    }
+}
+
+internal suspend fun runCaptionOcrAndUpdate(
+    sourceUri: String = "",
+    engine: InferenceEngine,
+    isAutoDetect: Boolean = false,
+    flowStartMs: Long = 0L,
+    cacheLookupMs: Long = 0L,
+    onPersistOcrRegions: (suspend (List<TextRegion>) -> Unit)? = null,
+    readState: () -> CaptionDetectionState = { CaptionDetectionState() },
+    writeState: (CaptionDetectionState) -> Unit = {},
+    isCanvasEdited: () -> Boolean = { false },
+    onAutoSelect: (CaptionSlotGrouper.CaptionSlot) -> Unit = {},
+) {
+    writeState(CaptionDetectionController.startDetection(readState()))
+    val ocrStartMs = SystemClock.elapsedRealtime()
+    val recognized = runCatching { engine.recognize(sourceUri) }
+    val ocrEndMs = SystemClock.elapsedRealtime()
+    recognized.onSuccess { regions ->
+        if (onPersistOcrRegions != null) {
+            withContext(NonCancellable) { runCatching { onPersistOcrRegions(regions) } }
+        }
+        val groupStartMs = SystemClock.elapsedRealtime()
+        val outcome = CaptionDetectionController.applyDetectionResult(
+            state = readState(),
+            regions = regions,
+            isAutoDetect = isAutoDetect,
+            externalUserEdited = isCanvasEdited(),
+        )
+        val groupEndMs = SystemClock.elapsedRealtime()
+        writeState(outcome.state)
+        outcome.autoSelectedSlot?.let(onAutoSelect)
+        if (isAutoDetect) {
+            DebugTimingLog.logCaptionOpen(
+                totalMs = groupEndMs - flowStartMs,
+                cacheLookupMs = cacheLookupMs,
+                ocrMs = ocrEndMs - ocrStartMs,
+                groupMs = groupEndMs - groupStartMs,
+                cache = CaptionCacheOutcome.MISS,
+                slots = outcome.state.detectedSlots.size,
+            )
+        }
+    }.onFailure { err ->
+        if (err is CancellationException) {
+            writeState(readState().copy(isDetecting = false))
+            throw err
+        }
+        writeState(
+            CaptionDetectionController.applyDetectionFailure(
+                readState(),
+                err.message ?: "Failed to recognize text",
+            )
+        )
+        if (isAutoDetect) {
+            DebugTimingLog.logCaptionOpen(
+                totalMs = ocrEndMs - flowStartMs,
+                cacheLookupMs = cacheLookupMs,
+                ocrMs = ocrEndMs - ocrStartMs,
+                groupMs = 0L,
+                cache = CaptionCacheOutcome.ERROR,
+                slots = 0,
+            )
+        }
+    }
+}
+
+@Composable
+private fun TextReplaceToolContent(
+    detectionState: CaptionDetectionState,
+    manualMode: Boolean,
+    manualRegion: NormalizedRect,
+    base: BaseTransform,
+    coverColor: String,
+    cleanRemove: Boolean,
+    pixelSize: Float,
+    isReplacing: Boolean,
+    onDetect: () -> Unit,
+    onToggleManualMode: () -> Unit,
+    onSelectSlot: (CaptionSlotGrouper.CaptionSlot) -> Unit,
+    onAddBlankCaption: ((NormalizedRect, String) -> Unit)?,
+    onReplaceTextChange: (String) -> Unit,
+    onCoverColorChange: (String) -> Unit,
+    onCleanRemoveChange: (Boolean) -> Unit,
+    onPixelSizeChange: (Float) -> Unit,
+    onApplyCover: (NormalizedRect) -> Unit,
+    onApplyPixelate: (NormalizedRect) -> Unit,
+    onApplyReplace: (NormalizedRect) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -856,13 +1072,12 @@ internal fun TextReplaceToolPanel(
             .padding(16.dp)
     ) {
         CaptionDetectHeaderRow(
-            isDetecting = isDetecting,
+            isDetecting = detectionState.isDetecting,
             manualMode = manualMode,
-            onDetect = ::runDetect,
-            onToggleManualMode = { onToggleManualMode(!manualMode) },
+            onDetect = onDetect,
+            onToggleManualMode = onToggleManualMode,
         )
-
-        errorMessage?.let { msg ->
+        detectionState.errorMessage?.let { msg ->
             Spacer(modifier = Modifier.height(8.dp))
             Text(
                 text = msg,
@@ -872,36 +1087,29 @@ internal fun TextReplaceToolPanel(
                 modifier = Modifier.fillMaxWidth()
             )
         }
-
         Spacer(modifier = Modifier.height(10.dp))
-
         CaptionSlotsSection(
-            manualMode = manualMode,
-            hasDetected = hasDetected,
-            detectedSlots = detectedSlots,
-            selectedSlot = selectedSlot,
-            onSelect = ::selectSlot,
+            detectionState = detectionState.copy(manualMode = manualMode),
+            onSelect = onSelectSlot,
             onAddBlankCaption = onAddBlankCaption,
         )
-
-        val activeRect = if (manualMode) manualRegion else selectedSlot?.let {
+        val activeRect = if (manualMode) manualRegion else detectionState.selectedSlot?.let {
             ProjectCore.transformRectToWorkingCanvas(it.rect, base)
         }
-
         if (activeRect != null) {
             CaptionReplaceControls(
-                replaceText = replaceText,
-                onReplaceTextChange = { replaceText = it },
+                replaceText = detectionState.replaceText,
+                onReplaceTextChange = onReplaceTextChange,
                 coverColor = coverColor,
-                onCoverColorChange = { coverColor = it },
+                onCoverColorChange = onCoverColorChange,
                 cleanRemove = cleanRemove,
-                onCleanRemoveChange = { cleanRemove = it },
+                onCleanRemoveChange = onCleanRemoveChange,
                 pixelSize = pixelSize,
-                onPixelSizeChange = { pixelSize = it },
+                onPixelSizeChange = onPixelSizeChange,
                 isReplacing = isReplacing,
-                onApplyCover = { onApplyCover(activeRect, coverColor) },
-                onApplyPixelate = { onApplyPixelate(activeRect, pixelSize.roundToInt()) },
-                onApplyReplace = { onApplyReplace(activeRect, coverColor, replaceText, inferredStyle, cleanRemove) },
+                onApplyCover = { onApplyCover(activeRect) },
+                onApplyPixelate = { onApplyPixelate(activeRect) },
+                onApplyReplace = { onApplyReplace(activeRect) },
             )
         }
     }
@@ -947,30 +1155,29 @@ private fun CaptionDetectHeaderRow(
 
 @Composable
 private fun CaptionSlotsSection(
-    manualMode: Boolean,
-    hasDetected: Boolean,
-    detectedSlots: List<CaptionSlotGrouper.CaptionSlot>,
-    selectedSlot: CaptionSlotGrouper.CaptionSlot?,
+    detectionState: CaptionDetectionState,
     onSelect: (CaptionSlotGrouper.CaptionSlot) -> Unit,
     onAddBlankCaption: ((NormalizedRect, String) -> Unit)?,
 ) {
-    if (manualMode) return
-    if (detectedSlots.isNotEmpty()) {
+    if (detectionState.manualMode) return
+    if (detectionState.detectedSlots.isNotEmpty()) {
         DetectedCaptionSlotsList(
-            slots = detectedSlots,
-            selectedSlot = selectedSlot,
+            slots = detectionState.detectedSlots,
+            selectedSlot = detectionState.selectedSlot,
             onSelect = onSelect,
         )
         Spacer(modifier = Modifier.height(10.dp))
-    } else if (
-        CaptionDetectEntry.shouldShowBlankTemplateQuickAdd(
-            manualMode = manualMode,
-            detectedSlots = detectedSlots,
-            hasDetected = hasDetected,
-            hasCallback = onAddBlankCaption != null,
-        ) && onAddBlankCaption != null
-    ) {
-        BlankTemplateQuickAddRow(onAddBlankCaption = onAddBlankCaption)
+    } else if (onAddBlankCaption != null && CaptionDetectionController.shouldShowQuickAdd(detectionState)) {
+        BlankTemplateQuickAddRow(
+            heading = if (detectionState.isDetecting) {
+                "ADD CAPTION NOW (CHECKING IMAGE TEXT…)"
+            } else if (detectionState.hasDetected) {
+                "NO TEXT FOUND — ADD CAPTION"
+            } else {
+                "ADD CAPTION"
+            },
+            onAddBlankCaption = onAddBlankCaption,
+        )
         Spacer(modifier = Modifier.height(10.dp))
     }
 }
@@ -1016,9 +1223,10 @@ private fun DetectedCaptionSlotsList(
 
 @Composable
 private fun BlankTemplateQuickAddRow(
+    heading: String,
     onAddBlankCaption: (NormalizedRect, String) -> Unit,
 ) {
-    Text("NO TEXT FOUND — ADD CAPTION", color = Color(0xFF8B949E), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+    Text(heading, color = Color(0xFF8B949E), fontSize = 11.sp, fontWeight = FontWeight.Bold)
     Spacer(modifier = Modifier.height(6.dp))
     Row(
         modifier = Modifier.fillMaxWidth(),

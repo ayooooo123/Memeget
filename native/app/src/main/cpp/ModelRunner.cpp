@@ -1,4 +1,5 @@
 #include "ModelRunner.hpp"
+#include "OcrFailClosedPolicy.hpp"
 #include "ProjectorConversion.hpp"
 
 #include <algorithm>
@@ -399,9 +400,7 @@ std::vector<OcrItem> ModelRunner::recognize(
     }
 
     cv::Mat imageBGR = rnexecutorch::image_processing::readImage(imagePath);
-    if (imageBGR.empty()) {
-        return {};
-    }
+    memeget::requireOcrImageReadable(imageBGR.empty());
     const int origWidth = imageBGR.cols;
     const int origHeight = imageBGR.rows;
 
@@ -457,9 +456,11 @@ std::vector<OcrItem> ModelRunner::recognize(
 
     std::vector<OcrItem> results;
     results.reserve(bboxesList.size());
+    int attemptedBoxes = 0;
+    int failedBoxes = 0;
 
     for (auto& box : bboxesList) {
-        if (cancelled_.load()) break;
+        memeget::requireOcrNotCancelled(cancelled_.load());
 
         cv::Mat croppedImage = ocr::utils::cropImage(box, imgGray, ocr::constants::kRecognizerHeight);
         if (croppedImage.empty()) continue;
@@ -472,8 +473,12 @@ std::vector<OcrItem> ModelRunner::recognize(
         std::vector<int32_t> recogShape = {1, 1, ocr::constants::kRecognizerHeight, desiredWidth};
         TensorPtr recogInput = rnexecutorch::image_processing::getTensorFromMatrixGray(recogShape, croppedImage);
 
+        ++attemptedBoxes;
         auto recogResult = crnn_module_->execute(methodName, {EValue(*recogInput)});
-        if (!recogResult.ok()) continue;
+        if (!recogResult.ok()) {
+            ++failedBoxes;
+            continue;
+        }
 
         Tensor recogOut = (*recogResult)[0].toTensor();
         const int32_t alphabetSize = recogOut.size(2);
@@ -532,6 +537,7 @@ std::vector<OcrItem> ModelRunner::recognize(
         }
     }
 
+    memeget::requireOcrBoxesSucceeded(attemptedBoxes, failedBoxes);
     return results;
 }
 

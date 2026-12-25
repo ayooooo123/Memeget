@@ -44,6 +44,11 @@ internal data class Meme(
     /** How many times Master copied this meme to fire off a reply, plus the last epoch ms it was used. */
     val copyCount: Int = 0,
     val lastCopiedAt: Long = 0,
+    /**
+     * Persisted upright `[0..1]` OCR text boxes when OCR completed cleanly (`emptyList()` proves
+     * zero text found). `null` means legacy/unindexed/imported-without-boxes/failed OCR.
+     */
+    val ocrRegions: List<TextRegion>? = null,
 )
 
 /** How far each stage of the library's analysis has got. */
@@ -160,6 +165,7 @@ internal data class LocalAnalysis(
     val tags: List<Tag>,
     val extraTerms: String,
     val sceneImages: List<FloatArray> = emptyList(),
+    val ocrRegions: List<TextRegion>? = null,
 )
 /** Analysis a collection export carried for exactly these media bytes. */
 internal data class ImportedAnalysis(
@@ -285,6 +291,11 @@ internal interface LibraryStore {
     suspend fun transcripts(): List<Pair<Long, String>>
     /** Every meme's on-image text (OCR) that isn't blank, as (id, text). */
     suspend fun ocrTexts(): List<Pair<Long, String>>
+    /** Persisted OCR text regions for [id], or `null` when OCR has not finished with proof. */
+    suspend fun ocrRegions(id: Long): List<TextRegion>? = null
+    /** Saves proven OCR [regions] (including `emptyList()` when OCR found no text) for [id]. */
+    suspend fun setOcrRegions(id: Long, regions: List<TextRegion>) {}
+
     /** Counts a copy of [id]. A non-blank [query] is the search it was copied from: copies are remembered per search so the same search ranks that meme higher next time. */
     suspend fun recordCopy(id: Long, query: String = "")
     /** Groups of memes sharing one picture with different words; computed from the resident index and cached until it changes. */

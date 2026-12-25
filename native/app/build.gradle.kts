@@ -107,7 +107,7 @@ tasks.named("preBuild") { dependsOn(syncReusableMedia, syncReusableFonts) }
 val nativeHostTest by tasks.registering(Exec::class) {
     val source = file("src/test/cpp/NativeHostTest.cpp")
     val binary = layout.buildDirectory.file("nativeHostTest/native_host_test").get().asFile
-    inputs.files(source, fileTree("src/main/cpp") { include("CompletionSource.hpp", "MatchPath.hpp", "SampleFootprint.hpp") })
+    inputs.files(source, fileTree("src/main/cpp") { include("CompletionSource.hpp", "MatchPath.hpp", "SampleFootprint.hpp", "OcrFailClosedPolicy.hpp") })
     outputs.file(binary)
     doFirst { binary.parentFile.mkdirs() }
     commandLine(

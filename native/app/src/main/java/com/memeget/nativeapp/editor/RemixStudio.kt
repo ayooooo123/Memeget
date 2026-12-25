@@ -42,6 +42,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -58,8 +59,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.memeget.nativeapp.InferenceEngine
-import com.memeget.nativeapp.Meme
 import com.memeget.nativeapp.LibraryFiles
+import com.memeget.nativeapp.Meme
+import com.memeget.nativeapp.util.DebugTimingLog
+import com.memeget.nativeapp.util.ShareMediaKind
 import expo.modules.memegetbg.MemeImageRenderer
 import expo.modules.memegetbg.MemeMediaProbe
 import kotlinx.coroutines.CancellationException
@@ -77,6 +80,8 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 internal enum class StudioExportDestination { SHARE, LIBRARY, CLIPBOARD, DOWNLOADS }
+
+internal fun shouldUseCachedOcrRegions(kind: MediaEditKind): Boolean = kind != MediaEditKind.VIDEO
 
 internal const val CAPTION_REPLACE_ERROR_MESSAGE = "Could not replace caption — try again"
 
@@ -251,6 +256,8 @@ internal sealed interface StudioLoadingState {
     data class Error(val message: String) : StudioLoadingState
 }
 
+internal val LocalRemixOpenStartedAtMs = compositionLocalOf { 0L }
+
 @OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
 internal fun RemixStudio(
@@ -263,6 +270,7 @@ internal fun RemixStudio(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val openStartedAtMs = LocalRemixOpenStartedAtMs.current
 
     val sessionId = remember(meme.id, meme.uri) {
         "session_${meme.id}_${UUID.nameUUIDFromBytes(meme.uri.toByteArray(Charsets.UTF_8))}"
@@ -463,11 +471,19 @@ internal fun RemixStudio(
         exportStage = "rendering"
         exportJob = scope.launch {
             var renderedFile: File? = null
+            val shareKind = if (activeProject.source.kind == MediaEditKind.VIDEO) {
+                ShareMediaKind.VIDEO
+            } else {
+                ShareMediaKind.IMAGE
+            }
+            val exportStartMs = SystemClock.elapsedRealtime()
+            var renderEndMs = exportStartMs
             try {
                 val output = renderOutputMedia(context, activeProject) { progress ->
                     exportProgress = progress.fraction
                     exportStage = progress.stage
                 }
+                renderEndMs = SystemClock.elapsedRealtime()
                 renderedFile = output
                 val name = "Remix_${meme.name.substringBeforeLast('.')}.${output.extension}"
                 val isVideo = activeProject.source.kind == MediaEditKind.VIDEO
@@ -478,6 +494,23 @@ internal fun RemixStudio(
                     isVideo = isVideo,
                     files = files,
                     context = context,
+                    shareFile = { file, displayName, mimeType ->
+                        val launchStartMs = SystemClock.elapsedRealtime()
+                        files.shareRenderedFile(
+                            context = context,
+                            renderedFile = file,
+                            displayName = displayName,
+                            mimeType = mimeType,
+                        )
+                        val launchEndMs = SystemClock.elapsedRealtime()
+                        DebugTimingLog.logShareExport(
+                            totalMs = launchEndMs - exportStartMs,
+                            renderMs = renderEndMs - exportStartMs,
+                            launchMs = launchEndMs - launchStartMs,
+                            kind = shareKind,
+                            ok = true,
+                        )
+                    },
                     onShared = { showExportDialog = false },
                     onLibrarySaved = { savedId ->
                         DraftJournalStore.discardDraft(context, sessionId)
@@ -497,6 +530,16 @@ internal fun RemixStudio(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
+                if (destination == StudioExportDestination.SHARE) {
+                    val failMs = SystemClock.elapsedRealtime()
+                    DebugTimingLog.logShareExport(
+                        totalMs = failMs - exportStartMs,
+                        renderMs = (if (renderEndMs > exportStartMs) renderEndMs else failMs) - exportStartMs,
+                        launchMs = 0L,
+                        kind = shareKind,
+                        ok = false,
+                    )
+                }
                 Toast.makeText(context, "Export failed: ${failure.message}", Toast.LENGTH_LONG).show()
             } finally {
                 withContext(NonCancellable + Dispatchers.IO) { renderedFile?.delete() }
@@ -903,6 +946,7 @@ internal fun RemixStudio(
                     )
                 }
                 "replace-text" -> {
+                    val canCacheOcrRegions = shouldUseCachedOcrRegions(activeProject.source.kind)
                     TextReplaceToolPanel(
                         sourceUri = activeProject.materializedSourceUri ?: activeProject.source.uri,
                         engine = engine,
@@ -910,6 +954,19 @@ internal fun RemixStudio(
                         manualMode = manualOcrMode,
                         manualRegion = manualOcrRegion,
                         autoDetectOnEntry = shouldAutoDetectCaptionOnEntry(initialTool),
+                        initialOcrRegions = if (canCacheOcrRegions) meme.ocrRegions else null,
+                        loadCachedOcrRegions = if (canCacheOcrRegions) {
+                            { files.ocrRegions(meme.id) }
+                        } else {
+                            null
+                        },
+                        onPersistOcrRegions = if (canCacheOcrRegions) {
+                            { regions -> files.setOcrRegions(meme.id, regions) }
+                        } else {
+                            null
+                        },
+                        hasUserEditedCanvas = initialProject != null && activeProject != initialProject,
+                        openStartedAtMs = openStartedAtMs,
                         isReplacing = isReplacingCaption,
                         onToggleManualMode = { manualOcrMode = it },
                         onUpdateManualRegion = { manualOcrRegion = it },

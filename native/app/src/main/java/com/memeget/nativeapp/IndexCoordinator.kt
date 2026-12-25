@@ -27,8 +27,10 @@ import com.memeget.nativeapp.inference.ModelRegistry
 import com.memeget.nativeapp.storage.FrameLikeness
 import com.memeget.nativeapp.storage.MediaIoUtils
 import com.memeget.nativeapp.storage.Mp4Repair
+import com.memeget.nativeapp.knowledge.CuratedLabelDef
 import com.memeget.nativeapp.knowledge.MemeGateEvaluator
 import com.memeget.nativeapp.knowledge.MemeGateVerdict
+import com.memeget.nativeapp.knowledge.NegativeAnchorDef
 import com.memeget.nativeapp.knowledge.OpenVocabConcepts
 import com.memeget.nativeapp.storage.CameraRollAsset
 import com.memeget.nativeapp.storage.CameraRollScanner
@@ -436,16 +438,10 @@ internal class IndexCoordinator(
                             currentCoroutineContext().ensureActive()
                             mutableProgress.value = WorkProgress("reading text", completed, completed + prepared.size, item.meme.name, true, memeId = item.meme.id)
                             try {
-                                val ocr = if (item.imported) item.meme.ocr else {
-                                    val texts = ArrayList<String>(item.frames.size)
-                                    for (uri in item.frames) {
-                                        val text = engine.recognize(uri).joinToString(" ") { it.text }.trim()
-                                        if (text.isNotEmpty() && texts.none { it.contains(text, ignoreCase = true) }) {
-                                            texts.removeAll { text.contains(it, ignoreCase = true) }
-                                            texts += text
-                                        }
-                                    }
-                                    texts.joinToString("\n")
+                                val (ocr, persistedRegions) = if (item.imported) {
+                                    item.meme.ocr to null
+                                } else {
+                                    recognizeFramesForIndex(item.meme.kind, item.frames)
                                 }
                                 val (localTags, terms) = knowledge.classify(item.image, ocr, item.meme.id)
                                 val hints = cloud.candidateHints(item.image, contentHash = item.hash)
@@ -454,7 +450,14 @@ internal class IndexCoordinator(
                                 store.setContentHash(item.meme.id, item.hash)
                                 store.completeIndex(
                                     item.meme.id,
-                                    LocalAnalysis(item.image, ocr, tags, terms, item.sceneVectors),
+                                    LocalAnalysis(
+                                        image = item.image,
+                                        ocr = ocr,
+                                        tags = tags,
+                                        extraTerms = terms,
+                                        sceneImages = item.sceneVectors,
+                                        ocrRegions = persistedRegions,
+                                    ),
                                     engine.primaryModel,
                                     item.thumbnail,
                                 )
@@ -910,16 +913,7 @@ internal class IndexCoordinator(
             val rejectedVecs = store.rejectedPhotoVectors(256)
             val workDir = File(context.cacheDir, "gate_work").apply { mkdirs() }
 
-            data class StagedAsset(
-                val asset: CameraRollAsset,
-                val uprightFile: File,
-                val imageVec: FloatArray,
-                val sceneVecs: List<FloatArray>,
-                val panelCount: Int,
-                val hasGutter: Boolean,
-            )
-
-            val staged = ArrayList<StagedAsset>(unseen.size)
+            val staged = ArrayList<Stage1GateCandidate>(unseen.size)
             try {
                 for ((idx, asset) in unseen.withIndex()) {
                     currentCoroutineContext().ensureActive()
@@ -950,7 +944,7 @@ internal class IndexCoordinator(
                             }
                             if (sVecs.size <= 1) sVecs.clear()
                         }
-                        staged += StagedAsset(asset, upright, imgVec, sVecs, panelOut.panelCount, panelOut.hasPanelGutter)
+                        staged += Stage1GateCandidate(asset, upright, imgVec, sVecs, panelOut.panelCount, panelOut.hasPanelGutter)
                     } catch (cancelled: CancellationException) {
                         upright.delete()
                         throw cancelled
@@ -971,62 +965,14 @@ internal class IndexCoordinator(
                     currentCoroutineContext().ensureActive()
                     mutableProgress.value = WorkProgress("meme layout check", idx, staged.size, item.asset.name, true)
                     try {
-                        val regions = engine.recognize(Uri.fromFile(item.uprightFile).toString())
-                        val ocrText = regions.joinToString(" ") { it.text }.trim()
-                        val s1 = MemeGateEvaluator.evaluateStage1(
-                            width = item.asset.width.takeIf { it > 0 } ?: 768,
-                            height = item.asset.height.takeIf { it > 0 } ?: 768,
-                            isVideo = item.asset.kind == "video",
-                            durationMs = item.asset.durationMs,
-                            isScreenshotHint = item.asset.isScreenshotHint,
-                            imageVec = item.imageVec,
+                        val promotedMemeId = evaluateAndApplyStage1GateItem(
+                            item = item,
                             openVocab = openVocab,
                             curatedAnchors = curAnchors,
                             curatedLabels = curLabels,
                             rejectedUserVectors = rejectedVecs,
-                            detectedPanelCount = item.panelCount,
-                            hasPanelGutter = item.hasGutter,
-                            ocrRegions = regions,
-                            fullOcrText = ocrText,
                         )
-                        val topHints = openVocab?.retrieveCandidates(item.imageVec, ocrText, limit = 4)
-                            .orEmpty().joinToString(", ") { it.label }
-                        when (s1.verdict) {
-                            MemeGateVerdict.ACCEPTED -> {
-                                val memeId = promoteGatedMeme(item.asset, item.imageVec, item.sceneVecs, ocrText, twoDomainRaw = null)
-                                store.upsertCameraRollGate(
-                                    CameraRollGateItem(
-                                        sourceKey = item.asset.sourceKey, uri = item.asset.uri, name = item.asset.name,
-                                        kind = item.asset.kind, modifiedAt = item.asset.modifiedAt,
-                                        width = item.asset.width, height = item.asset.height, durationMs = item.asset.durationMs,
-                                        verdict = MemeGateVerdict.ACCEPTED.code, memeProbability = s1.memeProbability,
-                                        ocrText = ocrText, memeId = memeId,
-                                    )
-                                )
-                                acceptedTotal++
-                            }
-                            MemeGateVerdict.REJECTED -> {
-                                store.upsertCameraRollGate(
-                                    CameraRollGateItem(
-                                        sourceKey = item.asset.sourceKey, uri = item.asset.uri, name = item.asset.name,
-                                        kind = item.asset.kind, modifiedAt = item.asset.modifiedAt,
-                                        verdict = MemeGateVerdict.REJECTED.code, memeProbability = s1.memeProbability,
-                                    )
-                                )
-                            }
-                            MemeGateVerdict.UNCERTAIN_TEXT, MemeGateVerdict.UNCERTAIN_VISUAL -> {
-                                store.upsertCameraRollGate(
-                                    CameraRollGateItem(
-                                        sourceKey = item.asset.sourceKey, uri = item.asset.uri, name = item.asset.name,
-                                        kind = item.asset.kind, modifiedAt = item.asset.modifiedAt,
-                                        width = item.asset.width, height = item.asset.height, durationMs = item.asset.durationMs,
-                                        verdict = s1.verdict.code, memeProbability = s1.memeProbability,
-                                        d1Prompt = s1.d1Prompt, ocrText = ocrText, candidateHints = topHints,
-                                        imageVector = item.imageVec, sceneVectors = item.sceneVecs,
-                                    )
-                                )
-                            }
-                        }
+                        if (promotedMemeId != null) acceptedTotal++
                         didWork = true
                     } catch (cancelled: CancellationException) {
                         throw cancelled
@@ -1138,12 +1084,131 @@ internal class IndexCoordinator(
         return false
     }
 
+    internal suspend fun recognizeFramesForIndex(
+        kind: String,
+        frames: List<String>,
+    ): Pair<String, List<TextRegion>?> {
+        val singleImageFrame = kind == "image" && frames.size == 1
+        var persistedRegions: List<TextRegion>? = null
+        val texts = ArrayList<String>(frames.size)
+        for (uri in frames) {
+            val recognized = engine.recognize(uri)
+            if (singleImageFrame) {
+                persistedRegions = recognized
+            }
+            val text = recognized.joinToString(" ") { it.text }.trim()
+            if (text.isNotEmpty() && texts.none { it.contains(text, ignoreCase = true) }) {
+                texts.removeAll { text.contains(it, ignoreCase = true) }
+                texts += text
+            }
+        }
+        return texts.joinToString("\n") to persistedRegions
+    }
+
+    internal data class Stage1GateCandidate(
+        val asset: CameraRollAsset,
+        val uprightFile: File,
+        val imageVec: FloatArray,
+        val sceneVecs: List<FloatArray>,
+        val panelCount: Int,
+        val hasGutter: Boolean,
+    )
+
+    internal suspend fun evaluateAndApplyStage1GateItem(
+        item: Stage1GateCandidate,
+        openVocab: OpenVocabConcepts?,
+        curatedAnchors: List<NegativeAnchorDef>,
+        curatedLabels: List<CuratedLabelDef>,
+        rejectedUserVectors: List<FloatArray>,
+    ): Long? {
+        val regions = engine.recognize(Uri.fromFile(item.uprightFile).toString())
+        val ocrText = regions.joinToString(" ") { it.text }.trim()
+        val s1 = MemeGateEvaluator.evaluateStage1(
+            width = item.asset.width.takeIf { it > 0 } ?: 768,
+            height = item.asset.height.takeIf { it > 0 } ?: 768,
+            isVideo = item.asset.kind == "video",
+            durationMs = item.asset.durationMs,
+            isScreenshotHint = item.asset.isScreenshotHint,
+            imageVec = item.imageVec,
+            openVocab = openVocab,
+            curatedAnchors = curatedAnchors,
+            curatedLabels = curatedLabels,
+            rejectedUserVectors = rejectedUserVectors,
+            detectedPanelCount = item.panelCount,
+            hasPanelGutter = item.hasGutter,
+            ocrRegions = regions,
+            fullOcrText = ocrText,
+        )
+        val topHints = openVocab?.retrieveCandidates(item.imageVec, ocrText, limit = 4)
+            .orEmpty().joinToString(", ") { it.label }
+        return when (s1.verdict) {
+            MemeGateVerdict.ACCEPTED -> {
+                val memeId = promoteAcceptedGateAsset(
+                    asset = item.asset,
+                    imageVec = item.imageVec,
+                    sceneVecs = item.sceneVecs,
+                    ocrText = ocrText,
+                    regions = regions,
+                )
+                store.upsertCameraRollGate(
+                    CameraRollGateItem(
+                        sourceKey = item.asset.sourceKey, uri = item.asset.uri, name = item.asset.name,
+                        kind = item.asset.kind, modifiedAt = item.asset.modifiedAt,
+                        width = item.asset.width, height = item.asset.height, durationMs = item.asset.durationMs,
+                        verdict = MemeGateVerdict.ACCEPTED.code, memeProbability = s1.memeProbability,
+                        ocrText = ocrText, memeId = memeId,
+                    )
+                )
+                memeId
+            }
+            MemeGateVerdict.REJECTED -> {
+                store.upsertCameraRollGate(
+                    CameraRollGateItem(
+                        sourceKey = item.asset.sourceKey, uri = item.asset.uri, name = item.asset.name,
+                        kind = item.asset.kind, modifiedAt = item.asset.modifiedAt,
+                        verdict = MemeGateVerdict.REJECTED.code, memeProbability = s1.memeProbability,
+                    )
+                )
+                null
+            }
+            MemeGateVerdict.UNCERTAIN_TEXT, MemeGateVerdict.UNCERTAIN_VISUAL -> {
+                store.upsertCameraRollGate(
+                    CameraRollGateItem(
+                        sourceKey = item.asset.sourceKey, uri = item.asset.uri, name = item.asset.name,
+                        kind = item.asset.kind, modifiedAt = item.asset.modifiedAt,
+                        width = item.asset.width, height = item.asset.height, durationMs = item.asset.durationMs,
+                        verdict = s1.verdict.code, memeProbability = s1.memeProbability,
+                        d1Prompt = s1.d1Prompt, ocrText = ocrText, candidateHints = topHints,
+                        imageVector = item.imageVec, sceneVectors = item.sceneVecs,
+                    )
+                )
+                null
+            }
+        }
+    }
+
+    internal suspend fun promoteAcceptedGateAsset(
+        asset: CameraRollAsset,
+        imageVec: FloatArray,
+        sceneVecs: List<FloatArray>,
+        ocrText: String,
+        regions: List<TextRegion>,
+    ): Long = promoteGatedMeme(
+        asset = asset,
+        imageVec = imageVec,
+        sceneVecs = sceneVecs,
+        ocrText = ocrText,
+        twoDomainRaw = null,
+        ocrRegions = if (asset.kind == "image") regions else null,
+    )
+
     private suspend fun promoteGatedMeme(
         asset: CameraRollAsset,
         imageVec: FloatArray,
         sceneVecs: List<FloatArray>,
         ocrText: String,
         twoDomainRaw: String?,
+        ocrRegions: List<TextRegion>? = null,
     ): Long {
         val existing = store.memeByUri(asset.uri)
         val memeId = existing?.id ?: store.insertPending(asset.uri, asset.name, asset.kind, asset.modifiedAt)
@@ -1156,7 +1221,7 @@ internal class IndexCoordinator(
         } else asset.uri
         store.completeIndex(
             memeId,
-            LocalAnalysis(imageVec, ocrText, combinedTags, combinedTerms, sceneVecs),
+            LocalAnalysis(imageVec, ocrText, combinedTags, combinedTerms, sceneVecs, ocrRegions),
             engine.primaryModel,
             thumb,
         )
