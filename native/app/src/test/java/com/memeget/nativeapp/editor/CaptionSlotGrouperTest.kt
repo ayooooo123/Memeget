@@ -89,4 +89,19 @@ class CaptionSlotGrouperTest {
             slots.map { it.text },
         )
     }
+
+    @Test
+    fun defaultBlankCaptionRectPlacesTopAtTopAndBottomAtBottom() {
+        val top = CaptionSlotGrouper.defaultBlankCaptionRect(top = true)
+        val bottom = CaptionSlotGrouper.defaultBlankCaptionRect(top = false)
+        assertEquals(0.06f, top.x, 1e-5f)
+        assertEquals(0.04f, top.y, 1e-5f)
+        assertEquals(0.88f, top.width, 1e-5f)
+        assertEquals(0.14f, top.height, 1e-5f)
+        assertEquals(0.06f, bottom.x, 1e-5f)
+        assertEquals(0.80f, bottom.y, 1e-5f)
+        assertEquals(0.88f, bottom.width, 1e-5f)
+        assertEquals(0.15f, bottom.height, 1e-5f)
+        assertTrue("Top blank caption must sit above bottom blank caption", top.y < 0.20f && bottom.y > 0.70f)
+    }
 }

@@ -92,6 +92,29 @@ internal fun resolveInitialRemixTool(kind: MediaEditKind, initialTool: String?):
 internal fun shouldAutoDetectCaptionOnEntry(initialTool: String?): Boolean =
     initialTool == "replace-text"
 
+internal fun buildBlankCaptionLayer(
+    rect: NormalizedRect,
+    defaultText: String,
+    id: String = "text_${System.currentTimeMillis()}",
+): MemeEditLayer.Text = MemeEditLayer.Text(
+    id = id,
+    text = defaultText,
+    width = rect.width.coerceIn(
+        ProjectLimits.MIN_TEXT_WRAP_WIDTH,
+        ProjectLimits.MAX_TEXT_WRAP_WIDTH,
+    ),
+    fontSize = 0.095f,
+    style = TextStyle(preset = "impact"),
+    keyframes = listOf(
+        TransformKeyframe(
+            center = NormalizedPoint(
+                rect.x + rect.width / 2f,
+                rect.y + rect.height / 2f,
+            )
+        )
+    ),
+)
+
 internal suspend fun runCaptionReplaceAction(
     block: suspend () -> Unit,
     onFailure: (String) -> Unit,
@@ -979,24 +1002,7 @@ internal fun RemixStudio(
                             }
                         },
                         onAddBlankCaption = { rect, defaultText ->
-                            val textLayer = MemeEditLayer.Text(
-                                id = "text_${System.currentTimeMillis()}",
-                                text = defaultText,
-                                width = rect.width.coerceIn(
-                                    ProjectLimits.MIN_TEXT_WRAP_WIDTH,
-                                    ProjectLimits.MAX_TEXT_WRAP_WIDTH,
-                                ),
-                                fontSize = 0.095f,
-                                style = TextStyle(preset = "impact"),
-                                keyframes = listOf(
-                                    TransformKeyframe(
-                                        center = NormalizedPoint(
-                                            rect.x + rect.width / 2f,
-                                            rect.y + rect.height / 2f,
-                                        )
-                                    )
-                                ),
-                            )
+                            val textLayer = buildBlankCaptionLayer(rect = rect, defaultText = defaultText)
                             history = applyProjectAction(currentHistory, ProjectAction.AddLayer(textLayer))
                             selectedLayerId = textLayer.id
                             activeTool = "text"

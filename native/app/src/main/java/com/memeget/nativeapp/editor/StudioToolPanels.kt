@@ -737,6 +737,13 @@ internal object CaptionDetectEntry {
             onError(err.message ?: "Failed to recognize text")
         }
     }
+
+    fun shouldShowBlankTemplateQuickAdd(
+        manualMode: Boolean,
+        detectedSlots: List<CaptionSlotGrouper.CaptionSlot>,
+        hasDetected: Boolean,
+        hasCallback: Boolean,
+    ): Boolean = !manualMode && detectedSlots.isEmpty() && hasDetected && hasCallback
 }
 
 internal suspend fun sampleCaptionSlotStyle(
@@ -955,7 +962,14 @@ private fun CaptionSlotsSection(
             onSelect = onSelect,
         )
         Spacer(modifier = Modifier.height(10.dp))
-    } else if (hasDetected && onAddBlankCaption != null) {
+    } else if (
+        CaptionDetectEntry.shouldShowBlankTemplateQuickAdd(
+            manualMode = manualMode,
+            detectedSlots = detectedSlots,
+            hasDetected = hasDetected,
+            hasCallback = onAddBlankCaption != null,
+        ) && onAddBlankCaption != null
+    ) {
         BlankTemplateQuickAddRow(onAddBlankCaption = onAddBlankCaption)
         Spacer(modifier = Modifier.height(10.dp))
     }

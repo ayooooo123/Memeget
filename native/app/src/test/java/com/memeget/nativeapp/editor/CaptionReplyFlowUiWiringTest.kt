@@ -372,4 +372,90 @@ class CaptionReplyFlowUiWiringTest {
         )
         assertEquals("video/mp4", sharedCalls.last().third)
     }
+
+    @Test
+    fun blankTemplateQuickAddAndDetectErrorPathsAreWired() = runBlocking {
+        // Quick-add row appears only after detection completes with zero detected slots in auto mode.
+        assertTrue(
+            CaptionDetectEntry.shouldShowBlankTemplateQuickAdd(
+                manualMode = false,
+                detectedSlots = emptyList(),
+                hasDetected = true,
+                hasCallback = true,
+            )
+        )
+        assertFalse(
+            CaptionDetectEntry.shouldShowBlankTemplateQuickAdd(
+                manualMode = true,
+                detectedSlots = emptyList(),
+                hasDetected = true,
+                hasCallback = true,
+            )
+        )
+        assertFalse(
+            CaptionDetectEntry.shouldShowBlankTemplateQuickAdd(
+                manualMode = false,
+                detectedSlots = emptyList(),
+                hasDetected = false,
+                hasCallback = true,
+            )
+        )
+        val nonEmptySlot = listOf(
+            CaptionSlotGrouper.CaptionSlot("Top", "HELLO", NormalizedRect(0.1f, 0.1f, 0.8f, 0.1f), 1)
+        )
+        assertFalse(
+            CaptionDetectEntry.shouldShowBlankTemplateQuickAdd(
+                manualMode = false,
+                detectedSlots = nonEmptySlot,
+                hasDetected = true,
+                hasCallback = true,
+            )
+        )
+        assertFalse(
+            CaptionDetectEntry.shouldShowBlankTemplateQuickAdd(
+                manualMode = false,
+                detectedSlots = emptyList(),
+                hasDetected = true,
+                hasCallback = false,
+            )
+        )
+
+        val topRect = CaptionSlotGrouper.defaultBlankCaptionRect(top = true)
+        val topLayer = buildBlankCaptionLayer(rect = topRect, defaultText = "TOP CAPTION", id = "blank_top")
+        assertEquals("blank_top", topLayer.id)
+        assertEquals("TOP CAPTION", topLayer.text)
+        assertEquals("impact", topLayer.style.preset)
+        assertEquals(0.095f, topLayer.fontSize, 1e-5f)
+        assertEquals(0.50f, topLayer.keyframes.first().center.x, 1e-4f)
+        assertEquals(0.11f, topLayer.keyframes.first().center.y, 1e-4f)
+
+        val bottomRect = CaptionSlotGrouper.defaultBlankCaptionRect(top = false)
+        val bottomLayer = buildBlankCaptionLayer(rect = bottomRect, defaultText = "BOTTOM CAPTION", id = "blank_bottom")
+        assertEquals("BOTTOM CAPTION", bottomLayer.text)
+        assertEquals(0.875f, bottomLayer.keyframes.first().center.y, 1e-4f)
+
+    }
+
+    @Test
+    fun detectPassReportsNonCancellationErrorsWithoutEmittingSlots() = runBlocking {
+        // Non-cancellation OCR failure reports error via onError and does not emit slots.
+        var emittedSlots = false
+        val errors = mutableListOf<String>()
+        CaptionDetectEntry.runDetectPass(
+            sourceUri = "file:///tmp/bad.png",
+            recognize = { throw IllegalStateException("OCR model missing") },
+            onSlots = { emittedSlots = true },
+            onError = { errors += it },
+        )
+        assertFalse(emittedSlots)
+        assertEquals(listOf("OCR model missing"), errors)
+
+        CaptionDetectEntry.runDetectPass(
+            sourceUri = "file:///tmp/bad2.png",
+            recognize = { throw IllegalStateException() },
+            onSlots = { emittedSlots = true },
+            onError = { errors += it },
+        )
+        assertEquals("Failed to recognize text", errors.last())
+    }
 }
