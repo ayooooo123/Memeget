@@ -45,9 +45,13 @@ internal object OcrRegionCodec {
                 if (REQUIRED_KEYS.any { !obj.has(it) || obj.isNull(it) }) {
                     return@runCatching null
                 }
+                if (obj.has("c") && obj.isNull("c")) {
+                    return@runCatching null
+                }
+                val confidence = if (obj.has("c")) obj.getDouble("c").toFloat() else 1.0f
                 val region = TextRegion(
                     text = obj.getString("t"),
-                    confidence = obj.optDouble("c", 1.0).toFloat(),
+                    confidence = confidence,
                     x = obj.getDouble("x").toFloat(),
                     y = obj.getDouble("y").toFloat(),
                     width = obj.getDouble("w").toFloat(),

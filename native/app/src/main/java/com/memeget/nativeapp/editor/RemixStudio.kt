@@ -81,6 +81,8 @@ import kotlin.math.roundToInt
 
 internal enum class StudioExportDestination { SHARE, LIBRARY, CLIPBOARD, DOWNLOADS }
 
+internal fun shouldUseCachedOcrRegions(kind: MediaEditKind): Boolean = kind != MediaEditKind.VIDEO
+
 internal const val CAPTION_REPLACE_ERROR_MESSAGE = "Could not replace caption — try again"
 
 internal fun resolveInitialRemixTool(kind: MediaEditKind, initialTool: String?): String {
@@ -944,7 +946,7 @@ internal fun RemixStudio(
                     )
                 }
                 "replace-text" -> {
-                    val canCacheOcrRegions = activeProject.source.kind != MediaEditKind.VIDEO
+                    val canCacheOcrRegions = shouldUseCachedOcrRegions(activeProject.source.kind)
                     TextReplaceToolPanel(
                         sourceUri = activeProject.materializedSourceUri ?: activeProject.source.uri,
                         engine = engine,

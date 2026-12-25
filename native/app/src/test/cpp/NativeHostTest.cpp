@@ -1,7 +1,10 @@
 // Host-side checks of the OpenCV-free pieces of logo removal. Built and run by the nativeHostTest Gradle task.
 #include "CompletionSource.hpp"
 #include "MatchPath.hpp"
+#include "OcrFailClosedPolicy.hpp"
 #include "SampleFootprint.hpp"
+
+#include <string>
 
 #include <cmath>
 #include <cstdio>
@@ -135,6 +138,45 @@ void repeatsAreToldByColour() {
            "nothing left to compare is never a repeat");
 }
 
+void ocrFailClosedPolicyGuardsErrorsWithoutAbortingPartialSuccess() {
+    bool threwEmpty = false;
+    try {
+        memeget::requireOcrImageReadable(true);
+    } catch (const std::runtime_error& e) {
+        threwEmpty = std::string(e.what()) == "Failed to read image for OCR";
+    }
+    expect(threwEmpty, "empty OCR image throws clean message without leaking file path");
+
+    bool threwCancel = false;
+    try {
+        memeget::requireOcrNotCancelled(true);
+    } catch (const std::runtime_error&) {
+        threwCancel = true;
+    }
+    expect(threwCancel, "cancelled OCR throws so partial/empty regions are never cached");
+
+    // Single malformed box among valid boxes must not abort indexing of the whole meme.
+    bool threwPartial = false;
+    try {
+        memeget::requireOcrImageReadable(false);
+        memeget::requireOcrNotCancelled(false);
+        memeget::requireOcrBoxesSucceeded(3, 1);
+        memeget::requireOcrBoxesSucceeded(0, 0);
+    } catch (const std::runtime_error&) {
+        threwPartial = true;
+    }
+    expect(!threwPartial, "partial box skip or true zero-box meme must succeed");
+
+    // All attempted boxes failing CRNN must fail closed rather than caching empty [].
+    bool threwAllFailed = false;
+    try {
+        memeget::requireOcrBoxesSucceeded(3, 3);
+    } catch (const std::runtime_error&) {
+        threwAllFailed = true;
+    }
+    expect(threwAllFailed, "all attempted CRNN boxes failing must throw");
+}
+
 } // namespace
 
 int main() {
@@ -144,6 +186,7 @@ int main() {
     footprintSeesTheWholeRead();
     cameraPassKeepsWholeFrameMatches();
     repeatsAreToldByColour();
+    ocrFailClosedPolicyGuardsErrorsWithoutAbortingPartialSuccess();
     if (failures == 0) std::printf("native host tests passed\n");
     return failures == 0 ? 0 : 1;
 }

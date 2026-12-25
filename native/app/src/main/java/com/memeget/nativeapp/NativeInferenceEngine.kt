@@ -178,42 +178,51 @@ internal class NativeInferenceEngine(
         val craftFile = ensureModel(ModelRegistry.OCR_CRAFT)
         val crnnFile = ensureModel(ModelRegistry.OCR_CRNN)
 
-        engineMutex.withLock {
-            val handle = activeHandle()
-            NativeBridge.nativeResetCancel(handle)
+        try {
+            engineMutex.withLock {
+                val handle = activeHandle()
+                NativeBridge.nativeResetCancel(handle)
 
-            val alreadyUprightModelJpeg = uri.startsWith("file://") &&
-                (Uri.parse(uri).path?.let { p ->
-                    val f = File(p)
-                    f.isFile && f.name.startsWith("upright_")
-                } == true)
-            if (alreadyUprightModelJpeg) {
-                val directPath = Uri.parse(uri).path ?: uri.removePrefix("file://")
-                val raw = NativeBridge.nativeRecognize(
-                    handle = handle,
-                    detectorPath = craftFile.absolutePath,
-                    recognizerPath = crnnFile.absolutePath,
-                    imagePath = directPath,
-                )
-                OcrPostProcessor.toReadingOrderRegions(raw)
-            } else {
-                // External/editor URI: prepare upright copy matching editor coordinate space
-                val prepared = MemeTextDetector.prepareForTextDetection(context, uri)
-                try {
-                    val preparedFile = Uri.parse(prepared.uri).path ?: prepared.uri
+                val alreadyUprightModelJpeg = uri.startsWith("file://") &&
+                    (Uri.parse(uri).path?.let { p ->
+                        val f = File(p)
+                        f.isFile && f.name.startsWith("upright_")
+                    } == true)
+                if (alreadyUprightModelJpeg) {
+                    val directPath = Uri.parse(uri).path ?: uri.removePrefix("file://")
                     val raw = NativeBridge.nativeRecognize(
                         handle = handle,
                         detectorPath = craftFile.absolutePath,
                         recognizerPath = crnnFile.absolutePath,
-                        imagePath = preparedFile,
+                        imagePath = directPath,
                     )
                     OcrPostProcessor.toReadingOrderRegions(raw)
-                } finally {
-                    runCatching {
-                        Uri.parse(prepared.uri).path?.let { File(it).delete() }
+                } else {
+                    // External/editor URI: prepare upright copy matching editor coordinate space
+                    val prepared = MemeTextDetector.prepareForTextDetection(context, uri)
+                    try {
+                        val preparedFile = Uri.parse(prepared.uri).path ?: prepared.uri
+                        val raw = NativeBridge.nativeRecognize(
+                            handle = handle,
+                            detectorPath = craftFile.absolutePath,
+                            recognizerPath = crnnFile.absolutePath,
+                            imagePath = preparedFile,
+                        )
+                        OcrPostProcessor.toReadingOrderRegions(raw)
+                    } finally {
+                        runCatching {
+                            Uri.parse(prepared.uri).path?.let { File(it).delete() }
+                        }
                     }
                 }
             }
+        } catch (failure: RuntimeException) {
+            // cancel() makes the native OCR call fail as an ordinary exception; report that as cancellation.
+            currentCoroutineContext().ensureActive()
+            if (failure.message?.contains("cancelled", ignoreCase = true) == true) {
+                throw CancellationException(failure.message, failure)
+            }
+            throw failure
         }
     }
 

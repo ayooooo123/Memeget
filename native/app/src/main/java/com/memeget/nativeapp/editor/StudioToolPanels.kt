@@ -923,7 +923,7 @@ internal fun TextReplaceToolPanel(
     )
 }
 
-private suspend fun resolveAutoDetectEntry(
+internal suspend fun resolveAutoDetectEntry(
     initialOcrRegions: List<TextRegion>? = null,
     loadCachedOcrRegions: (suspend () -> List<TextRegion>?)? = null,
     flowStartMs: Long = 0L,
@@ -978,7 +978,7 @@ private suspend fun resolveAutoDetectEntry(
     }
 }
 
-private suspend fun runCaptionOcrAndUpdate(
+internal suspend fun runCaptionOcrAndUpdate(
     sourceUri: String = "",
     engine: InferenceEngine,
     isAutoDetect: Boolean = false,

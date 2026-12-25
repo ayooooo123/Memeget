@@ -8,6 +8,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.graphics.Bitmap
 import androidx.work.testing.WorkManagerTestInitHelper
 import com.memeget.nativeapp.data.FloatBlob
+import com.memeget.nativeapp.data.OcrRegionCodec
 import com.memeget.nativeapp.data.SqliteLibraryDbHelper
 import com.memeget.nativeapp.editor.CaptionCacheOutcome
 import com.memeget.nativeapp.editor.CaptionDetectionController
@@ -256,6 +257,18 @@ class OcrRegionsCacheAndTimingTest {
         assertEquals(
             CaptionEntryDecision.RunOcr,
             CaptionDetectionController.resolveCachedEntry(store.ocrRegions(id)),
+        )
+    }
+
+    @Test
+    fun nullTextAndNullNumberJsonRejectedUnderAndroidJsonObject() {
+        // Android's org.json.JSONObject.getString("t") returns literal "null" for JSON null
+        // unless guarded by !obj.isNull("t"). Running under Robolectric exercises real Android org.json.
+        assertNull(
+            OcrRegionCodec.deserialize("""[{"t":null,"c":0.9,"x":0.1,"y":0.1,"w":0.2,"h":0.1}]"""),
+        )
+        assertNull(
+            OcrRegionCodec.deserialize("""[{"t":"ok","c":null,"x":0.1,"y":0.1,"w":0.2,"h":0.1}]"""),
         )
     }
 

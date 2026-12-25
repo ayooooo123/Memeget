@@ -436,22 +436,10 @@ internal class IndexCoordinator(
                             currentCoroutineContext().ensureActive()
                             mutableProgress.value = WorkProgress("reading text", completed, completed + prepared.size, item.meme.name, true, memeId = item.meme.id)
                             try {
-                                var persistedRegions: List<TextRegion>? = null
-                                val ocr = if (item.imported) item.meme.ocr else {
-                                    val singleImageFrame = item.meme.kind == "image" && item.frames.size == 1
-                                    val texts = ArrayList<String>(item.frames.size)
-                                    for (uri in item.frames) {
-                                        val recognized = engine.recognize(uri)
-                                        if (singleImageFrame) {
-                                            persistedRegions = recognized
-                                        }
-                                        val text = recognized.joinToString(" ") { it.text }.trim()
-                                        if (text.isNotEmpty() && texts.none { it.contains(text, ignoreCase = true) }) {
-                                            texts.removeAll { text.contains(it, ignoreCase = true) }
-                                            texts += text
-                                        }
-                                    }
-                                    texts.joinToString("\n")
+                                val (ocr, persistedRegions) = if (item.imported) {
+                                    item.meme.ocr to null
+                                } else {
+                                    recognizeFramesForIndex(item.meme.kind, item.frames)
                                 }
                                 val (localTags, terms) = knowledge.classify(item.image, ocr, item.meme.id)
                                 val hints = cloud.candidateHints(item.image, contentHash = item.hash)
@@ -1006,14 +994,12 @@ internal class IndexCoordinator(
                             .orEmpty().joinToString(", ") { it.label }
                         when (s1.verdict) {
                             MemeGateVerdict.ACCEPTED -> {
-                                val persistedRegions = if (item.asset.kind == "image") regions else null
-                                val memeId = promoteGatedMeme(
+                                val memeId = promoteAcceptedGateAsset(
                                     asset = item.asset,
                                     imageVec = item.imageVec,
                                     sceneVecs = item.sceneVecs,
                                     ocrText = ocrText,
-                                    twoDomainRaw = null,
-                                    ocrRegions = persistedRegions,
+                                    regions = regions,
                                 )
                                 store.upsertCameraRollGate(
                                     CameraRollGateItem(
@@ -1158,6 +1144,42 @@ internal class IndexCoordinator(
         if ("vision" !in gaps && store.setting("vision.enabled") != "0" && store.pendingCameraRollGate(MemeGateVerdict.UNCERTAIN_VISUAL.code, limit = 1).isNotEmpty()) return true
         return false
     }
+
+    internal suspend fun recognizeFramesForIndex(
+        kind: String,
+        frames: List<String>,
+    ): Pair<String, List<TextRegion>?> {
+        val singleImageFrame = kind == "image" && frames.size == 1
+        var persistedRegions: List<TextRegion>? = null
+        val texts = ArrayList<String>(frames.size)
+        for (uri in frames) {
+            val recognized = engine.recognize(uri)
+            if (singleImageFrame) {
+                persistedRegions = recognized
+            }
+            val text = recognized.joinToString(" ") { it.text }.trim()
+            if (text.isNotEmpty() && texts.none { it.contains(text, ignoreCase = true) }) {
+                texts.removeAll { text.contains(it, ignoreCase = true) }
+                texts += text
+            }
+        }
+        return texts.joinToString("\n") to persistedRegions
+    }
+
+    internal suspend fun promoteAcceptedGateAsset(
+        asset: CameraRollAsset,
+        imageVec: FloatArray,
+        sceneVecs: List<FloatArray>,
+        ocrText: String,
+        regions: List<TextRegion>,
+    ): Long = promoteGatedMeme(
+        asset = asset,
+        imageVec = imageVec,
+        sceneVecs = sceneVecs,
+        ocrText = ocrText,
+        twoDomainRaw = null,
+        ocrRegions = if (asset.kind == "image") regions else null,
+    )
 
     private suspend fun promoteGatedMeme(
         asset: CameraRollAsset,
