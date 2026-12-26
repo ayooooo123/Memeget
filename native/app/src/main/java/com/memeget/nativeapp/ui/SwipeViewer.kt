@@ -37,6 +37,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -429,6 +430,11 @@ private fun GlassCircle(onClick: () -> Unit, enabled: Boolean = true, content: @
     IconButton(
         onClick = onClick,
         enabled = enabled,
+        // The viewer has no Surface above it, so the default icon color would be black on dark glass.
+        colors = IconButtonDefaults.iconButtonColors(
+            contentColor = Color.White,
+            disabledContentColor = Color.White.copy(alpha = 0.38f),
+        ),
         modifier = Modifier
             .size(48.dp)
             .background(GlassFill, CircleShape)
