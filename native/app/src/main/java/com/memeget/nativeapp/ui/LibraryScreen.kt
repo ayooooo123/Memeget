@@ -12,7 +12,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,8 +26,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
@@ -53,6 +55,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,6 +63,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -80,9 +87,26 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 
 private const val PAGE_SIZE = 90
+private const val USED_LIMIT = 256
 private const val UI_PREFS = "memeget_ui"
 private const val BANNER_DISMISSED = "libraryBannerDismissed"
 private const val BROWSE_MODE = "browseMode"
+
+// Only the filter belongs in saved state. Covers are loaded with the shelf, never put in the activity bundle.
+private val OpenFolderSaver = listSaver<MemeFolder?, Any>(
+    save = { folder ->
+        if (folder == null) emptyList() else listOf(
+            folder.label, folder.key, folder.count, folder.taught, folder.kind.name, folder.query, folder.ids.toLongArray(),
+        )
+    },
+    restore = {
+        MemeFolder(
+            label = it[0] as String, key = it[1] as String, count = it[2] as Int, covers = emptyList(),
+            taught = it[3] as Boolean, kind = FolderKind.valueOf(it[4] as String), query = it[5] as String,
+            ids = (it[6] as LongArray).toList(),
+        )
+    },
+)
 
 @Composable
 internal fun LibraryScreen(
@@ -122,10 +146,10 @@ internal fun LibraryScreen(
     val modelProgress by engine.progress.collectAsState()
     val indexProgress by coordinator.progress.collectAsState()
 
-    var query by remember { mutableStateOf("") }
-    var kindFilter by remember { mutableStateOf<String?>(null) } // null = all, "image", "video"
-    var selectedTag by remember { mutableStateOf<String?>(null) }
-    var usedOnly by remember { mutableStateOf(false) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var kindFilter by rememberSaveable { mutableStateOf<String?>(null) } // null = all, "image", "video"
+    var selectedTag by rememberSaveable { mutableStateOf<String?>(null) }
+    var usedOnly by rememberSaveable { mutableStateOf(false) }
     var memes by remember { mutableStateOf<List<Meme>>(emptyList()) }
     var hasMore by remember { mutableStateOf(true) }
     var isLoadingMore by remember { mutableStateOf(false) }
@@ -134,6 +158,10 @@ internal fun LibraryScreen(
     // work, and only while this tab is in front.
     var userSearching by remember { mutableStateOf(false) }
     var searchError by remember { mutableStateOf<String?>(null) }
+    var loadError by remember { mutableStateOf<String?>(null) }
+    var retry by remember { mutableStateOf(0) }
+    var countsLoaded by remember { mutableStateOf(false) }
+    var countError by remember { mutableStateOf(false) }
 
     var totalCount by remember { mutableStateOf(0) }
     // Rows still waiting for analysis count here, so a freshly imported library keeps its Index button.
@@ -147,7 +175,7 @@ internal fun LibraryScreen(
 
     var isScanning by remember { mutableStateOf(false) }
     var relaxedFromKind by remember { mutableStateOf<String?>(null) }
-    var loadingFirstPage by remember { mutableStateOf(false) }
+    var loadingFirstPage by remember { mutableStateOf(true) }
     val onStartIndex: () -> Unit = {
         if (!isScanning) {
             isScanning = true
@@ -193,11 +221,27 @@ internal fun LibraryScreen(
     // Reaction folders run a search each, so they load once and are kept while the other kinds reload.
     var reactionFolders by remember { mutableStateOf<List<MemeFolder>?>(null) }
     // The folder the canvas was opened on; its filter holds until Back or another filter replaces it.
-    var openFolder by remember { mutableStateOf<MemeFolder?>(null) }
-    // A quote or format folder shows exactly these memes, in this order.
-    var folderIds by remember { mutableStateOf<List<Long>?>(null) }
-    // The search the memes on screen answer; changes only when they're published, unlike the query as typed.
-    var publishedKey by remember { mutableStateOf<Any?>(null) }
+    var openFolder by rememberSaveable(stateSaver = OpenFolderSaver) { mutableStateOf<MemeFolder?>(null) }
+    val folderIds = openFolder?.takeUnless { it.kind == FolderKind.Tag }?.ids
+    val hasFilters = kindFilter != null || selectedTag != null || usedOnly || openFolder != null
+    val requestKey = remember(query, kindFilter, selectedTag, usedOnly, folderIds) {
+        val scopeKey = when {
+            usedOnly -> "__USED__"
+            folderIds != null -> "__IDS__:${folderIds.hashCode()}"
+            else -> selectedTag
+        }
+        Triple(query.trim(), kindFilter, scopeKey)
+    }
+    // Switch positions with the published rows, not on a keystroke while the old tiles are still visible.
+    val libraryGrid = rememberLazyGridState()
+    val browseGrid = if (hasFilters) {
+        rememberSaveable(requestKey.second, requestKey.third, saver = LazyGridState.Saver) { LazyGridState() }
+    } else libraryGrid
+    val targetGrid = if (requestKey.first.isNotEmpty()) {
+        rememberSaveable(requestKey, saver = LazyGridState.Saver) { LazyGridState() }
+    } else browseGrid
+    var displayedGrid by remember { mutableStateOf(libraryGrid) }
+    var publishedKey by remember { mutableStateOf<Triple<String, String?, String?>?>(null) }
     // Folders reload with the library while they're on screen; the canvas only needs them once, as morph targets.
     LaunchedEffect(revision, browseMode, active) {
         if (!active || browseMode == BrowseMode.Grid) return@LaunchedEffect
@@ -220,44 +264,51 @@ internal fun LibraryScreen(
         }
         show(FolderKind.Format) { loadFormatFolders(store) }
     }
-    // Typing a search on the folders shows its results on the canvas.
-    LaunchedEffect(query) {
-        if (query.isNotBlank() && browseMode == BrowseMode.Folders) selectBrowseMode(BrowseMode.Canvas)
+    fun showResults() {
+        if (browseMode == BrowseMode.Folders) selectBrowseMode(BrowseMode.Canvas)
     }
-    // Another filter replacing the open folder's closes it.
-    LaunchedEffect(selectedTag, query, folderIds, usedOnly) {
-        // A search, tag or the Used chip replaces a folder's fixed list.
-        if (folderIds != null && (query.isNotBlank() || selectedTag != null || usedOnly)) folderIds = null
-        val folder = openFolder ?: return@LaunchedEffect
-        val stillOpen = when (folder.kind) {
-            FolderKind.Tag -> selectedTag?.let(TagMerge::normalizeTagLabel) == folder.key
-            FolderKind.Quote, FolderKind.Reaction, FolderKind.Format -> folderIds == folder.ids
+    fun clearScope() {
+        openFolder = null
+        selectedTag = null
+        usedOnly = false
+    }
+    fun clearFilters() {
+        focusManager.clearFocus()
+        clearScope()
+        kindFilter = null
+    }
+    fun clearSearch() {
+        focusManager.clearFocus()
+        query = ""
+    }
+    fun editSearch(text: String) {
+        query = text
+        if (text.isNotBlank()) {
+            // Text can narrow a tag, but replaces Used or a fixed set of folder ids.
+            if (usedOnly || folderIds != null) clearScope()
+            showResults()
         }
-        if (!stillOpen) openFolder = null
+    }
+    fun toggleTag(label: String) {
+        val remove = selectedTag == label
+        clearScope()
+        if (!remove) selectedTag = label
+        showResults()
     }
     fun openFolderFilter(folder: MemeFolder) {
-        usedOnly = false
-        selectedTag = null
+        clearScope()
         query = ""
-        folderIds = null
-        when (folder.kind) {
-            FolderKind.Tag -> selectedTag = folder.label
-            FolderKind.Quote, FolderKind.Reaction, FolderKind.Format -> folderIds = folder.ids
-        }
+        if (folder.kind == FolderKind.Tag) selectedTag = folder.label
         openFolder = folder
     }
     fun leaveFolder() {
-        val folder = openFolder ?: return
-        openFolder = null
-        when (folder.kind) {
-            FolderKind.Tag -> selectedTag = null
-            FolderKind.Quote, FolderKind.Reaction, FolderKind.Format -> folderIds = null
-        }
+        if (openFolder != null) clearScope()
     }
     // From the canvas, the folder's filter holds until its tiles have flown home (see the browser's onSettled):
     // reloading the whole library mid-flight stalls the morph.
     fun backToFolders() {
-        if (browseMode == BrowseMode.Grid) leaveFolder()
+        // An empty canvas is the grid's empty state too: there is no morph to call onSettled.
+        if (browseMode == BrowseMode.Grid || memes.isEmpty()) leaveFolder()
         selectBrowseMode(BrowseMode.Folders)
     }
     // A tag folder being checked: its label and the memes to ask about, in order. The label and ids are saved, so
@@ -301,7 +352,13 @@ internal fun LibraryScreen(
             }
         }
     }
-    BackHandler(enabled = active && browseMode == BrowseMode.Canvas && openFolder != null) { backToFolders() }
+    BackHandler(enabled = active && browseMode != BrowseMode.Folders && (query.isNotEmpty() || hasFilters)) {
+        when {
+            query.isNotEmpty() -> clearSearch()
+            openFolder != null -> backToFolders()
+            else -> clearFilters()
+        }
+    }
     BackHandler(enabled = active && browseMode == BrowseMode.Folders) { selectBrowseMode(BrowseMode.Canvas) }
 
     // Multi-select state
@@ -310,7 +367,7 @@ internal fun LibraryScreen(
     var showBatchTagDialog by remember { mutableStateOf(false) }
     var showBatchDeleteDialog by remember { mutableStateOf(false) }
     // A selection is of what's on screen: a new search or filter starts over, so Delete never reaches hidden memes.
-    LaunchedEffect(query, kindFilter, selectedTag) {
+    LaunchedEffect(requestKey, publishedKey) {
         selectionMode = false
         selectedIds = emptySet()
     }
@@ -351,34 +408,38 @@ internal fun LibraryScreen(
     }
 
     // Refresh counts and labels on revision or mount without deserializing 1,433 float blobs or 256 full rows.
-    LaunchedEffect(revision, active) {
+    LaunchedEffect(revision, active, retry) {
         if (!active) return@LaunchedEffect
-        withContext(Dispatchers.IO) {
-            val count = store.count()
-            val all = store.countAll()
-            val folders = store.folders()
-            val taught = store.taughtLabelNames()
-            val tags = store.tagLabels()
-            val used = store.copiedCount()
-            withContext(Dispatchers.Main) {
-                totalCount = count
-                libraryCount = all
-                folderCount = folders.size
-                taughtLabels = taught
-                libraryTags = tags
-                usedCount = used
-                if (used == 0 && usedOnly) usedOnly = false
+        countError = false
+        try {
+            withContext(Dispatchers.IO) {
+                val count = store.count()
+                val all = store.countAll()
+                val folders = store.folders()
+                val taught = store.taughtLabelNames()
+                val tags = store.tagLabels()
+                val used = store.copiedCount()
+                withContext(Dispatchers.Main) {
+                    totalCount = count
+                    libraryCount = all
+                    folderCount = folders.size
+                    taughtLabels = taught
+                    libraryTags = tags
+                    usedCount = used
+                    countsLoaded = true
+                }
             }
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            countError = true
         }
     }
 
     // Handle tag search request from viewer or settings
     LaunchedEffect(tagSearchRequest) {
         if (!tagSearchRequest.isNullOrBlank()) {
-            query = tagSearchRequest
-            kindFilter = null
-            selectedTag = null
-            usedOnly = false
+            clearFilters()
+            editSearch(tagSearchRequest)
             onTagSearchApplied()
         }
     }
@@ -392,7 +453,6 @@ internal fun LibraryScreen(
 
     var queryVector by remember { mutableStateOf<FloatArray?>(null) }
     var vectorText by remember { mutableStateOf("") }
-    var resultKey by remember { mutableStateOf<Triple<String, String?, String?>?>(null) }
     var resultGeneration by remember { mutableStateOf(0L) }
     var pageJob by remember { mutableStateOf<Job?>(null) }
     var searchCursor by remember { mutableStateOf<SearchCursor?>(null) }
@@ -401,30 +461,26 @@ internal fun LibraryScreen(
 
     // A library revision must not collapse the pages the user has already loaded.
     // Reuse unchanged row objects so a metadata write does not invalidate every cell.
-    LaunchedEffect(query, kindFilter, selectedTag, usedOnly, folderIds, revision, active) {
+    LaunchedEffect(requestKey, revision, active, retry) {
         if (!active) return@LaunchedEffect
         resultGeneration++
         val generation = resultGeneration
         loadInFlight = true
         pageJob?.cancel()
         isLoadingMore = false
-        val effectiveTag = when {
-            usedOnly -> "__USED__"
-            folderIds != null -> "__IDS__:${folderIds.hashCode()}"
-            else -> selectedTag
-        }
-        val key = Triple(query.trim(), kindFilter, effectiveTag)
-        userSearching = resultKey != key && key.first.isNotEmpty()
-        // Same query, re-run by a library write (a tag edit, or the library-wide re-tag one starts).
-        val isRefresh = resultKey == key
+        val key = requestKey
+        val isRefresh = publishedKey == key
+        userSearching = !isRefresh && key.first.isNotEmpty()
         val previous = if (isRefresh) memes else emptyList()
-        val wanted = maxOf(PAGE_SIZE, previous.size)
+        // A restored deep position would otherwise be clamped to the end of the first page.
+        val restoreIndex = if (isRefresh) 0 else targetGrid.firstVisibleItemIndex
+        val restoreOffset = targetGrid.firstVisibleItemScrollOffset
+        val wanted = maxOf(restoreIndex + PAGE_SIZE, previous.size)
         val previousById = previous.associateBy { it.id }
         // A library write re-runs this search; a search already widened past its media filter stays widened, so
         // the results don't flash empty on every write while indexing runs.
-        if (resultKey != key) relaxedFromKind = null
+        if (!isRefresh) relaxedFromKind = null
         val searchKind = if (relaxedFromKind != null) null else key.second
-        resultKey = key
         // Never blank `memes = emptyList()` on keystroke changes: keep existing tiles mounted with zero flicker
         // while the resident lexical pass (tens of ms on a Pixel 5a) updates.
         if (memes.isEmpty()) {
@@ -436,7 +492,13 @@ internal fun LibraryScreen(
         }
         isSearching = key.first.isNotEmpty()
         searchError = null
+        loadError = null
         fun publish(rows: List<Meme>, more: Boolean) {
+            // A short provisional text pass can clamp a restored search before the full results arrive.
+            if (restoreIndex > 0 && publishedKey == key && memes.size <= restoreIndex && rows.size > restoreIndex) {
+                targetGrid.requestScrollToItem(restoreIndex, restoreOffset)
+            }
+            displayedGrid = targetGrid
             publishedKey = key
             val fresh = rows.filterNot { it.id in deletedIds }
             // A re-tag rewrites tags across the whole library for minutes, re-running this search every settle with
@@ -473,10 +535,10 @@ internal fun LibraryScreen(
             if (key.first.isEmpty()) {
                 val (rows, more) = withContext(Dispatchers.IO) {
                     if (usedOnly) {
-                        val usedRows = store.recentlyCopied(limit = minOf(256, wanted + 1), kind = key.second)
-                        if (usedRows.size > wanted) usedRows.subList(0, wanted).toList() to true else usedRows to false
+                        // Recently copied is a bounded list, not a cursor into the ordinary library.
+                        store.recentlyCopied(limit = USED_LIMIT, kind = key.second) to false
                     } else if (folderIds != null) {
-                        folderIds.orEmpty().mapNotNull { store.meme(it) }.filter { key.second == null || it.kind == key.second } to false
+                        folderIds.mapNotNull { store.meme(it) }.filter { key.second == null || it.kind == key.second } to false
                     } else {
                         val loaded = ArrayList<Meme>(wanted + 1)
                         var cursor: PageCursor? = null
@@ -532,7 +594,12 @@ internal fun LibraryScreen(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            searchError = failure.message ?: "Library retrieval failed"
+            if (publishedKey != key) {
+                memes = emptyList()
+                hasMore = false
+                publishedKey = null
+            }
+            loadError = if (memes.isEmpty()) "Couldn’t load memes" else "Couldn’t refresh results"
         } finally {
             if (generation == resultGeneration) {
                 isSearching = false
@@ -543,10 +610,11 @@ internal fun LibraryScreen(
         }
     }
 
+    val canPage = active && publishedKey == requestKey && hasMore && loadError == null
     val onLoadMore = {
-        if (!isLoadingMore && !isSearching && hasMore && memes.isNotEmpty()) {
+        if (canPage && !isLoadingMore && !loadInFlight && memes.isNotEmpty()) {
             val generation = resultGeneration
-            val key = Triple(query.trim(), kindFilter, selectedTag)
+            val key = requestKey
             val isRelaxed = relaxedFromKind != null
             val effectiveKind = if (isRelaxed) null else key.second
             val cursor = memes.last().let { PageCursor(it.modifiedAt, it.id) }
@@ -563,7 +631,7 @@ internal fun LibraryScreen(
                         }
                     }
                     val rows = page.first
-                    if (generation == resultGeneration && key == Triple(query.trim(), kindFilter, selectedTag)) {
+                    if (generation == resultGeneration && key == publishedKey) {
                         searchCursor = page.second
                         val existing = memes.mapTo(HashSet()) { it.id }
                         memes = memes + rows.filter { it.id !in existing && it.id !in deletedIds }
@@ -572,7 +640,7 @@ internal fun LibraryScreen(
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
-                    if (generation == resultGeneration) searchError = failure.message ?: "Next page could not be loaded"
+                    if (generation == resultGeneration) loadError = "Couldn’t load the next page"
                 } finally {
                     if (generation == resultGeneration) isLoadingMore = false
                 }
@@ -669,10 +737,7 @@ internal fun LibraryScreen(
         ) {
             OutlinedTextField(
                 value = query,
-                onValueChange = {
-                    query = it
-                    if (it.isNotBlank() && usedOnly) usedOnly = false
-                },
+                onValueChange = ::editSearch,
                 placeholder = {
                     Text(
                         text = if (totalCount > 0) "Search vibe, slang, quote, or paste post…" else "Search memes…",
@@ -681,12 +746,15 @@ internal fun LibraryScreen(
                     )
                 },
                 leadingIcon = {
-                    Text("⌕", color = MemegetColors.TextSecondary, fontSize = 18.sp)
+                    Text("⌕", color = MemegetColors.TextSecondary, fontSize = 18.sp, modifier = Modifier.clearAndSetSemantics {})
                 },
                 trailingIcon = {
                     if (query.isNotEmpty()) {
-                        IconButton(onClick = { query = "" }) {
-                            Text("✕", color = MemegetColors.TextSecondary, fontSize = 14.sp)
+                        IconButton(onClick = ::clearSearch, modifier = Modifier.size(48.dp)) {
+                            Text(
+                                "✕", color = MemegetColors.TextSecondary, fontSize = 14.sp,
+                                modifier = Modifier.clearAndSetSemantics { contentDescription = "Clear search" },
+                            )
                         }
                     } else if (isSearching) {
                         CircularProgressIndicator(
@@ -695,7 +763,7 @@ internal fun LibraryScreen(
                             strokeWidth = 2.dp,
                         )
                     } else {
-                        IconButton(onClick = {
+                        IconButton(modifier = Modifier.size(48.dp), onClick = {
                             val clip = (context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
                                 ?.primaryClip
                                 ?.takeIf { it.itemCount > 0 }
@@ -705,14 +773,15 @@ internal fun LibraryScreen(
                                 ?.trim()
                                 .orEmpty()
                             if (clip.isNotBlank()) {
-                                usedOnly = false
-                                selectedTag = null
-                                query = clip.take(400)
+                                editSearch(clip.take(400))
                             } else {
                                 Toast.makeText(context, "Copy a post or reply text first to match memes", Toast.LENGTH_SHORT).show()
                             }
                         }) {
-                            Text("📋", fontSize = 14.sp)
+                            Text(
+                                "📋", fontSize = 14.sp,
+                                modifier = Modifier.clearAndSetSemantics { contentDescription = "Paste search text" },
+                            )
                         }
                     }
                 },
@@ -725,8 +794,44 @@ internal fun LibraryScreen(
                     cursorColor = MemegetColors.Volt,
                 ),
                 shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Search memes" },
             )
+        }
+
+        // Keep removals in reach even if the matching chip is off screen or no longer in the suggestions.
+        if (hasFilters) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                kindFilter?.let { kind ->
+                    val label = if (kind == "video") "Videos" else "Images"
+                    val widened = relaxedFromKind == kind && publishedKey == requestKey
+                    ActiveFilter(
+                        label = if (widened) "$label → All" else label,
+                        description = if (widened) "No $label matched. Showing both types. Remove $label filter" else "Remove $label filter",
+                        onRemove = { kindFilter = null },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                val scopeLabel = when {
+                    usedOnly && usedCount > USED_LIMIT && memes.size == USED_LIMIT -> "Latest $USED_LIMIT used"
+                    usedOnly -> "Used"
+                    else -> openFolder?.label ?: selectedTag
+                }
+                if (scopeLabel != null) {
+                    ActiveFilter(
+                        label = scopeLabel,
+                        description = "Remove $scopeLabel filter",
+                        onRemove = ::clearScope,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                TextButton(onClick = ::clearFilters, modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)) {
+                    Text("Clear filters", style = MaterialTheme.typography.labelMedium, color = MemegetColors.Volt)
+                }
+            }
         }
 
         // Quick Filter Chips (Media kinds & Tags). A library carries hundreds of taught labels and thousands of tags:
@@ -748,11 +853,11 @@ internal fun LibraryScreen(
                         label = if (usedCount > 0) "⚡ Used ($usedCount)" else "⚡ Used",
                         active = usedOnly,
                         onClick = {
-                            usedOnly = !usedOnly
-                            if (usedOnly) {
-                                selectedTag = null
-                                query = ""
-                            }
+                            val enable = !usedOnly
+                            clearScope()
+                            usedOnly = enable
+                            if (enable) clearSearch()
+                            showResults()
                         },
                     )
                 }
@@ -765,6 +870,7 @@ internal fun LibraryScreen(
                     active = kindFilter == "image",
                     onClick = {
                         kindFilter = if (kindFilter == "image") null else "image"
+                        showResults()
                     },
                 )
             }
@@ -774,6 +880,7 @@ internal fun LibraryScreen(
                     active = kindFilter == "video",
                     onClick = {
                         kindFilter = if (kindFilter == "video") null else "video"
+                        showResults()
                     },
                 )
             }
@@ -792,16 +899,8 @@ internal fun LibraryScreen(
             items(taughtLabels, key = { "taught:$it" }) { label ->
                 FilterChip(
                     label = "★ $label",
-                    active = selectedTag == label || query.trim() == label,
-                    onClick = {
-                        if (selectedTag == label) {
-                            selectedTag = null
-                        } else {
-                            usedOnly = false
-                            selectedTag = label
-                            query = ""
-                        }
-                    },
+                    active = selectedTag == label,
+                    onClick = { toggleTag(label) },
                 )
             }
 
@@ -809,16 +908,8 @@ internal fun LibraryScreen(
             items(libraryTagChips, key = { "tag:$it" }) { label ->
                 FilterChip(
                     label = label,
-                    active = selectedTag == label || query.trim() == label,
-                    onClick = {
-                        if (selectedTag == label) {
-                            selectedTag = null
-                        } else {
-                            usedOnly = false
-                            selectedTag = label
-                            query = ""
-                        }
-                    },
+                    active = selectedTag == label,
+                    onClick = { toggleTag(label) },
                 )
             }
         }
@@ -968,12 +1059,37 @@ internal fun LibraryScreen(
             }
         }
 
+        val error = when {
+            loadError != null -> loadError
+            searchError != null -> if (memes.isEmpty()) "No text matches. Semantic search unavailable." else "Text matches only. Semantic search unavailable."
+            countError -> "Couldn’t load library counts and tags"
+            else -> null
+        }
+        if (error != null && memes.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = error,
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MemegetColors.Warning,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                TextButton(onClick = { retry++ }, modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)) {
+                    Text("Retry", color = MemegetColors.Volt)
+                }
+            }
+        }
+
         val quickCopy: (Meme) -> Unit = { meme ->
             if (copyingMemeId == null) {
                 copyingMemeId = meme.id
                 // The search this copy answers, taken now: the copy can take a while (a WebM is converted), and a
                 // search typed meanwhile must not be taught this meme.
-                val copiedFrom = query.trim()
+                val copiedFrom = publishedKey?.first.orEmpty()
                 scope.launch {
                     try {
                         files.copyToClipboard(meme.uri, meme.name)
@@ -1013,11 +1129,12 @@ internal fun LibraryScreen(
 
         // What the viewer was opened for: the search, or the line of an open quote folder. The viewer starts a video
         // where it's said, and a copy made there is remembered against it.
-        val viewerText = openFolder?.takeIf { it.kind == FolderKind.Quote }?.query ?: query.trim()
+        val viewerText = openFolder?.takeIf { it.kind == FolderKind.Quote }?.query ?: publishedKey?.first.orEmpty()
 
         // Meme Grid
         if (useGrid) MemeGrid(
             memes = memes,
+            gridState = displayedGrid,
             selectionMode = selectionMode,
             selectedIds = selectedIds,
             activeMemeId = indexProgress.memeId.takeIf { indexProgress.running },
@@ -1051,35 +1168,36 @@ internal fun LibraryScreen(
                 }
             },
             onLoadMore = onLoadMore,
-            hasMore = hasMore,
+            hasMore = canPage && !loadInFlight,
             isLoadingMore = isLoadingMore,
             modifier = Modifier.weight(1f),
-            headerContent = {
-                if (query.trim().isNotEmpty()) {
-                    if (memes.isNotEmpty()) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 6.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            val q = query.trim()
-                            val countStr = if (hasMore) "${memes.size}+ matches" else "${memes.size} match${if (memes.size == 1) "" else "es"}"
+            headerContent = header@{
+                // Don't label the previous tiles with the next search's text or count.
+                if (publishedKey != requestKey || memes.isEmpty()) return@header
+                if (requestKey.first.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        val countStr = if (hasMore) "${memes.size}+ matches" else "${memes.size} match${if (memes.size == 1) "" else "es"}"
+                        Text(
+                            text = "$countStr for “${requestKey.first}”",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MemegetColors.TextSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (relaxedFromKind != null) {
+                            val kindLabel = if (relaxedFromKind == "video") "videos" else "images"
                             Text(
-                                text = "$countStr for “$q”",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MemegetColors.TextSecondary,
+                                text = "No $kindLabel matched — showing both media types",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Medium,
+                                color = MemegetColors.VoltMuted,
                             )
-                            if (relaxedFromKind != null) {
-                                val kindLabel = if (relaxedFromKind == "video") "videos" else "images"
-                                Text(
-                                    text = "No $kindLabel matched “$q” — showing all memes",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Medium,
-                                    color = MemegetColors.VoltMuted,
-                                )
-                            }
                         }
                     }
                 } else if (libraryCount > 0 && !indexProgress.running) {
@@ -1129,7 +1247,7 @@ internal fun LibraryScreen(
                 }
             },
             emptyContent = {
-                if (libraryCount == 0 && !indexProgress.running) {
+                if (error == null && countsLoaded && libraryCount == 0 && !indexProgress.running && !hasFilters && query.isBlank()) {
                     // Onboarding 1-2-3 guide
                     OnboardingCard(
                         onScanCameraRoll = {
@@ -1142,61 +1260,54 @@ internal fun LibraryScreen(
                         folderCount = folderCount,
                         isScanning = isScanning,
                     )
-                } else if (memes.isEmpty() && query.isNotEmpty() && isSearching) {
-                    // Until the first results arrive; "No memes matched" would be a false answer.
+                } else {
+                    val filtered = hasFilters || query.isNotBlank()
+                    val loading = error == null && (loadingFirstPage || isSearching || !countsLoaded ||
+                        (indexProgress.running && libraryCount == 0 && !filtered))
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
-                        modifier = Modifier.padding(24.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(16.dp),
                     ) {
-                        CircularProgressIndicator(color = MemegetColors.Volt, modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
-                        Spacer(modifier = Modifier.height(8.dp))
+                        if (loading) {
+                            CircularProgressIndicator(color = MemegetColors.Volt, modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                        }
                         Text(
-                            text = "Searching for “$query”…",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MemegetColors.TextSecondary,
-                        )
-                    }
-                } else if (memes.isEmpty() && query.isNotEmpty()) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
-                        modifier = Modifier.padding(24.dp),
-                    ) {
-                        Text("¯\\_(ツ)_/¯", fontSize = 28.sp)
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(
-                            text = "No memes matched “$query”",
+                            text = when {
+                                error != null -> error
+                                loading -> if (query.isNotBlank()) "Searching…" else "Loading memes…"
+                                query.isNotBlank() -> "No memes matched “${query.trim()}”"
+                                usedOnly -> "No copied memes match these filters"
+                                hasFilters -> "No memes match these filters"
+                                else -> "No memes to show"
+                            },
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = MemegetColors.TextPrimary,
-                        )
-                        Text(
-                            text = "Try another word, vibe, character, or clear the filter.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MemegetColors.TextSecondary,
                             textAlign = TextAlign.Center,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
                         )
-                    }
-                } else if (memes.isEmpty() && query.isEmpty() && kindFilter != null && !loadingFirstPage) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
-                        modifier = Modifier.padding(24.dp),
-                    ) {
-                        Text(
-                            text = if (kindFilter == "video") "▶ No videos here" else "▦ No images here",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MemegetColors.TextPrimary,
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = "Tap the chip again to show everything.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MemegetColors.TextSecondary,
-                            textAlign = TextAlign.Center,
-                        )
+                        if (error != null) {
+                            TextButton(onClick = { retry++ }, modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)) {
+                                Text("Retry", color = MemegetColors.Volt)
+                            }
+                        }
+                        if (!loading && filtered) {
+                            Button(
+                                onClick = {
+                                    clearFilters()
+                                    query = ""
+                                },
+                                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MemegetColors.Volt,
+                                    contentColor = MemegetColors.Background,
+                                ),
+                            ) {
+                                Text("Show all memes", fontWeight = FontWeight.Bold)
+                            }
+                        }
                     }
                 }
             },
@@ -1209,9 +1320,9 @@ internal fun LibraryScreen(
             canvasState = canvasState,
             globeState = globeState,
             // The published results answer a search (not just a filter): they come best first.
-            rankedResults = ((publishedKey as? Triple<*, *, *>)?.first as? String)?.isNotEmpty() == true,
+            rankedResults = publishedKey?.first?.isNotEmpty() == true,
             loadVectors = { store.imageVectors() },
-            hasMore = hasMore,
+            hasMore = hasMore && loadError == null,
             isLoadingMore = isLoadingMore,
             onLoadMore = onLoadMore,
             onOpen = { meme ->
@@ -1368,6 +1479,25 @@ private fun ModelStatusBadge(progress: ModelProgress) {
 }
 
 @Composable
+private fun ActiveFilter(label: String, description: String, onRemove: () -> Unit, modifier: Modifier) {
+    TextButton(
+        onClick = onRemove,
+        modifier = modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+        contentPadding = PaddingValues(horizontal = 4.dp),
+    ) {
+        Text(
+            text = label,
+            modifier = Modifier.weight(1f, fill = false).clearAndSetSemantics { contentDescription = description },
+            style = MaterialTheme.typography.labelMedium,
+            color = MemegetColors.Volt,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(" ✕", color = MemegetColors.Volt, modifier = Modifier.clearAndSetSemantics {})
+    }
+}
+
+@Composable
 private fun FilterChip(
     label: String,
     active: Boolean,
@@ -1382,11 +1512,14 @@ private fun FilterChip(
                 color = if (active) MemegetColors.Volt else MemegetColors.Border,
                 shape = RoundedCornerShape(8.dp),
             )
-            .clickable { onClick() }
+            .selectable(selected = active, role = Role.Button, onClick = onClick)
+            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
             .padding(horizontal = 10.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
     ) {
         Text(
-            text = label,
+            text = if (active) "✓ $label" else label,
+            modifier = Modifier.clearAndSetSemantics { contentDescription = label },
             style = MaterialTheme.typography.labelSmall,
             fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
             color = if (active) MemegetColors.Volt else MemegetColors.TextSecondary,
@@ -1406,7 +1539,6 @@ private fun OnboardingCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .verticalScroll(rememberScrollState())
             .padding(24.dp)
             .clip(RoundedCornerShape(16.dp))
             .background(MemegetColors.Surface)
