@@ -1,5 +1,7 @@
 package com.memeget.nativeapp
 
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -10,18 +12,23 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.RadioButton
@@ -36,11 +43,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import com.memeget.nativeapp.ui.MemegetIcons
 import com.memeget.nativeapp.knowledge.Titles
+import com.memeget.nativeapp.storage.LinkResolver
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -379,15 +392,53 @@ internal fun DeleteConfirmationDialog(
     )
 }
 
+internal data class ImportLinks(val urls: List<String>, val repeated: Int, val invalid: Int)
+
+/** Use intake's own matching and cleanup for each link. Equal URLs aren't evidence of equal files. */
+internal fun importLinksIn(text: String): ImportLinks {
+    val matches = LinkResolver.URL_RE.matcher(text)
+    val urls = linkedSetOf<String>()
+    var repeated = 0
+    var invalid = 0
+    while (matches.find()) {
+        val url = LinkResolver.extractUrl(matches.group())
+        if (url == null) invalid++ else if (!urls.add(url)) repeated++
+    }
+    return ImportLinks(urls.toList(), repeated, invalid)
+}
+
+// Settings closes the dialog on submission and leaves composition on rotation. Keep the draft in
+// this activity only, not in saved instance state or preferences (links can include private tokens).
+internal class ImportLinkDraft : ViewModel() {
+    var text by mutableStateOf("")
+    var choice by mutableStateOf<String?>(null)
+    var lastRequest by mutableStateOf<String?>(null)
+
+    fun edit(value: String) {
+        text = value
+        choice = null
+        lastRequest = null
+    }
+}
+
 @Composable
 internal fun ImportUrlDialog(
     onDismiss: () -> Unit,
     onConfirm: (url: String) -> Unit,
 ) {
-    var url by remember { mutableStateOf("") }
+    val activity = LocalActivity.current as ComponentActivity
+    val draft = remember(activity) { ViewModelProvider(activity)[ImportLinkDraft::class.java] }
+    val links = remember(draft.text) { importLinksIn(draft.text) }
+    val selected = links.urls.singleOrNull() ?: draft.choice
+    val invalid = draft.text.isNotBlank() && links.urls.isEmpty()
+
+    fun cancel() {
+        draft.edit("")
+        onDismiss()
+    }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = ::cancel,
         title = {
             Text(
                 text = "Import Meme from Link",
@@ -396,46 +447,119 @@ internal fun ImportUrlDialog(
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = "Paste a video or meme link (YouTube, Shorts, TikTok, Reddit, Instagram, X, Twitch/Kick, Bluesky, Imgflip, Tenor, or direct URL).",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MemegetColors.TextSecondary,
-                )
-                OutlinedTextField(
-                    value = url,
-                    onValueChange = { url = it },
-                    label = { Text("URL / Link") },
-                    placeholder = { Text("https://...") },
-                    singleLine = true,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = MemegetColors.Volt,
-                        focusedLabelColor = MemegetColors.Volt,
-                        cursorColor = MemegetColors.Volt,
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().selectableGroup(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                item {
+                    OutlinedTextField(
+                        value = draft.text,
+                        onValueChange = draft::edit,
+                        label = { Text("Link or shared text") },
+                        placeholder = { Text("https://...") },
+                        trailingIcon = {
+                            if (draft.text.isNotEmpty()) {
+                                IconButton(onClick = { draft.edit("") }, modifier = Modifier.size(48.dp)) {
+                                    Icon(MemegetIcons.Close, contentDescription = "Clear input", tint = MemegetColors.TextSecondary)
+                                }
+                            }
+                        },
+                        maxLines = 3,
+                        isError = invalid,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = MemegetColors.Volt,
+                            focusedLabelColor = MemegetColors.Volt,
+                            cursorColor = MemegetColors.Volt,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                item {
+                    Text(
+                        text = when {
+                            invalid -> "No valid web link found. Include https:// or http:// and the site name."
+                            links.urls.isEmpty() -> "Paste a direct image or video link, or a post from YouTube, Shorts, TikTok, Reddit, Instagram, X, Twitch/Kick, Bluesky, Imgflip or Tenor."
+                            links.urls.size > 1 -> "Choose one of ${links.urls.size} links. Only that link will be imported."
+                            draft.lastRequest != null -> "Last request · Edit the link or try again."
+                            else -> "Link to import"
+                        },
+                        color = if (invalid) MemegetColors.Danger else MemegetColors.TextPrimary,
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                    if (links.repeated > 0 || links.invalid > 0) {
+                        Text(
+                            text = "Ignored web links · Repeated: ${links.repeated} · Invalid: ${links.invalid}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MemegetColors.TextSecondary,
+                        )
+                    }
+                }
+                if (links.urls.size > 1) {
+                    items(links.urls) { url ->
+                        val chosen = url == selected
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (chosen) MemegetColors.VoltContainer else MemegetColors.SurfaceVariant)
+                                .selectable(selected = chosen, role = Role.RadioButton, onClick = { draft.choice = url })
+                                .heightIn(min = 48.dp)
+                                .padding(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(selected = chosen, onClick = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = if (url == draft.lastRequest) "Last request\n$url" else url,
+                                color = MemegetColors.TextPrimary,
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
+                    }
+                } else if (selected != null) {
+                    item { Text(selected, color = MemegetColors.TextPrimary, style = MaterialTheme.typography.bodyMedium) }
+                }
+                item {
+                    Text(
+                        text = "After download, Memeget keeps the existing copy if the files match exactly. Similar images can still be added. New files go to the first linked folder, or stay in the app if none is linked.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MemegetColors.TextSecondary,
+                    )
+                }
+                if (selected != null) {
+                    item {
+                        Text(
+                            text = "Reopen Import Link to retry or choose another link. Clear the field or cancel to forget these links.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MemegetColors.TextSecondary,
+                        )
+                    }
+                }
             }
         },
         confirmButton = {
             Button(
                 onClick = {
-                    val trimmed = url.trim()
-                    if (trimmed.isNotEmpty()) {
-                        onConfirm(trimmed)
+                    if (selected != null) {
+                        // Retain only the web links, not the surrounding message. Never retry automatically.
+                        draft.edit(links.urls.joinToString("\n"))
+                        draft.lastRequest = selected
+                        onConfirm(selected)
                     }
                 },
-                enabled = url.trim().isNotEmpty(),
+                enabled = selected != null,
+                modifier = Modifier.heightIn(min = 48.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MemegetColors.Volt,
                     contentColor = MemegetColors.Background,
                 ),
             ) {
-                Text("Import Link", fontWeight = FontWeight.Bold)
+                Text(if (selected != null && selected == draft.lastRequest) "Import Again" else "Import Link", fontWeight = FontWeight.Bold)
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(onClick = ::cancel, modifier = Modifier.heightIn(min = 48.dp)) {
                 Text("Cancel", color = MemegetColors.TextSecondary)
             }
         },
