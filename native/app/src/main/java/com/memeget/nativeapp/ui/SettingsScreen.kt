@@ -8,8 +8,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -18,10 +19,12 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -41,19 +44,29 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.StateFlow
@@ -84,7 +97,9 @@ internal fun SettingsScreen(
     var folders by remember { mutableStateOf<List<Folder>>(emptyList()) }
     val backupAt by lastBackupAt.collectAsState()
     var errorLogs by remember { mutableStateOf<List<String>>(emptyList()) }
-    var memeCount by remember { mutableStateOf(0) }
+    var counts by remember { mutableStateOf<EnrichmentCounts?>(null) }
+    var linking by remember { mutableStateOf(false) }
+    var linkMessage by rememberSaveable { mutableStateOf<String?>(null) }
     var heldBackups by remember { mutableStateOf(0) }
 
     // Persisted toggles
@@ -99,7 +114,7 @@ internal fun SettingsScreen(
     // Dialogs state
     var showImportUrlDialog by remember { mutableStateOf(false) }
     var showClearIndexDialog by remember { mutableStateOf(false) }
-    var showUnlinkDialogForFolder by remember { mutableStateOf<Folder?>(null) }
+    var unlinkUri by rememberSaveable { mutableStateOf<String?>(null) }
 
     var exportCollectionProgress by remember { mutableStateOf<WorkProgress?>(null) }
     var teachingImportUri by remember { mutableStateOf<Uri?>(null) }
@@ -110,11 +125,17 @@ internal fun SettingsScreen(
     ) { uri ->
         if (uri != null) {
             scope.launch {
+                linking = true
+                linkMessage = null
                 try {
-                    files.link(uri)
-                    Toast.makeText(context, "Linked folder", Toast.LENGTH_SHORT).show()
+                    val folder = files.link(uri)
+                    linkMessage = "Linked ${folder.name}. Run pending work to index new files."
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    Toast.makeText(context, "Link failed: ${e.message}", Toast.LENGTH_LONG).show()
+                    linkMessage = "Could not finish linking. ${e.message.orEmpty()} Choose the folder again to retry."
+                } finally {
+                    linking = false
                 }
             }
         }
@@ -174,7 +195,7 @@ internal fun SettingsScreen(
         withContext(Dispatchers.IO) {
             val f = store.folders()
             val errs = store.errors()
-            val count = store.count()
+            val analysis = store.enrichmentCounts()
             val held = files.heldBackups()
 
             val vEnabled = store.setting("vision.enabled") == "1"
@@ -189,7 +210,7 @@ internal fun SettingsScreen(
             withContext(Dispatchers.Main) {
                 folders = f
                 errorLogs = errs
-                memeCount = count
+                counts = analysis
                 heldBackups = held
 
                 visionEnabled = vEnabled
@@ -217,7 +238,10 @@ internal fun SettingsScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(onClick = onBack) {
-                Text("←", color = MemegetColors.TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    "←", color = MemegetColors.TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold,
+                    modifier = Modifier.clearAndSetSemantics { contentDescription = "Back to library" },
+                )
             }
             Text(
                 text = "Settings",
@@ -236,6 +260,62 @@ internal fun SettingsScreen(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
+            SettingsCard {
+                Text(
+                    text = "Search index",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MemegetColors.TextPrimary,
+                    modifier = Modifier.semantics { heading() },
+                )
+                val library = counts
+                Text(
+                    text = when {
+                        library == null -> "Checking the library…"
+                        library.total == 0 -> "No memes in the library yet. Link a folder or import files below."
+                        else -> "${library.indexed} of ${library.total} indexed · ${library.waiting} waiting · ${library.indexFailed} failed"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MemegetColors.TextSecondary,
+                )
+                IndexSession(indexProgress, coordinator, library, modelProgress)
+
+                if (library != null && library.indexFailed > 0) {
+                    errorLogs.firstOrNull { it.startsWith("[index] ") }?.let { error ->
+                        Text(
+                            text = "Last logged indexing error: ${error.removePrefix("[index] ")}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MemegetColors.Warning,
+                        )
+                    }
+                    OutlinedButton(
+                        // With no IDs the coordinator also requeues failed analyses.
+                        onClick = { coordinator.start(untilDone = true) },
+                        enabled = !indexProgress.running,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Retry failed indexing and run pending work")
+                    }
+                }
+                if (library != null && (folders.isEmpty() || library.indexFailed > 0 || library.total == 0)) {
+                    if (folders.isNotEmpty() || library.indexFailed > 0) {
+                        Text(
+                            text = "Missing files? Select the original folder again to restore access, then retry.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MemegetColors.TextSecondary,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { linkFolderLauncher.launch(null) },
+                        enabled = !linking,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Link folder")
+                    }
+                }
+                FolderLinkStatus(linking, linkMessage, announce = true)
+            }
+
             // Standalone Native Install Banner
             SettingsCard {
                 Text(
@@ -270,60 +350,7 @@ internal fun SettingsScreen(
                 )
             }
 
-            // On-Device Inference Engine Card
-            SettingsCard {
-                Text(
-                    text = "Local Inference Engine",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = MemegetColors.TextPrimary,
-                )
-                Text(
-                    text = "Primary Model: ${engine.primaryModel}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MemegetColors.TextSecondary,
-                )
-
-                if (modelProgress.loading) {
-                    val pct = (modelProgress.fraction * 100).toInt()
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = "Loading model: ${modelProgress.name}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MemegetColors.Volt,
-                            )
-                            Text(
-                                text = "$pct%",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MemegetColors.Volt,
-                            )
-                        }
-                        LinearProgressIndicator(
-                            progress = { modelProgress.fraction },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(4.dp)
-                                .clip(RoundedCornerShape(2.dp)),
-                            color = MemegetColors.Volt,
-                            trackColor = MemegetColors.SurfaceVariant,
-                        )
-                    }
-                }
-
-                if (modelProgress.error != null) {
-                    Text(
-                        text = "Model Error: ${modelProgress.error}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MemegetColors.Danger,
-                    )
-                }
-            }
-
-            ModelsSection(modelProgress)
+            ModelsSection(modelProgress, engine.primaryModel)
 
             // Local ML Features Opt-in Toggles
             SettingsCard {
@@ -398,7 +425,7 @@ internal fun SettingsScreen(
 
                         ToggleRow(
                             title = "Pause when device is warm",
-                            subtitle = "Throttle model runs if thermal headroom is constricted.",
+                            subtitle = "Pause indexing until the device cools down.",
                             checked = backgroundPauseHot,
                             onCheckedChange = { checked ->
                                 backgroundPauseHot = checked
@@ -423,33 +450,23 @@ internal fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    OutlinedButton(
-                        onClick = { coordinator.schedule() },
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text("Schedule", style = MaterialTheme.typography.labelSmall)
+                    if (backgroundEnabled) {
+                        OutlinedButton(
+                            onClick = { coordinator.schedule() },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Schedule background work", style = MaterialTheme.typography.labelSmall)
+                        }
                     }
 
                     OutlinedButton(
                         onClick = {
-                            // The coordinator owns the session: leaving Settings stops neither it nor a model download.
-                            coordinator.start(emptyList(), untilDone = true)
-                            Toast.makeText(context, "Running pending queue", Toast.LENGTH_SHORT).show()
-                        },
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text("Run Pending", style = MaterialTheme.typography.labelSmall)
-                    }
-
-                    OutlinedButton(
-                        onClick = {
-                            // The toast comes first: retag() returns only when the pass has ended.
-                            Toast.makeText(context, "Re-tagging started", Toast.LENGTH_SHORT).show()
                             scope.launch { coordinator.retag() }
                         },
+                        enabled = indexProgress.stage != "retag",
                         modifier = Modifier.weight(1f),
                     ) {
-                        Text("Re-tag All", style = MaterialTheme.typography.labelSmall)
+                        Text(if (indexProgress.running) "Queue re-tagging" else "Re-tag All", style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
@@ -463,25 +480,28 @@ internal fun SettingsScreen(
                 ) {
                     Text(
                         text = "Linked Folders (${folders.size})",
+                        modifier = Modifier.weight(1f),
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                         color = MemegetColors.TextPrimary,
                     )
                     Button(
                         onClick = { linkFolderLauncher.launch(null) },
+                        enabled = !linking,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MemegetColors.Volt,
                             contentColor = MemegetColors.Background,
                         ),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                     ) {
-                        Text("＋ Link Folder", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                        Text("Link folder", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
                     }
                 }
 
-                if (folders.isEmpty()) {
+                FolderLinkStatus(linking, linkMessage)
+                if (counts == null || folders.isEmpty()) {
                     Text(
-                        text = "No folders linked yet. Link a directory containing your images and videos.",
+                        text = if (counts == null) "Checking folders…" else "No folders linked yet. Choose the folder containing your images and videos.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MemegetColors.TextMuted,
                     )
@@ -489,12 +509,7 @@ internal fun SettingsScreen(
                     folders.forEach { folder ->
                         FolderRow(
                             folder = folder,
-                            onRescan = {
-                                scope.launch {
-                                    val added = files.scan(folder)
-                                    Toast.makeText(context, "Scanned: found ${added.size} items", Toast.LENGTH_SHORT).show()
-                                }
-                            },
+                            onRescan = { files.scan(folder).size },
                             onBackup = {
                                 scope.launch {
                                     try {
@@ -516,7 +531,7 @@ internal fun SettingsScreen(
                                 }
                             },
                             onUnlink = {
-                                showUnlinkDialogForFolder = folder
+                                unlinkUri = folder.uri
                             },
                         )
                     }
@@ -539,7 +554,7 @@ internal fun SettingsScreen(
                 }
             }
 
-            EnrichmentSection(store, files, coordinator)
+            counts?.let { EnrichmentSection(store, files, coordinator, indexProgress, it, visionEnabled, audioEnabled) }
 
             // Data Import & Export Card
             SettingsCard {
@@ -600,9 +615,14 @@ internal fun SettingsScreen(
 
                 ExportDescribedTagsButton(store)
 
-                if (exportCollectionProgress != null) {
+                exportCollectionProgress?.let { progress ->
+                    Text(
+                        text = "Exporting collection · ${progress.done} saved",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MemegetColors.TextSecondary,
+                    )
                     LinearProgressIndicator(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Exporting collection" },
                         color = MemegetColors.Volt,
                     )
                 }
@@ -644,15 +664,9 @@ internal fun SettingsScreen(
                     color = MemegetColors.TextPrimary,
                 )
 
-                Text(
-                    text = "Indexed memes: $memeCount",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MemegetColors.TextSecondary,
-                )
-
                 if (errorLogs.isNotEmpty()) {
                     Text(
-                        text = "Recent Indexing Errors (${errorLogs.size}):",
+                        text = "Recent errors (latest ${minOf(5, errorLogs.size)}). Clearing this history does not retry failed items.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MemegetColors.Danger,
                     )
@@ -669,8 +683,6 @@ internal fun SettingsScreen(
                                 text = err,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MemegetColors.Danger,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
@@ -723,16 +735,16 @@ internal fun SettingsScreen(
     }
 
     // Unlink Folder Confirmation
-    if (showUnlinkDialogForFolder != null) {
-        val folder = showUnlinkDialogForFolder!!
+    folders.firstOrNull { it.uri == unlinkUri }?.let { folder ->
         ConfirmationDialog(
             title = "Unlink “${folder.name}”?",
-            message = "Unlinking removes the folder grant. Already indexed memes will remain searchable in your library.",
+            message = "Memeget will stop scanning this folder. Already indexed memes will remain searchable in your library.",
             confirmText = "Unlink",
             isDanger = true,
-            onDismiss = { showUnlinkDialogForFolder = null },
+            onDismiss = { unlinkUri = null },
             onConfirm = {
-                showUnlinkDialogForFolder = null
+                unlinkUri = null
+                linkMessage = null
                 scope.launch {
                     store.removeFolder(folder.uri)
                     folders = store.folders()
@@ -758,7 +770,7 @@ internal fun SettingsScreen(
                 showClearIndexDialog = false
                 scope.launch {
                     store.clearIndex()
-                    memeCount = store.count()
+                    linkMessage = null
                     Toast.makeText(context, "Index cleared", Toast.LENGTH_SHORT).show()
                 }
             },
@@ -782,14 +794,17 @@ private fun ImportStatusLine(status: ImportStatus) {
             append(". You can leave this screen.")
         }
         Text(text, style = MaterialTheme.typography.bodySmall, color = MemegetColors.TextMuted)
-        if (status.totalBytes > 0) {
+        if (status.totalBytes > 0 && status.readBytes > 0) {
             LinearProgressIndicator(
                 progress = { (status.readBytes.toFloat() / status.totalBytes).coerceIn(0f, 1f) },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Import progress" },
                 color = MemegetColors.Volt,
             )
         } else {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = MemegetColors.Volt)
+            LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Importing files" },
+                color = MemegetColors.Volt,
+            )
         }
     } else {
         status.outcome?.let {
@@ -829,7 +844,8 @@ private fun ToggleRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onCheckedChange(!checked) }
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange)
+            .heightIn(min = 48.dp)
             .padding(vertical = 4.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
@@ -850,7 +866,7 @@ private fun ToggleRow(
 
         Switch(
             checked = checked,
-            onCheckedChange = onCheckedChange,
+            onCheckedChange = null,
             colors = SwitchDefaults.colors(
                 checkedThumbColor = Color.Black,
                 checkedTrackColor = MemegetColors.Volt,
@@ -862,13 +878,29 @@ private fun ToggleRow(
 }
 
 @Composable
+private fun FolderLinkStatus(linking: Boolean, message: String?, announce: Boolean = false) {
+    if (linking || message != null) {
+        Text(
+            text = if (linking) "Linking and scanning the folder… Keep Settings open." else message.orEmpty(),
+            style = MaterialTheme.typography.bodySmall,
+            color = MemegetColors.TextSecondary,
+            modifier = if (announce) Modifier.semantics { liveRegion = LiveRegionMode.Polite } else Modifier,
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun FolderRow(
     folder: Folder,
-    onRescan: () -> Unit,
+    onRescan: suspend () -> Int,
     onBackup: () -> Unit,
     onRestore: () -> Unit,
     onUnlink: () -> Unit,
-) {
+) = key(folder.uri) {
+    val scope = rememberCoroutineScope()
+    var scanning by remember { mutableStateOf(false) }
+    var result by rememberSaveable { mutableStateOf<String?>(null) }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -884,16 +916,19 @@ private fun FolderRow(
         ) {
             Text(
                 text = folder.name,
+                modifier = Modifier.weight(1f),
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.Bold,
                 color = MemegetColors.TextPrimary,
             )
-            Text(
-                text = "Unlink",
-                style = MaterialTheme.typography.labelSmall,
-                color = MemegetColors.Danger,
-                modifier = Modifier.clickable { onUnlink() },
-            )
+            TextButton(onClick = onUnlink, enabled = !scanning) {
+                Text(
+                    text = "Unlink",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MemegetColors.Danger,
+                    modifier = Modifier.clearAndSetSemantics { contentDescription = "Unlink ${folder.name}" },
+                )
+            }
         }
 
         Text(
@@ -904,27 +939,65 @@ private fun FolderRow(
             overflow = TextOverflow.Ellipsis,
         )
 
-        Row(
+        if (scanning || result != null) {
+            Text(
+                text = if (scanning) "Scanning ${folder.name}… Keep Settings open." else result.orEmpty(),
+                style = MaterialTheme.typography.bodySmall,
+                color = MemegetColors.TextSecondary,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            )
+        }
+
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             OutlinedButton(
-                onClick = onRescan,
+                onClick = {
+                    scope.launch {
+                        scanning = true
+                        result = null
+                        try {
+                            val added = onRescan()
+                            result = if (added == 0) {
+                                "No new files found. If files are missing, use Link folder and select this folder again."
+                            } else {
+                                "Added $added to the queue. Run pending work under Search index."
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            result = "Scan failed. ${e.message.orEmpty()} Try Rescan or select this folder again with Link folder."
+                        } finally {
+                            scanning = false
+                        }
+                    }
+                },
+                enabled = !scanning,
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
             ) {
-                Text("Rescan", style = MaterialTheme.typography.labelSmall)
+                Text(
+                    "Rescan", style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier.clearAndSetSemantics { contentDescription = "Rescan ${folder.name}" },
+                )
             }
             OutlinedButton(
                 onClick = onBackup,
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
             ) {
-                Text("Backup", style = MaterialTheme.typography.labelSmall)
+                Text(
+                    "Backup", style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier.clearAndSetSemantics { contentDescription = "Back up ${folder.name}" },
+                )
             }
             OutlinedButton(
                 onClick = onRestore,
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
             ) {
-                Text("Restore", style = MaterialTheme.typography.labelSmall)
+                Text(
+                    "Restore", style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier.clearAndSetSemantics { contentDescription = "Restore ${folder.name}" },
+                )
             }
         }
     }
