@@ -450,6 +450,12 @@ internal class LibraryFiles(
         }
     }
 
+    private fun Intent.isLinkShare(): Boolean =
+        action == Intent.ACTION_SEND &&
+            data == null &&
+            !hasExtra(Intent.EXTRA_STREAM) &&
+            sharedLink() != null
+
     /**
      * Runs an incoming share [intent] inside [importScope] under a foreground [KeepAliveLease] acquired synchronously
      * while the receiving Activity is still visible. Swiping Back to YouTube / X / Reddit immediately after sharing
@@ -460,10 +466,7 @@ internal class LibraryFiles(
         intent: Intent,
         onSaved: (List<Long>) -> Unit = {},
     ) {
-        val isLinkShare = intent.action == Intent.ACTION_SEND &&
-            intent.data == null &&
-            !intent.hasExtra(Intent.EXTRA_STREAM) &&
-            intent.sharedLink() != null
+        val isLinkShare = intent.isLinkShare()
 
         val appCtx = context.applicationContext
         KeepAliveLease.acquire(

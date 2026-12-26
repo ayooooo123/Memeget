@@ -2,6 +2,7 @@ package com.memeget.nativeapp
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.util.Log
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -495,7 +496,8 @@ internal fun LibraryScreen(
         loadError = null
         fun publish(rows: List<Meme>, more: Boolean) {
             // A short provisional text pass can clamp a restored search before the full results arrive.
-            if (restoreIndex > 0 && publishedKey == key && memes.size <= restoreIndex && rows.size > restoreIndex) {
+            val restoringPosition = restoreIndex > 0 && publishedKey == key
+            if (restoringPosition && memes.size <= restoreIndex && rows.size > restoreIndex) {
                 targetGrid.requestScrollToItem(restoreIndex, restoreOffset)
             }
             displayedGrid = targetGrid
@@ -594,6 +596,7 @@ internal fun LibraryScreen(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
+            Log.w("LibraryScreen", "Could not load library results", failure)
             if (publishedKey != key) {
                 memes = emptyList()
                 hasMore = false
@@ -612,7 +615,8 @@ internal fun LibraryScreen(
 
     val canPage = active && publishedKey == requestKey && hasMore && loadError == null
     val onLoadMore = {
-        if (canPage && !isLoadingMore && !loadInFlight && memes.isNotEmpty()) {
+        val readyForNextPage = canPage && !isLoadingMore && !loadInFlight
+        if (readyForNextPage && memes.isNotEmpty()) {
             val generation = resultGeneration
             val key = requestKey
             val isRelaxed = relaxedFromKind != null
@@ -640,6 +644,7 @@ internal fun LibraryScreen(
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
+                    Log.w("LibraryScreen", "Could not load the next page", failure)
                     if (generation == resultGeneration) loadError = "Couldn’t load the next page"
                 } finally {
                     if (generation == resultGeneration) isLoadingMore = false
@@ -1247,7 +1252,9 @@ internal fun LibraryScreen(
                 }
             },
             emptyContent = {
-                if (error == null && countsLoaded && libraryCount == 0 && !indexProgress.running && !hasFilters && query.isBlank()) {
+                val emptyLibrary = error == null && countsLoaded && libraryCount == 0
+                val idleAndEmpty = emptyLibrary && !indexProgress.running
+                if (idleAndEmpty && !hasFilters && query.isBlank()) {
                     // Onboarding 1-2-3 guide
                     OnboardingCard(
                         onScanCameraRoll = {

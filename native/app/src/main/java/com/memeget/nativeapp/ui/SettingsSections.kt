@@ -76,6 +76,33 @@ internal fun WorkProgress.settingsFraction(library: EnrichmentCounts?): Float? {
     return if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else null
 }
 
+private fun indexStageTitle(stage: String): String = when (stage) {
+    "idle" -> "Not running"
+    "indexing" -> "Preparing to index"
+    "embedding" -> "Analyzing images"
+    "reading text" -> "Reading text in images"
+    "preparing media" -> "Opening media"
+    "camera roll gate" -> "Checking the camera roll"
+    "meme layout check" -> "Checking image layouts"
+    "d1 meme check" -> "Checking text for memes"
+    "visual meme check" -> "Checking images for memes"
+    "local description" -> "Writing captions"
+    "local transcription" -> "Transcribing videos"
+    "visual embedding" -> "Preparing visual matches"
+    "caption embedding" -> "Making captions searchable"
+    "reviewing candidates" -> "Reviewing matches"
+    "retag" -> "Re-tagging the library"
+    else -> indexOutcomeTitle(stage)
+}
+
+private fun indexOutcomeTitle(stage: String): String = when (stage) {
+    "paused" -> "Work paused"
+    "cancelled" -> "Work stopped"
+    "failed" -> "Run failed"
+    "complete" -> "Last run finished"
+    else -> stage
+}
+
 @Composable
 internal fun IndexSession(
     progress: WorkProgress,
@@ -85,28 +112,7 @@ internal fun IndexSession(
 ) {
     val scope = rememberCoroutineScope()
     val stage = progress.stage
-    val title = when (stage) {
-        "idle" -> "Not running"
-        "indexing" -> "Preparing to index"
-        "embedding" -> "Analyzing images"
-        "reading text" -> "Reading text in images"
-        "preparing media" -> "Opening media"
-        "camera roll gate" -> "Checking the camera roll"
-        "meme layout check" -> "Checking image layouts"
-        "d1 meme check" -> "Checking text for memes"
-        "visual meme check" -> "Checking images for memes"
-        "local description" -> "Writing captions"
-        "local transcription" -> "Transcribing videos"
-        "visual embedding" -> "Preparing visual matches"
-        "caption embedding" -> "Making captions searchable"
-        "reviewing candidates" -> "Reviewing matches"
-        "retag" -> "Re-tagging the library"
-        "paused" -> "Work paused"
-        "cancelled" -> "Work stopped"
-        "failed" -> "Run failed"
-        "complete" -> "Last run finished"
-        else -> stage
-    }
+    val title = indexStageTitle(stage)
     Text(
         text = title,
         style = MaterialTheme.typography.bodyMedium,
@@ -117,43 +123,7 @@ internal fun IndexSession(
     )
     if (model != null) ModelActivity(model)
     if (progress.running) {
-        val fraction = progress.settingsFraction(library)
-        if (fraction != null) {
-            val libraryProgress = stage == "embedding" || stage == "reading text"
-            val unit = when (stage) {
-                "retag" -> "memes"
-                "local description" -> "captions"
-                "local transcription" -> "transcripts"
-                else -> "in this batch"
-            }
-            if (!libraryProgress) {
-                Text(
-                    text = "${progress.done} of ${progress.total} $unit",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MemegetColors.TextSecondary,
-                )
-            }
-            LinearProgressIndicator(
-                progress = { fraction },
-                modifier = Modifier.fillMaxWidth().semantics {
-                    contentDescription = if (libraryProgress) "Library indexed" else title
-                },
-                color = MemegetColors.Volt,
-                trackColor = MemegetColors.SurfaceVariant,
-            )
-        } else {
-            LinearProgressIndicator(
-                modifier = Modifier.fillMaxWidth().semantics { contentDescription = title },
-                color = MemegetColors.Volt,
-                trackColor = MemegetColors.SurfaceVariant,
-            )
-        }
-        if (progress.detail.isNotBlank() && stage != "retag") {
-            Text(progress.detail, style = MaterialTheme.typography.bodySmall, color = MemegetColors.TextSecondary)
-        }
-        OutlinedButton(onClick = { coordinator.cancel() }, modifier = Modifier.fillMaxWidth()) {
-            Text(if (stage == "retag") "Stop re-tagging" else "Stop indexing", color = MemegetColors.Danger)
-        }
+        RunningIndexSession(progress, coordinator, library, title)
     } else {
         val reason = progress.error?.takeIf { it.isNotBlank() } ?: progress.detail
         if (reason.isNotBlank()) {
@@ -196,6 +166,53 @@ internal fun IndexSession(
 }
 
 @Composable
+private fun RunningIndexSession(
+    progress: WorkProgress,
+    coordinator: IndexCoordinator,
+    library: EnrichmentCounts?,
+    title: String,
+) {
+    val stage = progress.stage
+    val fraction = progress.settingsFraction(library)
+    if (fraction != null) {
+        val libraryProgress = stage == "embedding" || stage == "reading text"
+        val unit = when (stage) {
+            "retag" -> "memes"
+            "local description" -> "captions"
+            "local transcription" -> "transcripts"
+            else -> "in this batch"
+        }
+        if (!libraryProgress) {
+            Text(
+                text = "${progress.done} of ${progress.total} $unit",
+                style = MaterialTheme.typography.bodySmall,
+                color = MemegetColors.TextSecondary,
+            )
+        }
+        LinearProgressIndicator(
+            progress = { fraction },
+            modifier = Modifier.fillMaxWidth().semantics {
+                contentDescription = if (libraryProgress) "Library indexed" else title
+            },
+            color = MemegetColors.Volt,
+            trackColor = MemegetColors.SurfaceVariant,
+        )
+    } else {
+        LinearProgressIndicator(
+            modifier = Modifier.fillMaxWidth().semantics { contentDescription = title },
+            color = MemegetColors.Volt,
+            trackColor = MemegetColors.SurfaceVariant,
+        )
+    }
+    if (progress.detail.isNotBlank() && stage != "retag") {
+        Text(progress.detail, style = MaterialTheme.typography.bodySmall, color = MemegetColors.TextSecondary)
+    }
+    OutlinedButton(onClick = { coordinator.cancel() }, modifier = Modifier.fillMaxWidth()) {
+        Text(if (stage == "retag") "Stop re-tagging" else "Stop indexing", color = MemegetColors.Danger)
+    }
+}
+
+@Composable
 internal fun EnrichmentSection(
     store: LibraryStore,
     files: LibraryFiles,
@@ -227,7 +244,8 @@ internal fun EnrichmentSection(
             color = MemegetColors.TextPrimary,
         )
 
-        if (progress.running || progress.stage == "paused" || progress.stage == "failed" || progress.stage == "cancelled") {
+        val runningOrPaused = progress.running || progress.stage == "paused"
+        if (runningOrPaused || progress.stage == "failed" || progress.stage == "cancelled") {
             IndexSession(progress, coordinator, enrichmentCounts)
         }
 
@@ -916,6 +934,19 @@ private fun ModelActivity(progress: ModelProgress) {
     }
 }
 
+private fun readModelFileState(modelsDir: File, info: RegisteredModelInfo): ModelFileState {
+    val finished = listOfNotNull(info.filename, info.sourceFilename)
+        .map { File(modelsDir, it) }
+        .firstOrNull { it.isFile && it.length() > 0 }
+    val part = File(modelsDir, "${info.sourceFilename ?: info.filename}.part")
+    return when {
+        finished != null -> ModelFileState.Present(finished.length())
+        part.isFile && part.length() > 0 && info.expectedBytes > 0 ->
+            ModelFileState.Partial(part.length().toFloat() / info.expectedBytes)
+        else -> ModelFileState.Absent
+    }
+}
+
 @Composable
 internal fun ModelsSection(progress: ModelProgress, primaryModel: String) {
     val context = LocalContext.current
@@ -925,18 +956,7 @@ internal fun ModelsSection(progress: ModelProgress, primaryModel: String) {
     LaunchedEffect(progress.name, progress.loading, progress.error) {
         states = withContext(Dispatchers.IO) {
             val modelsDir = File(context.filesDir, "memeget_models")
-            REGISTERED_MODELS.map { info ->
-                val finished = listOfNotNull(info.filename, info.sourceFilename)
-                    .map { File(modelsDir, it) }
-                    .firstOrNull { it.isFile && it.length() > 0 }
-                val part = File(modelsDir, "${info.sourceFilename ?: info.filename}.part")
-                when {
-                    finished != null -> ModelFileState.Present(finished.length())
-                    part.isFile && part.length() > 0 && info.expectedBytes > 0 ->
-                        ModelFileState.Partial(part.length().toFloat() / info.expectedBytes)
-                    else -> ModelFileState.Absent
-                }
-            }
+            REGISTERED_MODELS.map { info -> readModelFileState(modelsDir, info) }
         }
     }
 

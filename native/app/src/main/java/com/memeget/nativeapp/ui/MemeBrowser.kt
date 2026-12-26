@@ -493,7 +493,8 @@ private fun GlobeZoomButton(state: MemeGlobeState) {
     // Recompose only when the action changes, not for every frame of a pinch or fly-in.
     val zoomed by remember(state) {
         derivedStateOf {
-            if (state.gridMemes.isEmpty() || state.needsPlacement || state.cell <= 0f || state.fitCell <= 0f) null
+            val awaitingPlacement = state.gridMemes.isEmpty() || state.needsPlacement
+            if (awaitingPlacement || state.cell <= 0f || state.fitCell <= 0f) null
             else state.cell > state.fitCell
         }
     }
@@ -638,6 +639,12 @@ private fun FolderShelf(
     }
 }
 
+private fun folderDescription(folder: MemeFolder): String = buildString {
+    append(folder.label)
+    if (folder.taught) append(", taught")
+    if (folder.count >= 0) append(if (folder.count == 1) ", 1 meme" else ", ${folder.count} memes")
+}
+
 @Composable
 private fun FolderCell(folder: MemeFolder, active: Boolean, onOpen: (MemeFolder) -> Unit, onFolderBounds: (String, Rect) -> Unit, modifier: Modifier) {
     val context = LocalContext.current
@@ -647,11 +654,7 @@ private fun FolderCell(folder: MemeFolder, active: Boolean, onOpen: (MemeFolder)
             .clip(RoundedCornerShape(16.dp))
             .clickable(enabled = active, role = Role.Button, onClickLabel = "Open folder") { onOpen(folder) }
             .clearAndSetSemantics {
-                contentDescription = buildString {
-                    append(folder.label)
-                    if (folder.taught) append(", taught")
-                    if (folder.count >= 0) append(if (folder.count == 1) ", 1 meme" else ", ${folder.count} memes")
-                }
+                contentDescription = folderDescription(folder)
             }
             .padding(vertical = 6.dp),
     ) {

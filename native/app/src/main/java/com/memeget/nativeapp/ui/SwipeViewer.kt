@@ -284,7 +284,8 @@ internal fun SwipeViewerFrame(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             GlassCircle(onClick = onClose) { Icon(MemegetIcons.Close, contentDescription = "Close viewer", tint = Color.White) }
-            if (settled && image && !mediaFailed && !sheetOpen) {
+            val imageReady = settled && image && !mediaFailed
+            if (imageReady && !sheetOpen) {
                 TextButton(
                     onClick = { if (zoomed) zoom.reset() else zoom.scale = 2f },
                     modifier = Modifier.background(GlassFill, CircleShape).semantics {

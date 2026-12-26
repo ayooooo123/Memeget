@@ -184,7 +184,8 @@ internal fun FolderReview(
             var attempt by remember(current.id) { mutableIntStateOf(0) }
 
             fun decide(verdict: Boolean?) {
-                if (busy || memes.getOrNull(index)?.id != current.id || (verdict != null && loaded != true)) return
+                val cardUnavailable = busy || memes.getOrNull(index)?.id != current.id
+                if (cardUnavailable || (verdict != null && loaded != true)) return
                 busy = true
                 // Count the decision before the animation so it survives a rotation or early finish.
                 history += current.id to verdict

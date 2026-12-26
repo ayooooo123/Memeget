@@ -72,6 +72,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
 
+private fun EnrichmentCounts.needsFolderLink(folders: List<Folder>): Boolean =
+    folders.isEmpty() || indexFailed > 0 || total == 0
+
 @Composable
 internal fun SettingsScreen(
     store: LibraryStore,
@@ -297,7 +300,7 @@ internal fun SettingsScreen(
                         Text("Retry failed indexing and run pending work")
                     }
                 }
-                if (library != null && (folders.isEmpty() || library.indexFailed > 0 || library.total == 0)) {
+                if (library != null && library.needsFolderLink(folders)) {
                     if (folders.isNotEmpty() || library.indexFailed > 0) {
                         Text(
                             text = "Missing files? Select the original folder again to restore access, then retry.",
@@ -889,6 +892,39 @@ private fun FolderLinkStatus(linking: Boolean, message: String?, announce: Boole
     }
 }
 
+@Composable
+private fun FolderHeader(folder: Folder, scanning: Boolean, onUnlink: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = folder.name,
+            modifier = Modifier.weight(1f),
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.Bold,
+            color = MemegetColors.TextPrimary,
+        )
+        TextButton(onClick = onUnlink, enabled = !scanning) {
+            Text(
+                text = "Unlink",
+                style = MaterialTheme.typography.labelSmall,
+                color = MemegetColors.Danger,
+                modifier = Modifier.clearAndSetSemantics { contentDescription = "Unlink ${folder.name}" },
+            )
+        }
+    }
+
+    Text(
+        text = folder.uri,
+        style = MaterialTheme.typography.labelSmall,
+        color = MemegetColors.TextMuted,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FolderRow(
@@ -909,35 +945,7 @@ private fun FolderRow(
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = folder.name,
-                modifier = Modifier.weight(1f),
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
-                color = MemegetColors.TextPrimary,
-            )
-            TextButton(onClick = onUnlink, enabled = !scanning) {
-                Text(
-                    text = "Unlink",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MemegetColors.Danger,
-                    modifier = Modifier.clearAndSetSemantics { contentDescription = "Unlink ${folder.name}" },
-                )
-            }
-        }
-
-        Text(
-            text = folder.uri,
-            style = MaterialTheme.typography.labelSmall,
-            color = MemegetColors.TextMuted,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+        FolderHeader(folder, scanning, onUnlink)
 
         if (scanning || result != null) {
             Text(

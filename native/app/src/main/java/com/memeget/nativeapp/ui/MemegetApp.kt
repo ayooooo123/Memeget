@@ -1,5 +1,6 @@
 package com.memeget.nativeapp
 
+import android.util.Log
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Box
@@ -52,6 +53,30 @@ private fun LibraryPane(active: Boolean, content: @Composable () -> Unit) {
     CompositionLocalProvider(LocalLibraryActive provides active) {
         Box(modifier = Modifier.fillMaxSize().placedOnlyWhen(active)) { content() }
     }
+}
+
+private fun pendingMemeId(id: Long?, meme: Meme?, incomingSearchQuery: String?): Long? =
+    if (id != null && meme == null && incomingSearchQuery.isNullOrBlank()) id else null
+
+/** Any lookup failure ends in [onMissing]: the person gets a message, and the app stays open. */
+@Suppress("TooGenericExceptionCaught")
+private suspend fun restoreMeme(
+    store: LibraryStore,
+    id: Long,
+    currentId: () -> Long?,
+    onMissing: () -> Unit,
+    onRestored: (Meme) -> Unit,
+) {
+    val restored = try {
+        store.meme(id)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        Log.w("MemegetApp", "Could not restore meme from the library", failure)
+        null
+    }
+    if (currentId() != id) return
+    if (restored == null) onMissing() else onRestored(restored)
 }
 
 @Composable
@@ -202,26 +227,25 @@ internal fun MemegetApp(
             }
         }
 
-        val id = mediaId
+        val requestedId = mediaId
         val meme = activeMeme
-        if (id != null && meme == null && incomingSearchQuery.isNullOrBlank()) {
+        val id = pendingMemeId(requestedId, meme, incomingSearchQuery)
+        if (id != null) {
             // Recreation and a newly saved remix both enter here. Back cancels the lookup.
             LaunchedEffect(id) {
-                val restored = try {
-                    store.meme(id)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    null
-                }
-                if (mediaId != id) return@LaunchedEffect
-                if (restored == null) {
-                    closeMedia()
-                    scope.launch { snackbarHostState.showSnackbar("Could not open this meme from the library") }
-                } else {
-                    viewerPages = listOf(restored)
-                    showMeme(restored)
-                }
+                restoreMeme(
+                    store = store,
+                    id = id,
+                    currentId = { mediaId },
+                    onMissing = {
+                        closeMedia()
+                        scope.launch { snackbarHostState.showSnackbar("Could not open this meme from the library") }
+                    },
+                    onRestored = { restored ->
+                        viewerPages = listOf(restored)
+                        showMeme(restored)
+                    },
+                )
             }
             AlertDialog(
                 onDismissRequest = ::closeMedia,
@@ -299,4 +323,3 @@ internal fun Modifier.placedOnlyWhen(visible: Boolean): Modifier = layout { meas
         if (visible) placeable.place(0, 0)
     }
 }
-

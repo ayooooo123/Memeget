@@ -13,20 +13,23 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
 
+private const val MAX_DOWNLOAD_BYTES = 350L * 1024 * 1024 // 350 MiB safety cap
+
 internal object LinkResolver {
 
     const val BROWSER_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
-
-    private const val MAX_DOWNLOAD_BYTES = 350L * 1024 * 1024 // 350 MiB safety cap
 
     private const val X_HOST = """(?:(?:www|mobile)\.)?(?:x|twitter|vxtwitter|fxtwitter|fixupx)\.com"""
     private val xHost = Regex(X_HOST)
@@ -354,7 +357,11 @@ internal object LinkResolver {
         return download(resolveMediaRef(rawUrl, client, onProgress), cacheDir, client, onProgress)
     }
 
-    /** Resolve once, then release each temporary file before starting the next item. */
+    /**
+     * Resolve once, then release each temporary file before starting the next item. A failure of any kind in one item
+     * must not stop the others.
+     */
+    @Suppress("TooGenericExceptionCaught")
     suspend fun importItems(
         rawUrl: String,
         cacheDir: File,
@@ -381,6 +388,7 @@ internal object LinkResolver {
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
+                // The save callback can fail with I/O, provider or database exceptions. Keep later items independent.
                 if (firstFailure == null) firstFailure = failure
             }
         }
@@ -425,38 +433,62 @@ internal object LinkResolver {
             }
             val mimeType = contentType?.takeIf { it.startsWith("image/") || it.startsWith("video/") }
                 ?: ref.mimeType ?: MediaIoUtils.mimeForName(ref.url)
-            val ext = MediaIoUtils.extForMime(mimeType)
-
-            val body = resp.body ?: throw IOException("Download body is empty")
-            val expectedLen = body.contentLength()
-            val md = MessageDigest.getInstance("SHA-256")
-            var totalBytes = 0L
-
-            val base = (ref.fileName ?: "shared_$slug").replace(Regex("[^a-zA-Z0-9._-]"), "_")
-            val finalFileName = if (base.lowercase(Locale.ROOT).endsWith(".$ext")) base else "$base.$ext"
-            val tempFile = File.createTempFile("link_dl_", ".$ext", cacheDir)
-            try {
-                val input = body.byteStream()
-                FileOutputStream(tempFile).use { output ->
-                    val buffer = ByteArray(32768)
-                    var read: Int
-                    while (input.read(buffer).also { read = it } != -1) {
-                        totalBytes += read
-                        if (totalBytes > MAX_DOWNLOAD_BYTES) {
-                            throw IOException("Media download exceeded maximum limit (${MAX_DOWNLOAD_BYTES / (1024 * 1024)} MiB)")
-                        }
-                        md.update(buffer, 0, read)
-                        output.write(buffer, 0, read)
-                        onProgress?.invoke(totalBytes, expectedLen, "Downloading media…")
-                    }
-                }
-                if (totalBytes == 0L) throw IOException("Downloaded media was empty.")
-                val digestHex = md.digest().joinToString("") { "%02x".format(it) }
-                DownloadedMedia(tempFile, finalFileName, mimeType, digestHex)
-            } catch (failure: Throwable) {
-                tempFile.delete()
-                throw failure
-            }
+            saveDownload(resp, ref, cacheDir, mimeType, slug, onProgress)
         }
     }
+}
+
+private fun saveDownload(
+    resp: Response,
+    ref: LinkResolver.MediaRef,
+    cacheDir: File,
+    mimeType: String,
+    slug: Int,
+    onProgress: ((Long, Long, String) -> Unit)?,
+): LinkResolver.DownloadedMedia {
+    val ext = MediaIoUtils.extForMime(mimeType)
+
+    val body = resp.body ?: throw IOException("Download body is empty")
+    val expectedLen = body.contentLength()
+    val md = MessageDigest.getInstance("SHA-256")
+
+    val base = (ref.fileName ?: "shared_$slug").replace(Regex("[^a-zA-Z0-9._-]"), "_")
+    val finalFileName = if (base.lowercase(Locale.ROOT).endsWith(".$ext")) base else "$base.$ext"
+    val tempFile = File.createTempFile("link_dl_", ".$ext", cacheDir)
+    var completed = false
+    try {
+        val input = body.byteStream()
+        val totalBytes = FileOutputStream(tempFile).use { output ->
+            copyCapped(input, output, md) { onProgress?.invoke(it, expectedLen, "Downloading media…") }
+        }
+        if (totalBytes == 0L) throw IOException("Downloaded media was empty.")
+        val digestHex = md.digest().joinToString("") { "%02x".format(it) }
+        val media = LinkResolver.DownloadedMedia(tempFile, finalFileName, mimeType, digestHex)
+        completed = true
+        return media
+    } finally {
+        if (!completed) tempFile.delete()
+    }
+}
+
+/** Copies [input] to [output], hashing it, and stops above [MAX_DOWNLOAD_BYTES]. Returns the size. */
+private fun copyCapped(
+    input: InputStream,
+    output: OutputStream,
+    digest: MessageDigest,
+    onBytes: (Long) -> Unit,
+): Long {
+    var totalBytes = 0L
+    val buffer = ByteArray(32768)
+    var read: Int
+    while (input.read(buffer).also { read = it } != -1) {
+        totalBytes += read
+        if (totalBytes > MAX_DOWNLOAD_BYTES) {
+            throw IOException("Media download exceeded maximum limit (${MAX_DOWNLOAD_BYTES / (1024 * 1024)} MiB)")
+        }
+        digest.update(buffer, 0, read)
+        output.write(buffer, 0, read)
+        onBytes(totalBytes)
+    }
+    return totalBytes
 }

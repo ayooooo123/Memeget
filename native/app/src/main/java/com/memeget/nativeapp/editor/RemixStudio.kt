@@ -607,9 +607,8 @@ internal fun RemixStudio(
                 onSelectLayer = { id ->
                     if (id != selectedLayerId) focusManager.clearFocus()
                     selectedLayerId = id
-                    if (!panelExpanded && activeTool == "text" && id != null &&
-                        activeProject.layers.any { it.id == id && it is MemeEditLayer.Text }
-                    ) {
+                    val canExpandTextPanel = !panelExpanded && activeTool == "text" && id != null
+                    if (canExpandTextPanel && activeProject.layers.any { it.id == id && it is MemeEditLayer.Text }) {
                         panelExpanded = true
                     }
                 },

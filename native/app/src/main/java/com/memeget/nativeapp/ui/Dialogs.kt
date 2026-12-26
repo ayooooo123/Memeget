@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -421,6 +422,76 @@ internal class ImportLinkDraft : ViewModel() {
     }
 }
 
+private fun LazyListScope.importLinkDetails(
+    draft: ImportLinkDraft,
+    links: ImportLinks,
+    selected: String?,
+    invalid: Boolean,
+) {
+    item {
+        Text(
+            text = when {
+                invalid -> "No valid web link found. Include https:// or http:// and the site name."
+                links.urls.isEmpty() -> "Paste a direct image or video link, or a post from YouTube, Shorts, TikTok, Reddit, Instagram, X, Twitch/Kick, Bluesky, Imgflip or Tenor."
+                links.urls.size > 1 -> "Choose one of ${links.urls.size} links. Only that link will be imported."
+                draft.lastRequest != null -> "Last request · Edit the link or try again."
+                else -> "Link to import"
+            },
+            color = if (invalid) MemegetColors.Danger else MemegetColors.TextPrimary,
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        )
+        if (links.repeated > 0 || links.invalid > 0) {
+            Text(
+                text = "Ignored web links · Repeated: ${links.repeated} · Invalid: ${links.invalid}",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MemegetColors.TextSecondary,
+            )
+        }
+    }
+    if (links.urls.size > 1) {
+        items(links.urls) { url ->
+            val chosen = url == selected
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (chosen) MemegetColors.VoltContainer else MemegetColors.SurfaceVariant)
+                    .selectable(selected = chosen, role = Role.RadioButton, onClick = { draft.choice = url })
+                    .heightIn(min = 48.dp)
+                    .padding(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                RadioButton(selected = chosen, onClick = null)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = if (url == draft.lastRequest) "Last request\n$url" else url,
+                    color = MemegetColors.TextPrimary,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        }
+    } else if (selected != null) {
+        item { Text(selected, color = MemegetColors.TextPrimary, style = MaterialTheme.typography.bodyMedium) }
+    }
+    item {
+        Text(
+            text = "After download, Memeget keeps the existing copy if the files match exactly. Similar images can still be added. New files go to the first linked folder, or stay in the app if none is linked.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MemegetColors.TextSecondary,
+        )
+    }
+    if (selected != null) {
+        item {
+            Text(
+                text = "Reopen Import Link to retry or choose another link. Clear the field or cancel to forget these links.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MemegetColors.TextSecondary,
+            )
+        }
+    }
+}
+
 @Composable
 internal fun ImportUrlDialog(
     onDismiss: () -> Unit,
@@ -474,68 +545,7 @@ internal fun ImportUrlDialog(
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
-                item {
-                    Text(
-                        text = when {
-                            invalid -> "No valid web link found. Include https:// or http:// and the site name."
-                            links.urls.isEmpty() -> "Paste a direct image or video link, or a post from YouTube, Shorts, TikTok, Reddit, Instagram, X, Twitch/Kick, Bluesky, Imgflip or Tenor."
-                            links.urls.size > 1 -> "Choose one of ${links.urls.size} links. Only that link will be imported."
-                            draft.lastRequest != null -> "Last request · Edit the link or try again."
-                            else -> "Link to import"
-                        },
-                        color = if (invalid) MemegetColors.Danger else MemegetColors.TextPrimary,
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                    )
-                    if (links.repeated > 0 || links.invalid > 0) {
-                        Text(
-                            text = "Ignored web links · Repeated: ${links.repeated} · Invalid: ${links.invalid}",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MemegetColors.TextSecondary,
-                        )
-                    }
-                }
-                if (links.urls.size > 1) {
-                    items(links.urls) { url ->
-                        val chosen = url == selected
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (chosen) MemegetColors.VoltContainer else MemegetColors.SurfaceVariant)
-                                .selectable(selected = chosen, role = Role.RadioButton, onClick = { draft.choice = url })
-                                .heightIn(min = 48.dp)
-                                .padding(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            RadioButton(selected = chosen, onClick = null)
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = if (url == draft.lastRequest) "Last request\n$url" else url,
-                                color = MemegetColors.TextPrimary,
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
-                        }
-                    }
-                } else if (selected != null) {
-                    item { Text(selected, color = MemegetColors.TextPrimary, style = MaterialTheme.typography.bodyMedium) }
-                }
-                item {
-                    Text(
-                        text = "After download, Memeget keeps the existing copy if the files match exactly. Similar images can still be added. New files go to the first linked folder, or stay in the app if none is linked.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MemegetColors.TextSecondary,
-                    )
-                }
-                if (selected != null) {
-                    item {
-                        Text(
-                            text = "Reopen Import Link to retry or choose another link. Clear the field or cancel to forget these links.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MemegetColors.TextSecondary,
-                        )
-                    }
-                }
+                importLinkDetails(draft, links, selected, invalid)
             }
         },
         confirmButton = {

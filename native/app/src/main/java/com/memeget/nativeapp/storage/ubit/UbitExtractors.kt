@@ -479,33 +479,43 @@ internal object UbitExtractors {
         val items = ArrayList<UbitMediaInfo>()
         for (i in 0 until media.length()) {
             val entry = media.optJSONObject(i) ?: continue
-            val url = entry.nonBlankString("url")?.takeIf { it.toHttpUrlOrNull() != null }
-            val photo = when (entry.optString("type")) {
-                "image" -> url ?: continue
-                "video", "gif" -> null
-                else -> continue
-            }
-            val formats = if (photo == null) twitterVideoFormats(entry, url) else emptyList()
-            if (photo == null && formats.isEmpty()) continue
-            val id = if (items.isEmpty()) tweetId else "${tweetId}_${items.size + 1}"
-            items.add(
-                UbitMediaInfo(
-                    id = id,
-                    title = title,
-                    site = "X",
-                    webpageUrl = page,
-                    author = author,
-                    duration = entry.optDouble("duration_millis").takeIf { it > 0 }?.div(1000.0),
-                    thumbnail = entry.nonBlankString("thumbnail_url") ?: photo,
-                    formats = formats,
-                    imageFallbackUrl = photo,
-                    imageFallbackMime = if (photo != null) "image/jpeg" else null,
-                    preferredFileStem = "tweet_$id",
-                )
-            )
+            val item = twitterItem(entry, tweetId, items.size, title, author, page) ?: continue
+            items.add(item)
         }
         val first = items.firstOrNull() ?: return null
         return if (items.size == 1) first else first.copy(moreItems = items.drop(1))
+    }
+
+    private fun twitterItem(
+        entry: JSONObject,
+        tweetId: String,
+        index: Int,
+        title: String,
+        author: String?,
+        page: String,
+    ): UbitMediaInfo? {
+        val url = entry.nonBlankString("url")?.takeIf { it.toHttpUrlOrNull() != null }
+        val photo = when (entry.optString("type")) {
+            "image" -> url ?: return null
+            "video", "gif" -> null
+            else -> return null
+        }
+        val formats = if (photo == null) twitterVideoFormats(entry, url) else emptyList()
+        if (photo == null && formats.isEmpty()) return null
+        val id = if (index == 0) tweetId else "${tweetId}_${index + 1}"
+        return UbitMediaInfo(
+            id = id,
+            title = title,
+            site = "X",
+            webpageUrl = page,
+            author = author,
+            duration = entry.optDouble("duration_millis").takeIf { it > 0 }?.div(1000.0),
+            thumbnail = entry.nonBlankString("thumbnail_url") ?: photo,
+            formats = formats,
+            imageFallbackUrl = photo,
+            imageFallbackMime = if (photo != null) "image/jpeg" else null,
+            preferredFileStem = "tweet_$id",
+        )
     }
 
     private val twitterVideoSize = Regex("""/(\d+)x(\d+)/""")
