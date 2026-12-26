@@ -24,7 +24,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.CancellationException
-import com.memeget.nativeapp.storage.LinkResolver
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -126,9 +125,8 @@ class MainActivity : ComponentActivity() {
         }
         if (incoming.action !in setOf(Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE)) return
         if (incoming.action == Intent.ACTION_SEND && incoming.type == "text/plain" && incoming.data == null && !incoming.hasExtra(Intent.EXTRA_STREAM)) {
-            val sharedText = incoming.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
-            val sharedSubject = incoming.getStringExtra(Intent.EXTRA_SUBJECT)?.trim().orEmpty()
-            if (sharedText.isNotEmpty() && LinkResolver.extractUrl(sharedText, sharedSubject) == null) {
+            val sharedText = incoming.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+            if (sharedText.isNotEmpty() && incoming.sharedLink() == null) {
                 handled = true
                 incomingSearchQuery = sharedText.take(400)
                 return

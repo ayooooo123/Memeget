@@ -325,24 +325,6 @@ class StorageInvariantsTest {
     }
 
     @Test
-    fun testLinkResolverSyndicationTokenDeterministic() {
-        val id1 = "1234567890123456789"
-        assertEquals("2zqic77uqyk", LinkResolver.syndicationToken(id1))
-
-        val id2 = "2078262789844668506"
-        assertEquals("51d1zfcckht", LinkResolver.syndicationToken(id2))
-
-        val id3 = "1789012345678901234"
-        assertEquals("4c4cj29iz3i", LinkResolver.syndicationToken(id3))
-
-        val id4 = "1844000000000000000"
-        val token = LinkResolver.syndicationToken(id4)
-        assertTrue(token.isNotBlank())
-        assertFalse(token.contains("."))
-        assertFalse(token.contains("0"))
-    }
-
-    @Test
     fun testLinkResolverMetaContentTolerantOfAttributeOrder() {
         val html1 = """<meta property="og:video" content="https://example.com/video.mp4">"""
         val html2 = """<meta content="https://example.com/video.mp4" property="og:video">"""

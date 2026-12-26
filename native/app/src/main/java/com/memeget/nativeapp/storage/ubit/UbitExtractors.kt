@@ -1,9 +1,11 @@
 package com.memeget.nativeapp.storage.ubit
 
+import com.memeget.nativeapp.BuildConfig
 import com.memeget.nativeapp.storage.LinkResolver
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.IOException
@@ -432,159 +434,120 @@ internal object UbitExtractors {
         )
     }
 
-    // MARK: - 2. X / Twitter (Syndication CDN + api.vxtwitter.com Fallback, Video + GIF + Photo)
-
-    private val SYNDICATION_FEATURES = listOf(
-        "tfw_timeline_list:", "tfw_follower_count_sunset:true", "tfw_tweet_edit_backend:on",
-        "tfw_refsrc_session:on", "tfw_fosnr_soft_interventions_enabled:on", "tfw_show_birdwatch_pivots_enabled:on",
-        "tfw_show_business_verified_badge:on", "tfw_duplicate_scribes_to_settings:on",
-        "tfw_use_profile_image_shape_enabled:on", "tfw_show_blue_verified_badge:on",
-        "tfw_legacy_timeline_sunset:true", "tfw_show_gov_verified_badge:on",
-        "tfw_show_business_affiliate_badge:on", "tfw_tweet_edit_frontend:on",
-    ).joinToString(";")
+    // MARK: - 2. X / Twitter
 
     private fun extractTwitter(u: HttpUrl, client: UbitHttpClient): UbitMediaInfo {
         val tweetId = LinkResolver.tweetId(u.toString())
             ?: firstMatch("/status(?:es)?/(\\d+)", u.encodedPath)
             ?: return extractGeneric(u.toString(), client, forceSite = "X")
 
-        val token = LinkResolver.syndicationToken(tweetId)
-        val syndUrl = "https://cdn.syndication.twimg.com/tweet-result?id=$tweetId&token=$token&features=$SYNDICATION_FEATURES&lang=en"
-        var tombstoneReason: String? = null
+        val headers = mapOf("User-Agent" to "MemeGet/${BuildConfig.VERSION_NAME} (Android)", "Accept" to "application/json")
+        fun unavailable(reason: String) = IOException("X links cannot be read right now ($reason). Try again later.")
 
-        runCatching {
-            val data = client.fetchJsonObject(syndUrl, includeCookies = false)
-            if (data != null) {
-                if (data.optString("__typename") == "TweetTombstone" || data.has("tombstone")) {
-                    tombstoneReason = "That tweet can't be opened without signing in to X (it may be age-restricted or protected)."
-                } else {
-                    val mediaDetails = data.optJSONArray("mediaDetails")
-                    if (mediaDetails != null && mediaDetails.length() > 0) {
-                        val formats = ArrayList<UbitFormat>()
-                        var firstPhoto: String? = null
-                        var duration: Double? = null
-                        for (i in 0 until mediaDetails.length()) {
-                            val m = mediaDetails.optJSONObject(i) ?: continue
-                            val photo = m.optString("media_url_https")
-                            if (firstPhoto == null && photo.isNotBlank()) firstPhoto = photo
-                            val vinfo = m.optJSONObject("video_info")
-                            if (vinfo != null) {
-                                if (duration == null && vinfo.has("duration_millis")) {
-                                    duration = vinfo.optDouble("duration_millis", 0.0) / 1000.0
-                                }
-                                val variants = vinfo.optJSONArray("variants")
-                                if (variants != null) {
-                                    for (vIdx in 0 until variants.length()) {
-                                        val v = variants.optJSONObject(vIdx) ?: continue
-                                        val vurl = v.optString("url")
-                                        val ct = v.optString("content_type")
-                                        if (vurl.isBlank()) continue
-                                        if (ct.contains("mpegURL", ignoreCase = true) || vurl.contains(".m3u8")) {
-                                            runCatching {
-                                                formats.addAll(UbitHlsEngine.extractFormats(client, vurl, idPrefix = "hls-$i"))
-                                            }
-                                        } else if (ct.contains("mp4", ignoreCase = true)) {
-                                            val h = firstMatch("/\\d+x(\\d+)/", vurl)?.toIntOrNull()
-                                            val w = firstMatch("/(\\d+)x\\d+/", vurl)?.toIntOrNull()
-                                            val br = v.optLong("bitrate", 0L)
-                                            formats.add(
-                                                UbitFormat(
-                                                    id = "mp4-${h ?: i}-$br",
-                                                    url = vurl,
-                                                    ext = "mp4",
-                                                    vcodec = "avc1",
-                                                    acodec = "mp4a",
-                                                    width = w,
-                                                    height = h,
-                                                    bitrate = br,
-                                                )
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        val user = data.optJSONObject("user")
-                        val author = user?.optString("screen_name")?.takeIf { it.isNotBlank() }
-                        val title = data.optString("text", "tweet_$tweetId")
-                            .replace(Regex("\\s*https://t\\.co/\\S+"), "")
-                            .trim()
-                            .ifBlank { "tweet_$tweetId" }
-                        if (formats.isNotEmpty() || firstPhoto != null) {
-                            return UbitMediaInfo(
-                                id = tweetId,
-                                title = title.take(100),
-                                site = "X",
-                                webpageUrl = "https://x.com/i/status/$tweetId",
-                                author = author,
-                                duration = duration,
-                                thumbnail = firstPhoto,
-                                formats = formats,
-                                imageFallbackUrl = if (formats.isEmpty() && firstPhoto != null) "$firstPhoto?name=large" else null,
-                                imageFallbackMime = "image/jpeg",
-                                preferredFileStem = "tweet_$tweetId",
-                            )
-                        }
-                    }
-                }
-            }
+        // The only service that learns the post id. Do not add another one without asking the user.
+        val response = try {
+            client.fetch("https://api.vxtwitter.com/Twitter/status/$tweetId", headers = headers, includeCookies = false)
+        } catch (_: IOException) {
+            throw unavailable("network error")
         }
-
-        // Fallback: api.vxtwitter.com handles NSFW/age-gated tweets & multi-video carousels cleanly.
-        runCatching {
-            val vx = client.fetchJsonObject("https://api.vxtwitter.com/Twitter/status/$tweetId", includeCookies = false)
-            val extMedia = vx?.optJSONArray("media_extended")
-            if (extMedia != null && extMedia.length() > 0) {
-                val formats = ArrayList<UbitFormat>()
-                var firstPhoto: String? = null
-                var thumb: String? = null
-                var duration: Double? = null
-                for (i in 0 until extMedia.length()) {
-                    val m = extMedia.optJSONObject(i) ?: continue
-                    val type = m.optString("type")
-                    val murl = m.optString("url")
-                    if (murl.isBlank()) continue
-                    if (type == "video" || type == "gif") {
-                        if (thumb == null) thumb = m.optString("thumbnail_url").takeIf { it.isNotBlank() }
-                        if (duration == null && m.has("duration_millis")) {
-                            duration = m.optDouble("duration_millis", 0.0) / 1000.0
-                        }
-                        val sz = m.optJSONObject("size")
-                        formats.add(
-                            UbitFormat(
-                                id = "mp4-$i",
-                                url = murl,
-                                ext = "mp4",
-                                vcodec = "avc1",
-                                acodec = "mp4a",
-                                width = sz?.optInt("width", 0)?.takeIf { it > 0 },
-                                height = sz?.optInt("height", 0)?.takeIf { it > 0 },
-                            )
-                        )
-                    } else if (type == "image" && firstPhoto == null) {
-                        firstPhoto = murl
-                    }
-                }
-                if (formats.isNotEmpty() || firstPhoto != null) {
-                    val txt = vx.optString("text", "tweet_$tweetId").trim().ifBlank { "tweet_$tweetId" }
-                    return UbitMediaInfo(
-                        id = tweetId,
-                        title = txt.take(100),
-                        site = "X",
-                        webpageUrl = "https://x.com/i/status/$tweetId",
-                        author = vx.optString("user_screen_name").takeIf { it.isNotBlank() },
-                        duration = duration,
-                        thumbnail = thumb ?: firstPhoto,
-                        formats = formats,
-                        imageFallbackUrl = if (formats.isEmpty()) firstPhoto else null,
-                        imageFallbackMime = "image/jpeg",
-                        preferredFileStem = "tweet_$tweetId",
-                    )
-                }
+        val post = when (response.status) {
+            in 200..299 -> try {
+                JSONObject(response.text())
+            } catch (_: JSONException) {
+                // VxTwitter returns an HTML page with HTTP 200 for a missing post.
+                null
             }
-        }
+            404, 410 -> null
+            else -> throw unavailable("HTTP ${response.status}")
+        }?.takeIf {
+            !it.isNull("text") || !it.isNull("media_extended") || !it.isNull("user_screen_name") ||
+                !it.isNull("user_name") || !it.isNull("date_epoch")
+        } ?: throw IOException("That X post does not exist or is private or restricted.")
 
-        throw IOException(tombstoneReason ?: "That tweet has no image or video to save.")
+        return twitterItems(tweetId, post, post.optJSONArray("media_extended"))
+            ?: throw IOException("That X post has no image or video to save.")
+    }
+
+    private fun JSONObject.nonBlankString(key: String): String? =
+        (opt(key) as? String)?.trim()?.takeIf { it.isNotEmpty() }
+
+    private fun twitterItems(tweetId: String, post: JSONObject, media: JSONArray?): UbitMediaInfo? {
+        if (media == null || media.length() == 0) return null
+        val title = post.nonBlankString("text")?.take(100) ?: "tweet_$tweetId"
+        val author = post.nonBlankString("user_screen_name") ?: post.nonBlankString("user_name")
+        val page = "https://x.com/i/status/$tweetId"
+        val items = ArrayList<UbitMediaInfo>()
+        for (i in 0 until media.length()) {
+            val entry = media.optJSONObject(i) ?: continue
+            val item = twitterItem(entry, tweetId, items.size, title, author, page) ?: continue
+            items.add(item)
+        }
+        val first = items.firstOrNull() ?: return null
+        return if (items.size == 1) first else first.copy(moreItems = items.drop(1))
+    }
+
+    private fun twitterItem(
+        entry: JSONObject,
+        tweetId: String,
+        index: Int,
+        title: String,
+        author: String?,
+        page: String,
+    ): UbitMediaInfo? {
+        val url = entry.nonBlankString("url")?.takeIf { it.toHttpUrlOrNull() != null }
+        val photo = when (entry.optString("type")) {
+            "image" -> url ?: return null
+            "video", "gif" -> null
+            else -> return null
+        }
+        val formats = if (photo == null) twitterVideoFormats(entry, url) else emptyList()
+        if (photo == null && formats.isEmpty()) return null
+        val id = if (index == 0) tweetId else "${tweetId}_${index + 1}"
+        return UbitMediaInfo(
+            id = id,
+            title = title,
+            site = "X",
+            webpageUrl = page,
+            author = author,
+            duration = entry.optDouble("duration_millis").takeIf { it > 0 }?.div(1000.0),
+            thumbnail = entry.nonBlankString("thumbnail_url") ?: photo,
+            formats = formats,
+            imageFallbackUrl = photo,
+            imageFallbackMime = if (photo != null) "image/jpeg" else null,
+            preferredFileStem = "tweet_$id",
+        )
+    }
+
+    private val twitterVideoSize = Regex("""/(\d+)x(\d+)/""")
+
+    private fun twitterVideoFormats(entry: JSONObject, url: String?): List<UbitFormat> = buildList {
+        val variants = entry.optJSONArray("variants")
+        for (i in 0 until (variants?.length() ?: 0)) {
+            val variant = variants?.optJSONObject(i) ?: continue
+            val src = variant.nonBlankString("url")?.toHttpUrlOrNull() ?: continue
+            val type = variant.nonBlankString("content_type")
+            if (type != null && !type.equals("video/mp4", ignoreCase = true)) continue
+            if (type == null && !src.encodedPath.endsWith(".mp4", ignoreCase = true)) continue
+            val dimensions = twitterVideoSize.find(src.encodedPath)?.groupValues
+            add(
+                UbitFormat(
+                    id = "mp4-$i", url = src.toString(), vcodec = "avc1", acodec = "mp4a",
+                    width = dimensions?.get(1)?.toIntOrNull(),
+                    height = dimensions?.get(2)?.toIntOrNull(),
+                    bitrate = variant.optLong("bitrate").takeIf { it > 0 },
+                )
+            )
+        }
+        if (isEmpty() && url != null) {
+            val size = entry.optJSONObject("size") ?: entry
+            add(
+                UbitFormat(
+                    id = "mp4", url = url, vcodec = "avc1", acodec = "mp4a",
+                    width = size.optInt("width").takeIf { it > 0 },
+                    height = size.optInt("height").takeIf { it > 0 },
+                )
+            )
+        }
     }
 
     // MARK: - 3. Reddit (v.redd.it HLS + DASH + JSON API + Crossposts + Images + Embed Fallback)
