@@ -222,6 +222,10 @@ public struct SettingsSheet: View {
                         }
                     }
                     .disabled(coordinator.isDownloadingLink || linkInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if !coordinator.linkDownloadError.isEmpty {
+                        Text(coordinator.linkDownloadError)
+                            .foregroundColor(MemegetPalette.danger)
+                    }
                 }
 
                 Section("Camera Roll & 3-Stage Meme Gate") {

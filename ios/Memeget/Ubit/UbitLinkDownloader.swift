@@ -12,6 +12,9 @@ public struct UbitDownloadedItem: Sendable {
     public let title: String
     public let site: String
     public let author: String?
+    // The first successful file carries the other successes and the original post size.
+    public fileprivate(set) var moreItems: [UbitDownloadedItem] = []
+    public fileprivate(set) var totalCount = 1
 }
 
 public enum UbitFormatSelector {
@@ -139,7 +142,38 @@ public enum UbitLinkDownloader {
         let client = HTTPClient(cookies: cookies, sessionConfiguration: sessionConfiguration)
         let unwrapped = await unwrapShortlinkIfNeeded(extracted, client: client)
         onStatus?("Extracting stream…")
-        var info = try await ExtractorRegistry.extract(url: unwrapped, client: client)
+        let info = try await ExtractorRegistry.extract(url: unwrapped, client: client)
+        let total = 1 + info.moreItems.count
+        var first: UbitDownloadedItem?
+        for index in 0..<total {
+            let item = index == 0 ? info : info.moreItems[index - 1]
+            do {
+                let saved = try await downloadItem(item, unwrapped: unwrapped, outputDirectory: outputDirectory, client: client, onStatus: onStatus)
+                if first == nil {
+                    first = saved
+                    first?.totalCount = total
+                } else {
+                    first?.moreItems.append(saved)
+                }
+            } catch {
+                if total == 1 { throw error }
+                if index == total - 1 && first == nil {
+                    throw ExtractorError.notFound("Saved 0 of \(total) items from \(info.site). \(error.localizedDescription)")
+                }
+            }
+        }
+        return first!
+    }
+
+    private static func downloadItem(
+        _ item: MediaInfo,
+        unwrapped: String,
+        outputDirectory: URL,
+        client: HTTPClient,
+        onStatus: (@Sendable (String) -> Void)?
+    ) async throws -> UbitDownloadedItem {
+        var info = item
+        let isX = info.site == "X"
 
         if info.isDRM && info.formats.isEmpty {
             throw ExtractorError.drmProtected
@@ -198,11 +232,13 @@ public enum UbitLinkDownloader {
                             destination: dest,
                             headers: currentFmt.headers,
                             knownSize: currentFmt.filesize,
-                            connections: 6
+                            connections: 6,
+                            includeCookies: !isX
                         )
                         return false
                     }
-                } catch HTTPError.staleLink {
+                } catch HTTPError.staleLink where !isX {
+                    // Re-extracting selects the first stream, not necessarily this post item.
                     guard attempt < 2 else { throw HTTPError.staleLink(403) }
                     if attempt == 1 { blockedIDs.insert(currentFmt.id) }
                     try? FileManager.default.removeItem(at: dest)
@@ -317,7 +353,9 @@ public enum UbitLinkDownloader {
         let workFile = FileManager.default.temporaryDirectory.appendingPathComponent("ubit_img_\(UUID().uuidString.prefix(12)).bin")
         defer { try? FileManager.default.removeItem(at: workFile) }
 
-        let ctype = (try await client.downloadFile(url: imgURL, destination: workFile, headers: ["Referer": info.webpageURL], connections: 1) ?? "").lowercased()
+        let isX = info.site == "X"
+        let headers = isX ? TwitterExtractor.requestHeaders : ["Referer": info.webpageURL]
+        let ctype = (try await client.downloadFile(url: imgURL, destination: workFile, headers: headers, connections: 1, includeCookies: !isX) ?? "").lowercased()
         let urlExt = URL(string: imgURL)?.pathExtension.lowercased() ?? ""
         let ext: String
         if ctype.contains("png") || urlExt == "png" { ext = "png" }

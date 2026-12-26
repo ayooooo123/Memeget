@@ -221,31 +221,50 @@ public final class MemeLibraryCoordinator: ObservableObject {
 
         do {
             let targetDir = outputDirectory ?? Self.importsDirectory
-            let downloaded = try await UbitLinkDownloader.download(
+            let first = try await UbitLinkDownloader.download(
                 rawInput: rawInput,
                 outputDirectory: targetDir,
                 sessionConfiguration: sessionConfiguration
             ) { [weak self] step in
-                Task { @MainActor in self?.linkDownloadStatus = step }
+                Task { @MainActor in
+                    guard let self, self.isDownloadingLink else { return }
+                    self.linkDownloadStatus = step
+                }
             }
 
-            if let dupId = store.memeId(forContentHash: downloaded.sha256) {
-                try? FileManager.default.removeItem(at: downloaded.fileURL)
+            var firstId: Int64?
+            var saved = 0
+            var duplicates = 0
+            for index in 0...first.moreItems.count {
+                let downloaded = index == 0 ? first : first.moreItems[index - 1]
+                if let dupId = store.memeId(forContentHash: downloaded.sha256) {
+                    try? FileManager.default.removeItem(at: downloaded.fileURL)
+                    duplicates += 1
+                    if firstId == nil { firstId = dupId }
+                    continue
+                }
+
+                linkDownloadStatus = "Indexing \(downloaded.site) \(downloaded.kind)…"
+                let memeId = await indexExplicitLocalFile(
+                    downloaded.fileURL,
+                    titleHint: downloaded.title,
+                    siteHint: downloaded.site,
+                    authorHint: downloaded.author,
+                    sha256: downloaded.sha256
+                )
+                if firstId == nil { firstId = memeId }
+                saved += 1
+            }
+            if duplicates == first.totalCount {
                 linkDownloadStatus = "✓ Already in your library"
                 libraryRevision &+= 1
-                return dupId
+            } else if first.totalCount > 1 {
+                linkDownloadStatus = "Saved \(saved) of \(first.totalCount) items from \(first.site)."
+                if duplicates > 0 { linkDownloadStatus += " \(duplicates) already in your library." }
+            } else {
+                linkDownloadStatus = "✓ Saved from \(first.site)"
             }
-
-            linkDownloadStatus = "Indexing \(downloaded.site) \(downloaded.kind)…"
-            let memeId = await indexExplicitLocalFile(
-                downloaded.fileURL,
-                titleHint: downloaded.title,
-                siteHint: downloaded.site,
-                authorHint: downloaded.author,
-                sha256: downloaded.sha256
-            )
-            linkDownloadStatus = "✓ Saved from \(downloaded.site)"
-            return memeId
+            return firstId!
         } catch {
             linkDownloadStatus = ""
             linkDownloadError = error.localizedDescription

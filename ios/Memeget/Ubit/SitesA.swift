@@ -424,9 +424,10 @@ public struct RedditExtractor: SiteExtractor {
     }
 }
 
-// MARK: - X / Twitter (Syndication Token + api.vxtwitter.com Fallback, Video + GIF + Photo)
+// MARK: - X / Twitter (Video + GIF + Photo)
 
 public struct TwitterExtractor: SiteExtractor {
+    static let requestHeaders = ["User-Agent": "MemeGet/1.0 (iOS)"]
     public var name: String { "X" }
     public init() {}
 
@@ -435,128 +436,71 @@ public struct TwitterExtractor: SiteExtractor {
     }
 
     public func extract(url: URL, client: HTTPClient) async throws -> MediaInfo {
-        guard let tweetID = ExtractorUtils.firstMatch("/status(?:es)?/(\\d+)", in: url.path) else {
+        guard matches(url: url),
+              let tweetID = ExtractorUtils.firstMatch("^/(?:[^/]+|i/web)/status(?:es)?/([0-9]+)(?:/|$)", in: url.path) else {
             throw ExtractorError.notFound("No X/Twitter status ID found in URL.")
         }
 
-        let token = Self.syndicationToken(for: tweetID)
-        let syndURL = "https://cdn.syndication.twimg.com/tweet-result?id=\(tweetID)&lang=en&token=\(token)"
-        if let obj = try? await client.fetchJSON(url: syndURL, includeCookies: false) as? [String: Any],
-           obj["__typename"] as? String != "TweetTombstone",
-           obj["tombstone"] == nil,
-           let mediaDetails = obj["mediaDetails"] as? [[String: Any]], !mediaDetails.isEmpty {
-            var formats: [MediaFormat] = []
-            var firstPhoto: String?
-            var dur: Double?
-            for (mIdx, m) in mediaDetails.enumerated() {
-                if firstPhoto == nil, let p = m["media_url_https"] as? String, !p.isEmpty { firstPhoto = p }
-                if let vinfo = m["video_info"] as? [String: Any] {
-                    if let dMs = vinfo["duration_millis"] as? Double { dur = dMs / 1000.0 }
-                    for v in (vinfo["variants"] as? [[String: Any]]) ?? [] {
-                        guard let vurl = v["url"] as? String else { continue }
-                        let ct = (v["content_type"] as? String) ?? ""
-                        if ct.contains("mpegURL") || vurl.contains(".m3u8") {
-                            if let hls = try? await HLSEngine.extractFormats(client: client, playlistURL: vurl, idPrefix: "hls-\(mIdx)") {
-                                formats.append(contentsOf: hls)
-                            }
-                        } else if ct.contains("mp4") {
-                            let br = (v["bitrate"] as? Int).map(Int64.init)
-                            let h = ExtractorUtils.firstMatch("/\\d+x(\\d+)/", in: vurl).flatMap(Int.init)
-                            formats.append(MediaFormat(
-                                id: "mp4-\(h ?? mIdx)-\(br ?? 0)",
-                                url: vurl,
-                                ext: "mp4",
-                                proto: .http,
-                                vcodec: "avc1",
-                                acodec: "mp4a",
-                                height: h,
-                                bitrate: br
-                            ))
-                        }
-                    }
-                }
-            }
-            if !formats.isEmpty || firstPhoto != nil {
-                let rawText = ((obj["text"] as? String) ?? "X \(tweetID)")
-                    .replacingOccurrences(of: "\\s*https://t\\.co/\\S+", with: "", options: .regularExpression)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                let user = (obj["user"] as? [String: Any])
-                let author = (user?["screen_name"] as? String) ?? (user?["name"] as? String)
-                return MediaInfo(
-                    id: tweetID,
-                    title: rawText.isEmpty ? "X \(tweetID)" : String(rawText.prefix(100)),
-                    site: "X",
-                    webpageURL: "https://x.com/i/status/\(tweetID)",
-                    author: author,
-                    duration: dur,
-                    thumbnail: firstPhoto,
-                    formats: formats,
-                    imageFallbackURL: formats.isEmpty ? firstPhoto.map { "\($0)?name=large" } : nil,
-                    preferredFileStem: "tweet_\(tweetID)"
-                )
-            }
+        let missing = ExtractorError.notFound("This X post does not exist, is private, or is restricted.")
+        let data: Data
+        do {
+            (data, _) = try await client.fetchData(
+                url: "https://api.vxtwitter.com/Twitter/status/\(tweetID)",
+                headers: Self.requestHeaders,
+                includeCookies: false
+            )
+        } catch HTTPError.status(404, _) {
+            throw missing
+        } catch HTTPError.status(let code, _) {
+            throw ExtractorError.unsupported("X links cannot be read right now (HTTP \(code)). Try again later.")
+        } catch {
+            throw ExtractorError.unsupported("X links cannot be read right now. Try again later.")
         }
 
-        if let vx = try? await client.fetchJSON(url: "https://api.vxtwitter.com/Twitter/status/\(tweetID)", includeCookies: false) as? [String: Any],
-           let extMedia = vx["media_extended"] as? [[String: Any]] {
-            var formats: [MediaFormat] = []
-            var firstPhoto: String?
-            var thumb: String?
-            var dur: Double?
-            for (idx, m) in extMedia.enumerated() {
-                guard let vurl = m["url"] as? String, !vurl.isEmpty else { continue }
-                let tp = (m["type"] as? String) ?? ""
-                if tp == "video" || tp == "gif" {
-                    if thumb == nil { thumb = m["thumbnail_url"] as? String }
-                    if dur == nil, let dMs = m["duration_millis"] as? Double { dur = dMs / 1000.0 }
-                    let sz = m["size"] as? [String: Any]
-                    formats.append(MediaFormat(
-                        id: "mp4-\(idx)",
-                        url: vurl,
-                        ext: "mp4",
-                        proto: .http,
-                        vcodec: "avc1",
-                        acodec: "mp4a",
-                        width: sz?["width"] as? Int,
-                        height: sz?["height"] as? Int
-                    ))
-                } else if tp == "image" && firstPhoto == nil {
-                    firstPhoto = vurl
-                }
-            }
-            if !formats.isEmpty || firstPhoto != nil {
-                let txt = ((vx["text"] as? String) ?? "X \(tweetID)").trimmingCharacters(in: .whitespacesAndNewlines)
-                return MediaInfo(
-                    id: tweetID,
-                    title: txt.isEmpty ? "X \(tweetID)" : String(txt.prefix(100)),
-                    site: "X",
-                    webpageURL: "https://x.com/i/status/\(tweetID)",
-                    author: vx["user_screen_name"] as? String,
-                    duration: dur,
-                    thumbnail: thumb ?? firstPhoto,
-                    formats: formats,
-                    imageFallbackURL: formats.isEmpty ? firstPhoto : nil,
-                    preferredFileStem: "tweet_\(tweetID)"
-                )
+        // Missing and restricted posts can return an HTML page with HTTP 200.
+        guard let post = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw missing
+        }
+        let text = (post["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = text.isEmpty ? "X \(tweetID)" : String(text.prefix(100))
+        let author = post["user_screen_name"] as? String
+        var first: MediaInfo?
+        for media in post["media_extended"] as? [[String: Any]] ?? [] {
+            guard let type = media["type"] as? String, ["image", "video", "gif"].contains(type),
+                  let source = media["url"] as? String, !source.isEmpty else { continue }
+
+            let id = first.map { "\(tweetID)_\($0.moreItems.count + 2)" } ?? tweetID
+            let isImage = type == "image"
+            let size = media["size"] as? [String: Any]
+            let item = MediaInfo(
+                id: id,
+                title: title,
+                site: name,
+                webpageURL: "https://x.com/i/status/\(tweetID)",
+                author: author,
+                duration: (media["duration_millis"] as? Double).map { $0 / 1000 },
+                thumbnail: media["thumbnail_url"] as? String ?? (isImage ? source : nil),
+                formats: isImage ? [] : [MediaFormat(
+                    id: "mp4-\(id)",
+                    url: source,
+                    vcodec: "avc1",
+                    acodec: "mp4a",
+                    width: size?["width"] as? Int,
+                    height: size?["height"] as? Int,
+                    headers: Self.requestHeaders
+                )],
+                imageFallbackURL: isImage ? source : nil,
+                preferredFileStem: "tweet_\(id)"
+            )
+            if first == nil {
+                first = item
+            } else {
+                first?.moreItems.append(item)
             }
         }
-
-        throw ExtractorError.notFound("No video or image found in X post \(tweetID).")
-    }
-
-    public static func syndicationToken(for id: String) -> String {
-        guard let d = Double(id) else { return "0" }
-        let val = (d / 1e15) * Double.pi
-        let intPart = Int(val)
-        var frac = val - Double(intPart)
-        let digits = Array("0123456789abcdefghijklmnopqrstuvwxyz")
-        var out = String(intPart, radix: 36)
-        for _ in 0..<10 {
-            frac *= 36
-            let dIdx = max(0, min(35, Int(frac)))
-            out.append(digits[dIdx])
-            frac -= Double(dIdx)
+        guard let first else {
+            throw ExtractorError.notFound("This X post has no image or video.")
         }
-        return out.replacingOccurrences(of: "0", with: "")
+        return first
     }
 }
