@@ -194,6 +194,173 @@ final class UbitVideoDownloadTests: XCTestCase {
         return (resp, bytes)
     }
 
+    private func extractX(_ link: String, body: String, status: Int = 200) async throws -> MediaInfo {
+        MockUbitURLProtocol.handler = { req in
+            // No syndication, fallback page, or other lookup may receive the ID.
+            XCTAssertEqual(req.url?.absoluteString, "https://api.vxtwitter.com/Twitter/status/123")
+            XCTAssertEqual(req.value(forHTTPHeaderField: "User-Agent"), "MemeGet/1.0 (iOS)")
+            XCTAssertNil(req.value(forHTTPHeaderField: "Cookie"))
+            XCTAssertNil(req.value(forHTTPHeaderField: "Referer"))
+            XCTAssertNil(req.value(forHTTPHeaderField: "Origin"))
+            let response = HTTPURLResponse(url: req.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+            return (response, Data(body.utf8))
+        }
+        defer { MockUbitURLProtocol.handler = nil }
+        let vault = CookieVault(entries: [CookieEntry(domain: "vxtwitter.com", name: "test", value: "private")])
+        let client = HTTPClient(cookies: vault, sessionConfiguration: mockSessionConfig())
+        return try await ExtractorRegistry.extract(url: link, client: client)
+    }
+
+    func testXSinglePhotoUsesOnlyCookielessAppRequestForStatusLinks() async throws {
+        let body = #"{"media_extended":[{"type":"image","url":"https://pbs.twimg.com/one.jpg"}]}"#
+        for link in [
+            "https://x.com/a/status/123",
+            "https://WWW.X.COM/i/status/123#fragment",
+            "https://mobile.twitter.com/a/statuses/123/photo/1?s=20",
+            "https://twitter.com/i/web/status/123?t=abc",
+        ] {
+            let info = try await extractX(link, body: body)
+            XCTAssertEqual(info.id, "123")
+            XCTAssertEqual(info.preferredFileStem, "tweet_123")
+            XCTAssertEqual(info.imageFallbackURL, "https://pbs.twimg.com/one.jpg")
+            XCTAssertTrue(info.formats.isEmpty)
+            XCTAssertTrue(info.moreItems.isEmpty)
+        }
+        XCTAssertFalse(TwitterExtractor().matches(url: URL(string: "https://notx.com/a/status/1")!))
+    }
+
+    func testXFourPhotosKeepPostOrderAndNames() async throws {
+        let body = """
+        {"media_extended":[
+          {"type":"image","url":"https://pbs.twimg.com/d.jpg"},
+          {"type":"image","url":"https://pbs.twimg.com/a.jpg"},
+          {"type":"image","url":"https://pbs.twimg.com/c.jpg"},
+          {"type":"image","url":"https://pbs.twimg.com/b.jpg"}
+        ]}
+        """
+        let first = try await extractX("https://x.com/a/status/123/photo/1", body: body)
+        let items = [first] + first.moreItems
+        XCTAssertEqual(items.map(\.id), ["123", "123_2", "123_3", "123_4"])
+        XCTAssertEqual(items.compactMap(\.preferredFileStem), ["tweet_123", "tweet_123_2", "tweet_123_3", "tweet_123_4"])
+        XCTAssertEqual(items.compactMap(\.imageFallbackURL), ["d", "a", "c", "b"].map { "https://pbs.twimg.com/\($0).jpg" })
+    }
+
+    func testXPhotoAndVideoDownloadAsSeparateFiles() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let video = try buildSyntheticMP4(dir: dir, name: "src.mp4", kind: .video, payloadA: Data([1]), payloadB: Data([2]))
+        let photo = Data("photo".utf8)
+        MockUbitURLProtocol.handler = { req in
+            let url = req.url!
+            XCTAssertNil(req.value(forHTTPHeaderField: "Cookie"))
+            XCTAssertNil(req.value(forHTTPHeaderField: "Referer"))
+            XCTAssertNil(req.value(forHTTPHeaderField: "Origin"))
+            switch url.host {
+            case "api.vxtwitter.com":
+                let json = #"{"media_extended":[{"type":"image","url":"https://pbs.twimg.com/a.jpg"},{"type":"video","url":"https://video.twimg.com/b.mp4"}]}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            case "pbs.twimg.com":
+                let headers = ["Content-Type": "image/jpeg", "Set-Cookie": "test=private; Path=/"]
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!, photo)
+            case "video.twimg.com":
+                return self.serveRange(request: req, url: url, bytes: video, contentType: "video/mp4")
+            default:
+                XCTFail("Unexpected request to \(url)")
+                throw URLError(.badURL)
+            }
+        }
+        defer { MockUbitURLProtocol.handler = nil }
+        let first = try await UbitLinkDownloader.download(
+            rawInput: "https://x.com/a/status/123", outputDirectory: dir, sessionConfiguration: mockSessionConfig()
+        )
+        XCTAssertEqual(first.fileName, "tweet_123.jpg")
+        XCTAssertEqual(try Data(contentsOf: first.fileURL), photo)
+        let second = try XCTUnwrap(first.moreItems.first)
+        XCTAssertEqual(second.fileName, "tweet_123_2.mp4")
+        XCTAssertEqual(try Data(contentsOf: second.fileURL), video)
+    }
+
+    func testXVideosNeverCompeteAsFormats() async throws {
+        let body = """
+        {"text":"Clips","user_screen_name":"alice","media_extended":[
+          {"type":"video","url":"https://video.twimg.com/a.mp4","duration_millis":1250,"size":{"width":640,"height":360}},
+          {"type":"video","url":"https://video.twimg.com/b.mp4","duration_millis":3000,"size":{"width":1920,"height":1080}}
+        ]}
+        """
+        let first = try await extractX("https://x.com/a/status/123", body: body)
+        let second = try XCTUnwrap(first.moreItems.first)
+        XCTAssertEqual(first.formats.map(\.url), ["https://video.twimg.com/a.mp4"])
+        XCTAssertEqual(second.formats.map(\.url), ["https://video.twimg.com/b.mp4"])
+        XCTAssertEqual(first.duration, 1.25)
+        XCTAssertEqual(second.duration, 3)
+        XCTAssertEqual(first.formats.first?.width, 640)
+        XCTAssertEqual(second.formats.first?.height, 1080)
+        XCTAssertEqual(second.author, "alice")
+    }
+
+    func testXMissingEmptyAndRefusedAreDifferentErrors() async throws {
+        for (status, body, expected) in [
+            (200, "<html>Unavailable</html>", "private"),
+            (404, "Not found", "restricted"),
+            (200, #"{"text":"Just text"}"#, "no image or video"),
+            (403, "<html>Forbidden</html>", "HTTP 403"),
+        ] {
+            do {
+                _ = try await extractX("https://x.com/a/status/123", body: body, status: status)
+                XCTFail("Expected an error for \(body)")
+            } catch let error as ExtractorError {
+                XCTAssertTrue(error.localizedDescription.contains(expected), error.localizedDescription)
+                if status == 403 {
+                    XCTAssertTrue(error.localizedDescription.contains("Try again later"))
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testXImportKeepsFilesOnBothSidesOfFailedVideoAndDeduplicates() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let a = try buildSyntheticMP4(dir: dir, name: "a.mp4", kind: .video, payloadA: Data([1]), payloadB: Data([2]))
+        let b = try buildSyntheticMP4(dir: dir, name: "b.mp4", kind: .video, payloadA: Data([3]), payloadB: Data([4]))
+        MockUbitURLProtocol.handler = { req in
+            let url = req.url!
+            switch url.path {
+            case "/Twitter/status/123":
+                let json = """
+                {"media_extended":[
+                  {"type":"video","url":"https://video.twimg.com/a.mp4"},
+                  {"type":"video","url":"https://video.twimg.com/blocked.mp4"},
+                  {"type":"gif","url":"https://video.twimg.com/b.mp4"}
+                ]}
+                """
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            case "/blocked.mp4":
+                return (HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil)!, Data())
+            case "/a.mp4", "/b.mp4":
+                return self.serveRange(request: req, url: url, bytes: url.path == "/a.mp4" ? a : b, contentType: "video/mp4")
+            default:
+                XCTFail("Unexpected request to \(url)")
+                throw URLError(.badURL)
+            }
+        }
+        defer { MockUbitURLProtocol.handler = nil }
+        let engine = IosInferenceEngine(downloader: ModelDownloadManager(modelsDir: dir.appendingPathComponent("models")))
+        let store = try SqliteMemeStore(databaseURL: dir.appendingPathComponent("test.db"), bridge: engine.bridge)
+        let coordinator = MemeLibraryCoordinator(store: store, engine: engine, cloud: IosCloudAssistant(store: store))
+        let imports = dir.appendingPathComponent("imports")
+        let first = try await coordinator.importSharedLink("https://x.com/a/status/123", outputDirectory: imports, sessionConfiguration: mockSessionConfig())
+        XCTAssertEqual(store.countMemes(), 2)
+        XCTAssertTrue(coordinator.linkDownloadStatus.contains("Saved 2 of 3"))
+        XCTAssertEqual(try Data(contentsOf: imports.appendingPathComponent("tweet_123_3.mp4")), b)
+        let again = try await coordinator.importSharedLink("https://x.com/a/status/123", outputDirectory: imports, sessionConfiguration: mockSessionConfig())
+        XCTAssertEqual(again, first)
+        XCTAssertEqual(store.countMemes(), 2)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: imports.path).sorted(), ["tweet_123.mp4", "tweet_123_3.mp4"])
+    }
+
     func testYouTubeAdaptiveVideoAndAudioMuxIntoFastStartMP4() async throws {
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ubit_ios_yt_\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)

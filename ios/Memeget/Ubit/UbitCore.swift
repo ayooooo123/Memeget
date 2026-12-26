@@ -184,6 +184,7 @@ public struct MediaInfo: Codable, Sendable {
     public var entries: [PlaylistEntry]
     public var imageFallbackURL: String?
     public var preferredFileStem: String?
+    public var moreItems: [MediaInfo]
 
     public init(
         id: String,
@@ -203,7 +204,8 @@ public struct MediaInfo: Codable, Sendable {
         chapters: [Chapter] = [],
         entries: [PlaylistEntry] = [],
         imageFallbackURL: String? = nil,
-        preferredFileStem: String? = nil
+        preferredFileStem: String? = nil,
+        moreItems: [MediaInfo] = []
     ) {
         self.id = id
         self.title = title
@@ -223,6 +225,7 @@ public struct MediaInfo: Codable, Sendable {
         self.entries = entries
         self.imageFallbackURL = imageFallbackURL
         self.preferredFileStem = preferredFileStem
+        self.moreItems = moreItems
     }
 }
 
@@ -609,8 +612,11 @@ public final class HTTPClient: @unchecked Sendable {
         if let headers {
             for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         }
-        if includeCookies, req.value(forHTTPHeaderField: "Cookie") == nil,
-           let cookieStr = cookies.cookieHeader(for: u) {
+        if !includeCookies {
+            req.httpShouldHandleCookies = false
+            req.setValue(nil, forHTTPHeaderField: "Cookie")
+        } else if req.value(forHTTPHeaderField: "Cookie") == nil,
+                  let cookieStr = cookies.cookieHeader(for: u) {
             req.setValue(cookieStr, forHTTPHeaderField: "Cookie")
         }
         return req
@@ -633,7 +639,7 @@ public final class HTTPClient: @unchecked Sendable {
                 guard let http = resp as? HTTPURLResponse else {
                     throw HTTPError.badURL(url)
                 }
-                if let reqURL = req.url {
+                if includeCookies, let reqURL = req.url {
                     cookies.record(response: http, requestedURL: reqURL)
                 }
                 if Int64(data.count) > maxDownloadBytes {
@@ -696,13 +702,13 @@ public final class HTTPClient: @unchecked Sendable {
         return data
     }
 
-    private func probeRemote(url: String, headers: [String: String]?) async throws -> (totalSize: Int64?, acceptsRanges: Bool, etag: String?, contentType: String?) {
+    private func probeRemote(url: String, headers: [String: String]?, includeCookies: Bool) async throws -> (totalSize: Int64?, acceptsRanges: Bool, etag: String?, contentType: String?) {
         var hdrs = headers ?? [:]
         hdrs["Range"] = "bytes=0-0"
-        let req = try makeRequest(url: url, headers: hdrs)
+        let req = try makeRequest(url: url, headers: hdrs, includeCookies: includeCookies)
         let (_, resp) = try await session.data(for: req)
         guard let http = resp as? HTTPURLResponse else { return (nil, false, nil, nil) }
-        if let reqURL = req.url {
+        if includeCookies, let reqURL = req.url {
             cookies.record(response: http, requestedURL: reqURL)
         }
         if http.statusCode == 403 || http.statusCode == 410 {
@@ -729,12 +735,13 @@ public final class HTTPClient: @unchecked Sendable {
         headers: [String: String]? = nil,
         knownSize: Int64? = nil,
         connections: Int = 6,
+        includeCookies: Bool = true,
         onProgress: (@Sendable (Int64, Int64) -> Void)? = nil
     ) async throws -> String? {
         try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
         let partURL = destination.appendingPathExtension("part")
 
-        let probe = try await probeRemote(url: url, headers: headers)
+        let probe = try await probeRemote(url: url, headers: headers, includeCookies: includeCookies)
         let totalSize = probe.totalSize ?? knownSize
         if let totalSize, totalSize > maxDownloadBytes {
             throw HTTPError.sizeExceeded(maxDownloadBytes)
@@ -746,6 +753,7 @@ public final class HTTPClient: @unchecked Sendable {
                 partURL: partURL,
                 destination: destination,
                 headers: headers,
+                includeCookies: includeCookies,
                 onProgress: onProgress
             )
             return ct ?? probe.contentType
@@ -776,6 +784,7 @@ public final class HTTPClient: @unchecked Sendable {
                                 initialRange: claim.range,
                                 url: url,
                                 headers: headers,
+                                includeCookies: includeCookies,
                                 fd: fd,
                                 totalSize: total,
                                 workQueue: workQueue,
@@ -802,6 +811,7 @@ public final class HTTPClient: @unchecked Sendable {
         initialRange: ByteRange,
         url: String,
         headers: [String: String]?,
+        includeCookies: Bool,
         fd: Int32,
         totalSize: Int64,
         workQueue: WorkStealingQueue,
@@ -817,7 +827,7 @@ public final class HTTPClient: @unchecked Sendable {
             let reqEnd = (maxWindowBytes == Int64.max) ? origEnd : min(origEnd, curStart + maxWindowBytes - 1)
             var hdrs = headers ?? [:]
             hdrs["Range"] = "bytes=\(curStart)-\(reqEnd)"
-            let req = try makeRequest(url: url, headers: hdrs)
+            let req = try makeRequest(url: url, headers: hdrs, includeCookies: includeCookies)
             let (data, resp) = try await session.data(for: req)
             guard let http = resp as? HTTPURLResponse else {
                 await workQueue.failWorker(workerID: workerID)
@@ -857,12 +867,13 @@ public final class HTTPClient: @unchecked Sendable {
         partURL: URL,
         destination: URL,
         headers: [String: String]?,
+        includeCookies: Bool,
         onProgress: (@Sendable (Int64, Int64) -> Void)?
     ) async throws -> String? {
-        let req = try makeRequest(url: url, headers: headers)
+        let req = try makeRequest(url: url, headers: headers, includeCookies: includeCookies)
         let (data, resp) = try await session.data(for: req)
         guard let http = resp as? HTTPURLResponse else { throw HTTPError.badURL(url) }
-        if let reqURL = req.url {
+        if includeCookies, let reqURL = req.url {
             cookies.record(response: http, requestedURL: reqURL)
         }
         if http.statusCode == 403 || http.statusCode == 410 {
