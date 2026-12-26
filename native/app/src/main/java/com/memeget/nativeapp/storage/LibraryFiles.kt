@@ -49,6 +49,11 @@ import java.io.InputStream
 import java.util.Locale
 import java.util.zip.ZipInputStream
 
+internal fun Intent.sharedLink(): String? = LinkResolver.extractUrl(
+    getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString(),
+    getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString(),
+)
+
 internal class LibraryFiles(
     private val context: Context,
     private val store: LibraryStore
@@ -458,7 +463,7 @@ internal class LibraryFiles(
         val isLinkShare = intent.action == Intent.ACTION_SEND &&
             intent.data == null &&
             !intent.hasExtra(Intent.EXTRA_STREAM) &&
-            LinkResolver.extractUrl(intent.getStringExtra(Intent.EXTRA_TEXT), intent.getStringExtra(Intent.EXTRA_SUBJECT)) != null
+            intent.sharedLink() != null
 
         val appCtx = context.applicationContext
         KeepAliveLease.acquire(
@@ -484,11 +489,14 @@ internal class LibraryFiles(
             }
             try {
                 val before = store.countAll()
-                val ids = importIntent(intent, progressCb)
+                var partial: String? = null
+                val ids = importIntent(intent, progressCb) { partial = it }
                 if (ids.isNotEmpty()) {
-                    val added = store.countAll() - before
-                    val duplicates = (ids.distinct().size - added).coerceAtLeast(0)
-                    val msg = buildIntakeMessage(added, duplicates)
+                    val msg = partial?.also(::reportImportProblem) ?: run {
+                        val added = store.countAll() - before
+                        val duplicates = (ids.distinct().size - added).coerceAtLeast(0)
+                        buildIntakeMessage(added, duplicates)
+                    }
                     // Start coordinator BEFORE releasing KeepAliveLease so holders goes 1 -> 2 -> 1 seamlessly.
                     onSaved(ids)
                     Handler(Looper.getMainLooper()).post {
@@ -499,8 +507,7 @@ internal class LibraryFiles(
                 throw cancelled
             } catch (failure: Exception) {
                 val errMsg = failure.message ?: "The selected media could not be imported. Already saved items remain in the library."
-                val nextId = mutableImportStatus.value.id + 1
-                mutableImportStatus.value = ImportStatus(id = nextId, running = false, outcome = errMsg, failed = true)
+                reportImportProblem(errMsg)
                 Handler(Looper.getMainLooper()).post {
                     Toast.makeText(appCtx, "Link download failed: $errMsg", Toast.LENGTH_LONG).show()
                 }
@@ -508,6 +515,10 @@ internal class LibraryFiles(
                 KeepAliveLease.release(appCtx)
             }
         }
+    }
+
+    private fun reportImportProblem(message: String) {
+        mutableImportStatus.update { ImportStatus(id = it.id + 1, outcome = message, failed = true) }
     }
 
     fun startLinkImport(
@@ -533,6 +544,7 @@ internal class LibraryFiles(
     suspend fun importIntent(
         intent: Intent,
         onProgress: ((downloadedBytes: Long, totalBytes: Long, stage: String) -> Unit)? = null,
+        onPartial: (String) -> Unit = ::reportImportProblem,
     ): List<Long> = withContext(Dispatchers.IO) {
         val action = intent.action
         val type = intent.type
@@ -549,11 +561,9 @@ internal class LibraryFiles(
                 if (streamUri != null) {
                     return@withContext intakeGate.withLock { importUriLocked(streamUri, type, trustManifestMetadata = false, fromExternalShare = true) }
                 }
-                val text = intent.getStringExtra(Intent.EXTRA_TEXT)
-                val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)
-                val url = LinkResolver.extractUrl(text, subject)
+                val url = intent.sharedLink()
                 if (url != null) {
-                    return@withContext importLink(url, onProgress)
+                    return@withContext importLink(url, onProgress, onPartial)
                 }
                 emptyList()
             }
@@ -578,19 +588,18 @@ internal class LibraryFiles(
     suspend fun importLink(
         text: String,
         onProgress: ((downloadedBytes: Long, totalBytes: Long, stage: String) -> Unit)? = null,
-    ): List<Long> = intakeGate.withLock { importLinkLocked(text, onProgress) }
+        onPartial: (String) -> Unit = ::reportImportProblem,
+    ): List<Long> = intakeGate.withLock { importLinkLocked(text, onProgress, onPartial) }
 
     private suspend fun importLinkLocked(
         text: String,
-        onProgress: ((downloadedBytes: Long, totalBytes: Long, stage: String) -> Unit)? = null,
+        onProgress: ((Long, Long, String) -> Unit)?,
+        onPartial: (String) -> Unit,
     ): List<Long> = withContext(Dispatchers.IO) {
         val url = LinkResolver.extractUrl(text) ?: throw IllegalArgumentException("No valid link found in input")
-        val downloaded = LinkResolver.downloadUrl(url, context.cacheDir, onProgress = onProgress)
-        try {
-            val duplicate = LibraryContent().find(downloaded.sha256, downloaded.file.length())
-            if (duplicate != null) {
-                return@withContext listOf(duplicate)
-            }
+        val library = LibraryContent()
+        LinkResolver.importItems(url, context.cacheDir, onProgress = onProgress, onPartial = onPartial) { downloaded ->
+            library.find(downloaded.sha256, downloaded.file.length())?.let { return@importItems it }
 
             val folders = store.folders()
             val targetFolder = folders.firstOrNull()
@@ -627,9 +636,9 @@ internal class LibraryFiles(
                 modifiedAt = System.currentTimeMillis(),
                 contentHash = downloaded.sha256
             )
-            listOf(id)
-        } finally {
-            downloaded.file.delete()
+            check(id > 0) { "Could not add the downloaded file to the library." }
+            library.add(downloaded.sha256, id)
+            id
         }
     }
 
