@@ -1,5 +1,6 @@
 package com.memeget.nativeapp
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
@@ -10,6 +11,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -19,22 +21,28 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import com.memeget.nativeapp.ui.MemegetIcons
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -50,6 +58,16 @@ import androidx.compose.ui.unit.toSize
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.isTraversalGroup
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.traversalIndex
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -278,11 +296,10 @@ internal fun MemeBrowser(
     var sprites by remember { mutableStateOf<List<MorphSprite>>(emptyList()) }
     var origin by remember { mutableStateOf(Offset.Zero) }
     val folderBounds = remember { mutableStateMapOf<String, Rect>() }
-    var burstFolder by remember { mutableStateOf<MemeFolder?>(null) }
+    var openingFrom by remember { mutableStateOf<Any?>(null) }
     // Set for the whole morph, including the frames spent laying out the shelf before any tile moves.
     var morphTarget by remember { mutableStateOf<BrowseMode?>(null) }
     val currentMemesKey by rememberUpdatedState(memesKey)
-    val currentMemes by rememberUpdatedState(memes)
     val currentFolders by rememberUpdatedState(folders)
     val currentOpenFolderKey by rememberUpdatedState(openFolderKey)
     val currentOnSettled by rememberUpdatedState(onSettled)
@@ -325,44 +342,52 @@ internal fun MemeBrowser(
     LaunchedEffect(mode) {
         if (mode == BrowseMode.Grid) return@LaunchedEffect
         if (mode == shownMode) {
-            // Switched back before a morph finished: its tiles are gone, so just bring the shelf back to where it was.
+            // Back during a load or morph, or a return from the grid's empty state.
+            if (mode == BrowseMode.Folders && currentOpenFolderKey != null) currentOnSettled(mode)
             progress.animateTo(if (mode == BrowseMode.Folders) 1f else 0f, tween(MORPH_MILLIS / 3))
             return@LaunchedEffect
         }
-        morphTo(mode)
-    }
-    LaunchedEffect(burstFolder) {
-        val folder = burstFolder ?: return@LaunchedEffect
-        val before = currentMemesKey
-        // Burst once the folder's memes are on the board; a slow load just switches.
-        withTimeoutOrNull(1_500) {
-            snapshotFlow { currentMemesKey != before }.first { it }
+        if (mode == BrowseMode.Canvas && currentOpenFolderKey != null) {
+            // Changing mode cancels this wait and the morph together. Neither can navigate later.
+            withTimeoutOrNull(1_500) {
+                snapshotFlow { currentMemesKey != openingFrom || currentOpenFolderKey == null }.first { it }
+            }
         }
-        morphTo(BrowseMode.Canvas, only = folder.key)
-        burstFolder = null
-        onModeChange(BrowseMode.Canvas)
+        morphTo(mode, only = currentOpenFolderKey.takeIf { mode == BrowseMode.Canvas })
     }
 
     val morphing = morphTarget != null
     // The canvas stays up until its tiles have been handed to the morph, then the copies take over.
     val showCanvas = shownMode == BrowseMode.Canvas && sprites.isEmpty()
 
+    val shelfActive = mode == BrowseMode.Folders && shownMode == mode && !morphing
+    val folder = openFolderKey?.let { key -> folders?.firstOrNull { it.key == key } }
     Box(
-        modifier = modifier.onGloballyPositioned { origin = it.positionInRoot() },
+        modifier = modifier
+            .onGloballyPositioned { origin = it.positionInRoot() }
+            .semantics {
+                isTraversalGroup = true
+                paneTitle = when {
+                    mode == BrowseMode.Folders -> "Folders"
+                    folder != null -> "Folder: ${folder.label}"
+                    else -> "Canvas"
+                }
+            },
     ) {
-        // Always laid out, under the canvas: the morph needs every folder's place before the first tile moves.
+        // Keep measuring the shelf for the morph, but don't offer its hidden controls.
         FolderShelf(
             folders = folders,
-            onOpen = { folder ->
-                if (!morphing && burstFolder == null) {
-                    burstFolder = folder
-                    onOpenFolder(folder)
-                }
+            active = shelfActive,
+            onOpen = { selected ->
+                openingFrom = memesKey
+                onOpenFolder(selected)
+                onModeChange(BrowseMode.Canvas)
             },
             onFolderBounds = { key, rect -> folderBounds[key] = rect },
             bottomInset = bottomInset,
             modifier = Modifier
                 .fillMaxSize()
+                .then(if (shelfActive) Modifier else Modifier.clearAndSetSemantics {})
                 .graphicsLayer {
                     // Fades in over the second half of the morph, as the tiles land.
                     val shown = ((progress.value - 0.45f) / 0.55f).coerceIn(0f, 1f)
@@ -393,8 +418,8 @@ internal fun MemeBrowser(
             )
         }
         if (sprites.isNotEmpty()) MorphOverlay(sprites, progress = { progress.value })
-        if (showCanvas && openFolderKey != null) {
-            val folder = folders?.firstOrNull { it.key == openFolderKey }
+        val canvasActive = showCanvas && mode == BrowseMode.Canvas && !morphing
+        if (canvasActive && openFolderKey != null) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -407,7 +432,8 @@ internal fun MemeBrowser(
                         .clip(RoundedCornerShape(50))
                         .background(MemegetColors.Surface.copy(alpha = 0.9f))
                         .border(1.dp, MemegetColors.Border, RoundedCornerShape(50))
-                        .clickable { onBackToFolders() }
+                        .clickable(role = Role.Button, onClickLabel = "Return to folders", onClick = onBackToFolders)
+                        .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                         .padding(start = 8.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
                 ) {
                     Icon(MemegetIcons.ArrowBack, contentDescription = "Back to folders", tint = MemegetColors.TextPrimary, modifier = Modifier.size(16.dp))
@@ -422,21 +448,81 @@ internal fun MemeBrowser(
                     )
                 }
                 if (onCheckFolder != null) {
-                    Text(
-                        text = "✓✗ Check",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = MemegetColors.Background,
+                    Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .clip(RoundedCornerShape(50))
                             .background(MemegetColors.Volt)
-                            .clickable(onClick = onCheckFolder)
+                            .clickable(role = Role.Button, onClickLabel = "Check folder labels", onClick = onCheckFolder)
+                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                             .padding(horizontal = 12.dp, vertical = 7.dp),
-                    )
+                    ) {
+                        Text(
+                            text = "Check",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = MemegetColors.Background,
+                        )
+                    }
                 }
             }
         }
-        Box(Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp)) { bottomBar() }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 12.dp)
+                .semantics {
+                    isTraversalGroup = true
+                    // Make switching modes reachable before traversing the entire shelf.
+                    traversalIndex = -1f
+                },
+        ) {
+            bottomBar()
+            if (canvasActive && memes.isNotEmpty() && globeState.layoutKey == memesKey) {
+                GlobeZoomButton(globeState)
+            }
+        }
+    }
+}
+
+@Composable
+private fun GlobeZoomButton(state: MemeGlobeState) {
+    val scope = rememberCoroutineScope()
+    // Recompose only when the action changes, not for every frame of a pinch or fly-in.
+    val zoomed by remember(state) {
+        derivedStateOf {
+            if (state.gridMemes.isEmpty() || state.needsPlacement || state.cell <= 0f || state.fitCell <= 0f) null
+            else state.cell > state.fitCell
+        }
+    }
+    fun showGlobe() {
+        state.stopMotion()
+        state.place()
+    }
+    BackHandler(enabled = LocalLibraryActive.current && zoomed == true, onBack = ::showGlobe)
+    val zoomedIn = zoomed ?: return
+
+    IconButton(
+        onClick = {
+            if (zoomedIn) showGlobe() else state.flyTo(scope, state.centerU, state.centerV)
+        },
+        modifier = Modifier
+            .size(48.dp)
+            .clip(RoundedCornerShape(50))
+            .background(MemegetColors.Surface.copy(alpha = 0.92f))
+            .border(1.dp, MemegetColors.Border, RoundedCornerShape(50))
+            .semantics {
+                contentDescription = if (zoomedIn) "Zoom out to globe" else "Zoom in to gallery"
+                stateDescription = if (zoomedIn) "Zoomed in" else "Whole globe"
+            },
+    ) {
+        if (zoomedIn) {
+            Box(Modifier.size(width = 16.dp, height = 2.dp).background(MemegetColors.TextPrimary))
+        } else {
+            Icon(MemegetIcons.Add, contentDescription = null, tint = MemegetColors.TextPrimary, modifier = Modifier.size(20.dp))
+        }
     }
 }
 
@@ -454,7 +540,7 @@ private fun MorphOverlay(sprites: List<MorphSprite>, progress: () -> Float) {
                 }
             }
         },
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize().clearAndSetSemantics {},
     ) { measurables, constraints ->
         val placeables = measurables.mapIndexed { i, m -> m.measure(Constraints.fixed(sprites[i].width, sprites[i].height)) }
         layout(constraints.maxWidth, constraints.maxHeight) {
@@ -495,29 +581,37 @@ private fun MorphOverlay(sprites: List<MorphSprite>, progress: () -> Float) {
 @Composable
 private fun FolderShelf(
     folders: List<MemeFolder>?,
+    active: Boolean,
     onOpen: (MemeFolder) -> Unit,
     onFolderBounds: (String, Rect) -> Unit,
     bottomInset: Dp,
     modifier: Modifier = Modifier,
 ) {
-    Box(modifier = modifier.background(MemegetColors.Background)) {
+    val scroll = rememberScrollState()
+    BoxWithConstraints(modifier = modifier.background(MemegetColors.Background)) {
+        val cellWidth = 100.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val columns = ((maxWidth - 24.dp) / cellWidth).toInt().coerceIn(1, 3)
         when {
             folders == null -> CircularProgressIndicator(
                 color = MemegetColors.Volt,
                 strokeWidth = 2.dp,
-                modifier = Modifier.align(Alignment.Center).size(24.dp),
+                modifier = Modifier.align(Alignment.Center).size(24.dp).semantics { contentDescription = "Loading folders" },
             )
             folders.isEmpty() -> Text(
                 text = "No folders yet. Tags from indexing and the labels you teach become folders.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MemegetColors.TextSecondary,
                 textAlign = TextAlign.Center,
-                modifier = Modifier.align(Alignment.Center).padding(32.dp),
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .verticalScroll(rememberScrollState(), enabled = active)
+                    .padding(bottom = bottomInset)
+                    .padding(24.dp),
             )
             else -> Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(scroll, enabled = active)
                     .padding(PaddingValues(start = 12.dp, end = 12.dp, top = 8.dp, bottom = bottomInset + 16.dp)),
                 verticalArrangement = Arrangement.spacedBy(18.dp),
             ) {
@@ -528,14 +622,14 @@ private fun FolderShelf(
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                         color = MemegetColors.TextSecondary,
-                        modifier = Modifier.padding(start = 6.dp, top = 6.dp),
+                        modifier = Modifier.padding(start = 6.dp, top = 6.dp).semantics { heading() },
                     )
-                    inKind.chunked(3).forEach { row ->
+                    inKind.chunked(columns).forEach { row ->
                         Row(modifier = Modifier.fillMaxWidth()) {
                             row.forEach { folder ->
-                                FolderCell(folder, onOpen, onFolderBounds, Modifier.weight(1f))
+                                FolderCell(folder, active, onOpen, onFolderBounds, Modifier.weight(1f))
                             }
-                            repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
+                            repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
                         }
                     }
                 }
@@ -545,13 +639,20 @@ private fun FolderShelf(
 }
 
 @Composable
-private fun FolderCell(folder: MemeFolder, onOpen: (MemeFolder) -> Unit, onFolderBounds: (String, Rect) -> Unit, modifier: Modifier) {
+private fun FolderCell(folder: MemeFolder, active: Boolean, onOpen: (MemeFolder) -> Unit, onFolderBounds: (String, Rect) -> Unit, modifier: Modifier) {
     val context = LocalContext.current
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = modifier
             .clip(RoundedCornerShape(16.dp))
-            .clickable { onOpen(folder) }
+            .clickable(enabled = active, role = Role.Button, onClickLabel = "Open folder") { onOpen(folder) }
+            .clearAndSetSemantics {
+                contentDescription = buildString {
+                    append(folder.label)
+                    if (folder.taught) append(", taught")
+                    if (folder.count >= 0) append(if (folder.count == 1) ", 1 meme" else ", ${folder.count} memes")
+                }
+            }
             .padding(vertical = 6.dp),
     ) {
         Box(modifier = Modifier.size(96.dp), contentAlignment = Alignment.Center) {
@@ -583,9 +684,6 @@ private fun FolderCell(folder: MemeFolder, onOpen: (MemeFolder) -> Unit, onFolde
             style = MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.SemiBold,
             color = MemegetColors.TextPrimary,
-            // A quote reads best whole: two lines before it's cut.
-            maxLines = if (folder.kind == FolderKind.Quote) 2 else 1,
-            overflow = TextOverflow.Ellipsis,
             textAlign = TextAlign.Center,
             modifier = Modifier.padding(horizontal = 4.dp),
         )
@@ -604,6 +702,7 @@ private fun FolderCell(folder: MemeFolder, onOpen: (MemeFolder) -> Unit, onFolde
 internal fun BrowseModeSwitcher(mode: BrowseMode, onSelect: (BrowseMode) -> Unit, modifier: Modifier = Modifier) {
     Row(
         modifier = modifier
+            .selectableGroup()
             .clip(RoundedCornerShape(50))
             .background(MemegetColors.Surface.copy(alpha = 0.92f))
             .border(1.dp, MemegetColors.Border, RoundedCornerShape(50))
@@ -616,10 +715,10 @@ internal fun BrowseModeSwitcher(mode: BrowseMode, onSelect: (BrowseMode) -> Unit
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(width = 52.dp, height = 38.dp)
+                    .size(width = 52.dp, height = 48.dp)
                     .clip(RoundedCornerShape(50))
                     .background(background)
-                    .clickable { onSelect(entry) },
+                    .selectable(selected = selected, role = Role.Tab, onClick = { onSelect(entry) }),
             ) {
                 Icon(
                     imageVector = when (entry) {
@@ -631,6 +730,14 @@ internal fun BrowseModeSwitcher(mode: BrowseMode, onSelect: (BrowseMode) -> Unit
                     tint = if (selected) MemegetColors.Volt else MemegetColors.TextSecondary,
                     modifier = Modifier.size(20.dp),
                 )
+                if (selected) {
+                    Box(
+                        Modifier.align(Alignment.BottomCenter)
+                            .padding(bottom = 5.dp)
+                            .size(width = 16.dp, height = 3.dp)
+                            .background(MemegetColors.Volt, RoundedCornerShape(50)),
+                    )
+                }
             }
         }
     }
