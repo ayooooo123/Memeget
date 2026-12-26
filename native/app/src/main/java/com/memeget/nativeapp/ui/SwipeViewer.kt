@@ -8,8 +8,14 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,24 +23,25 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.key
@@ -42,6 +49,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,22 +63,27 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.memeget.nativeapp.data.SearchText
+import com.memeget.nativeapp.ui.MemegetIcons
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
-/** Height of the dock that stays on screen while the sheet is closed: the title pill and the copy button. */
-private val DOCK_HEIGHT = 84.dp
 /** The open sheet covers this much of the screen; the meme shrinks into the space above it. */
 private const val SHEET_FRACTION = 0.78f
 /** A fling faster than this (px/s) opens, closes or dismisses regardless of how far it travelled. */
@@ -78,8 +91,7 @@ private const val FLING_VELOCITY = 1200f
 
 /**
  * The viewer's frame: the current meme on a card over a blurred copy of itself, a swipe to the next or previous
- * meme, and everything else about it behind a sheet. Closed, the sheet is a dock with the meme's title and a copy
- * button; swipe up on the meme or the dock, or tap the title, to open it. Swipe down on the meme to close the viewer.
+ * meme, and details behind a sheet. The dock works even when the image or video owns the touch gestures.
  */
 @Composable
 internal fun SwipeViewerFrame(
@@ -87,9 +99,8 @@ internal fun SwipeViewerFrame(
     pagerState: PagerState,
     current: Meme,
     title: String,
-    subtitle: String,
-    copying: Boolean,
-    onCopy: () -> Unit,
+    settled: Boolean,
+    quickActions: @Composable () -> Unit,
     onClose: () -> Unit,
     topActions: @Composable () -> Unit,
     sheetContent: @Composable () -> Unit,
@@ -102,21 +113,30 @@ internal fun SwipeViewerFrame(
     val scope = rememberCoroutineScope()
     BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
         val screenHeight = constraints.maxHeight.toFloat()
-        val sheetHeight = maxHeight * SHEET_FRACTION
-        // How far the sheet sits below its open position: `closedOffset` closed, 0 open.
-        val closedOffset = with(density) { (sheetHeight - DOCK_HEIGHT).toPx() }.coerceAtLeast(1f)
-        var sheetOffset by remember { mutableFloatStateOf(closedOffset) }
-        var sheetOpen by remember { mutableStateOf(false) }
-        // A resize (rotation, split screen) keeps a closed sheet closed.
-        LaunchedEffect(closedOffset) { if (!sheetOpen) sheetOffset = closedOffset }
-        // Pull-down on the meme before letting go closes the viewer.
-        var dismissOffset by remember { mutableFloatStateOf(0f) }
+        val wide = maxWidth >= 600.dp
+        val dockHeight = if (wide) 64.dp else 116.dp
+        val sheetHeight = (maxHeight * SHEET_FRACTION).coerceAtMost(maxHeight - 64.dp).coerceAtLeast(dockHeight)
+        val closedOffset = with(density) { (sheetHeight - dockHeight).toPx() }.coerceAtLeast(1f)
+        var sheetOpen by rememberSaveable { mutableStateOf(false) }
+        var sheetOffset by remember(closedOffset) { mutableFloatStateOf(if (sheetOpen) 0f else closedOffset) }
+        var dismissOffset by remember(closedOffset) { mutableFloatStateOf(0f) }
         var settleJob by remember { mutableStateOf<Job?>(null) }
+        LaunchedEffect(closedOffset) { settleJob?.cancel() }
+
+        val page = pagerState.settledPage
+        val zoom = remember(page, constraints.maxWidth, constraints.maxHeight) { ImageZoom() }
+        val zoomed by remember(zoom) { derivedStateOf { zoom.scale > 1f } }
+        val sheetVisible by remember(closedOffset) { derivedStateOf { sheetOpen || sheetOffset < closedOffset } }
+        var mediaFailed by remember(page) { mutableStateOf(false) }
+        var videoControlsVisible by remember(page) { mutableStateOf(false) }
+        val image = pages.getOrNull(page)?.kind != "video"
+        val mediaGestures = !zoomed && !sheetOpen && (image || mediaFailed)
         fun openness() = 1f - (sheetOffset / closedOffset).coerceIn(0f, 1f)
 
         fun settleSheet(open: Boolean, velocity: Float = 0f) {
             sheetOpen = open
             settleJob?.cancel()
+            dismissOffset = 0f
             settleJob = scope.launch {
                 animate(sheetOffset, if (open) 0f else closedOffset, velocity, spring(dampingRatio = 0.92f, stiffness = Spring.StiffnessMediumLow)) { value, _ ->
                     sheetOffset = value
@@ -131,9 +151,12 @@ internal fun SwipeViewerFrame(
             }
         }
 
-        // One vertical drag drives both the sheet and the pull-down: up raises the sheet; down lowers it, and once it
-        // is closed, pulls the meme down to dismiss.
-        val dragState = rememberDraggableState { delta ->
+        // A drag starting on the dock or an open sheet can collapse it, never dismiss the viewer too.
+        val sheetDrag = rememberDraggableState { delta ->
+            settleJob?.cancel()
+            sheetOffset = (sheetOffset + delta).coerceIn(0f, closedOffset)
+        }
+        val mediaDrag = rememberDraggableState { delta ->
             settleJob?.cancel()
             if (dismissOffset > 0f || (delta > 0f && sheetOffset >= closedOffset)) {
                 dismissOffset = (dismissOffset + delta).coerceAtLeast(0f)
@@ -170,14 +193,24 @@ internal fun SwipeViewerFrame(
                 }
 
                 override suspend fun onPreFling(available: Velocity): Velocity {
-                    if (sheetOffset <= 0f || sheetOffset >= closedOffset) return Velocity.Zero
+                    if (sheetOffset <= 0f) return Velocity.Zero
                     settleAfterDrag(available.y)
                     return available
                 }
             }
         }
-        BackHandler(enabled = sheetOpen) { settleSheet(false) }
+        BackHandler(enabled = sheetOpen || zoomed) {
+            if (sheetOpen) settleSheet(false) else zoom.reset()
+        }
         LaunchedEffect(closeSheetSignal) { if (closeSheetSignal > 0) settleSheet(false) }
+
+        fun step(delta: Int) {
+            val target = page + delta
+            if (!settled || pagerState.isScrollInProgress || target !in pages.indices) return
+            zoom.reset()
+            if (sheetOpen) settleSheet(false)
+            scope.launch { pagerState.animateScrollToPage(target) }
+        }
 
         Backdrop(
             current,
@@ -190,7 +223,7 @@ internal fun SwipeViewerFrame(
         Box(
             Modifier
                 .fillMaxSize()
-                .padding(top = 64.dp, bottom = DOCK_HEIGHT + 8.dp)
+                .padding(top = 64.dp, bottom = dockHeight + 8.dp)
                 .graphicsLayer {
                     val open = openness()
                     val scale = 1f - 0.62f * open
@@ -200,26 +233,47 @@ internal fun SwipeViewerFrame(
                     translationY = dismissOffset
                     alpha = 1f - (dismissOffset / screenHeight).coerceIn(0f, 0.5f)
                 }
-                .draggable(dragState, Orientation.Vertical, onDragStopped = { onDragStopped(it) }),
+                .draggable(mediaDrag, Orientation.Vertical, enabled = mediaGestures, onDragStopped = { onDragStopped(it) }),
         ) {
             HorizontalPager(
                 state = pagerState,
                 key = { page -> pages.getOrNull(page)?.id ?: page },
                 beyondViewportPageCount = 1,
                 pageSpacing = 16.dp,
-                userScrollEnabled = !sheetOpen,
+                // Leave the entire seek gesture to the player. When its controls hide, sideways swipes work again.
+                userScrollEnabled = !sheetOpen && !zoomed && (image || mediaFailed || !videoControlsVisible),
                 modifier = Modifier.fillMaxSize(),
-            ) { page ->
-                pages.getOrNull(page)?.let { meme -> MediaCard(meme, active = page == pagerState.settledPage, searchText = searchText) }
+            ) { index ->
+                val meme = pages.getOrNull(index) ?: return@HorizontalPager
+                val active = index == page
+                if (active && mediaFailed) {
+                    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(if (image) "Couldn’t load this image" else "Couldn’t play this video", color = Color.White)
+                        TextButton(onClick = { mediaFailed = false }) { Text("Retry") }
+                    }
+                } else {
+                    MediaCard(
+                        meme = meme,
+                        active = active,
+                        searchText = searchText,
+                        zoom = if (active && image) zoom else null,
+                        onControlsVisible = { videoControlsVisible = it },
+                        onError = {
+                            zoom.reset()
+                            videoControlsVisible = false
+                            mediaFailed = true
+                        },
+                    )
+                }
             }
-            if (sheetOpen) {
-                // Tapping the meme while the sheet is open closes the sheet.
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { settleSheet(false) },
-                )
-            }
+        }
+        if (sheetOpen) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .semantics { contentDescription = "Hide details" }
+                    .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, role = Role.Button) { settleSheet(false) },
+            )
         }
 
         Row(
@@ -229,8 +283,26 @@ internal fun SwipeViewerFrame(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            GlassCircle(onClick = onClose) { Text("✕", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold) }
-            Box(Modifier.clip(RoundedCornerShape(50)).background(GlassFill).border(1.dp, GlassEdge, RoundedCornerShape(50))) {
+            GlassCircle(onClick = onClose) { Icon(MemegetIcons.Close, contentDescription = "Close viewer", tint = Color.White) }
+            if (settled && image && !mediaFailed && !sheetOpen) {
+                TextButton(
+                    onClick = { if (zoomed) zoom.reset() else zoom.scale = 2f },
+                    modifier = Modifier.background(GlassFill, CircleShape).semantics {
+                        stateDescription = if (zoomed) "Zoomed in" else "Fit to screen"
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp),
+                ) {
+                    Text(if (zoomed) "Fit" else "Zoom", style = MaterialTheme.typography.labelLarge)
+                }
+            }
+            Box(
+                Modifier
+                    .placedOnlyWhen(settled)
+                    .clip(RoundedCornerShape(50))
+                    .background(GlassFill)
+                    .border(1.dp, GlassEdge, RoundedCornerShape(50))
+                    .horizontalScroll(rememberScrollState()),
+            ) {
                 topActions()
             }
         }
@@ -254,8 +326,8 @@ internal fun SwipeViewerFrame(
                 Box(
                     Modifier
                         .fillMaxWidth()
-                        .height(DOCK_HEIGHT)
-                        .draggable(dragState, Orientation.Vertical, onDragStopped = { onDragStopped(it) }),
+                        .height(dockHeight)
+                        .draggable(sheetDrag, Orientation.Vertical, onDragStopped = { settleAfterDrag(it) }),
                 ) {
                     Box(
                         Modifier
@@ -265,47 +337,67 @@ internal fun SwipeViewerFrame(
                             .clip(RoundedCornerShape(2.dp))
                             .background(Color.White.copy(alpha = 0.35f)),
                     )
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(50))
-                                .background(GlassFill)
-                                .border(1.dp, GlassEdge, RoundedCornerShape(50))
-                                .clickable { settleSheet(!sheetOpen) }
-                                .padding(horizontal = 20.dp, vertical = 9.dp),
+                    val navigation: @Composable () -> Unit = {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                text = title,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (subtitle.isNotEmpty()) {
-                                Text(
-                                    text = subtitle,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Color.White.copy(alpha = 0.65f),
-                                    maxLines = 1,
-                                )
+                            GlassCircle(onClick = { step(-1) }, enabled = settled && page > 0) {
+                                Icon(MemegetIcons.ArrowBack, contentDescription = "Previous meme")
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(GlassFill)
+                                    .border(1.dp, GlassEdge, RoundedCornerShape(50))
+                                    .semantics {
+                                        liveRegion = LiveRegionMode.Polite
+                                        stateDescription = if (sheetOpen) "Details expanded" else "Details collapsed"
+                                    }
+                                    .clickable(
+                                        enabled = settled,
+                                        role = Role.Button,
+                                        onClickLabel = if (sheetOpen) "Hide details" else "Show details",
+                                    ) { settleSheet(!sheetOpen) }
+                                    .padding(horizontal = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(
+                                        text = "${page + 1} of ${pages.size}",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MemegetColors.Volt,
+                                        maxLines = 1,
+                                    )
+                                    Text(
+                                        text = title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Icon(if (sheetOpen) MemegetIcons.KeyboardArrowDown else MemegetIcons.KeyboardArrowUp, contentDescription = null, tint = Color.White)
+                            }
+                            GlassCircle(onClick = { step(1) }, enabled = settled && page < pages.lastIndex) {
+                                Icon(MemegetIcons.ArrowForward, contentDescription = "Next meme")
                             }
                         }
-                        Spacer(Modifier.width(10.dp))
-                        GlassCircle(onClick = onCopy, enabled = !copying, size = 52) {
-                            if (copying) {
-                                CircularProgressIndicator(color = MemegetColors.Volt, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-                            } else {
-                                Text("⧉", color = MemegetColors.Volt, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                            }
+                    }
+                    val dock = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 14.dp)
+                    if (wide) {
+                        Row(dock, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Box(Modifier.weight(1f)) { navigation() }
+                            Box(Modifier.weight(1f).background(GlassFill, CircleShape)) { quickActions() }
+                        }
+                    } else {
+                        Column(dock, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            navigation()
+                            Box(Modifier.background(GlassFill, CircleShape)) { quickActions() }
                         }
                     }
                 }
@@ -315,6 +407,7 @@ internal fun SwipeViewerFrame(
                         Modifier
                             .weight(1f)
                             .fillMaxWidth()
+                            .placedOnlyWhen(sheetVisible && settled)
                             .graphicsLayer { alpha = openness() }
                             .nestedScroll(sheetScroll)
                             .verticalScroll(rememberScrollState()),
@@ -331,21 +424,62 @@ private val GlassFill = Color(0xFF1B2028).copy(alpha = 0.72f)
 private val GlassEdge = Color.White.copy(alpha = 0.10f)
 
 @Composable
-private fun GlassCircle(onClick: () -> Unit, enabled: Boolean = true, size: Int = 40, content: @Composable () -> Unit) {
-    Box(
-        contentAlignment = Alignment.Center,
+private fun GlassCircle(onClick: () -> Unit, enabled: Boolean = true, content: @Composable () -> Unit) {
+    IconButton(
+        onClick = onClick,
+        enabled = enabled,
         modifier = Modifier
-            .size(size.dp)
-            .clip(CircleShape)
-            .background(GlassFill)
-            .border(1.dp, GlassEdge, CircleShape)
-            .clickable(enabled = enabled, onClick = onClick),
-    ) { content() }
+            .size(48.dp)
+            .background(GlassFill, CircleShape)
+            .border(1.dp, GlassEdge, CircleShape),
+        content = content,
+    )
+}
+
+private class ImageZoom {
+    var scale by mutableFloatStateOf(1f)
+    var pan by mutableStateOf(Offset.Zero)
+
+    fun reset() {
+        scale = 1f
+        pan = Offset.Zero
+    }
+}
+
+private fun Modifier.imageGestures(zoom: ImageZoom) = pointerInput(zoom) {
+    awaitEachGesture {
+        awaitFirstDown(requireUnconsumed = false)
+        // At fit, leave one finger to the pager and sheet. Once pinching, keep the gesture until both fingers lift.
+        var transforming = zoom.scale > 1f
+        while (true) {
+            val event = awaitPointerEvent()
+            val pressed = event.changes.count { it.pressed }
+            if (pressed == 0) break
+            if (pressed > 1) transforming = true
+            if (!transforming || event.changes.none { it.pressed && it.previousPressed }) continue
+            val old = zoom.scale
+            val scale = (old * event.calculateZoom()).coerceIn(1f, 5f)
+            val center = Offset(size.width / 2f, size.height / 2f)
+            val focus = event.calculateCentroid(useCurrent = false) - center
+            val pan = focus + (zoom.pan - focus) * (scale / old) + event.calculatePan()
+            val limit = center * (scale - 1f)
+            zoom.pan = Offset(pan.x.coerceIn(-limit.x, limit.x), pan.y.coerceIn(-limit.y, limit.y))
+            zoom.scale = scale
+            event.changes.forEach { it.consume() }
+        }
+    }
 }
 
 /** The meme on a rounded card shaped like it. Only the settled page plays its video; neighbours show the poster. */
 @Composable
-private fun MediaCard(meme: Meme, active: Boolean, searchText: String) {
+private fun MediaCard(
+    meme: Meme,
+    active: Boolean,
+    searchText: String,
+    zoom: ImageZoom?,
+    onControlsVisible: (Boolean) -> Unit,
+    onError: () -> Unit,
+) {
     val context = LocalContext.current
     var aspect by remember(meme.id) { mutableStateOf(MemeAspects.cached(meme)) }
     // Opened from the grid, a meme's shape may not be measured yet; a playing video never reports one to the card.
@@ -360,15 +494,19 @@ private fun MediaCard(meme: Meme, active: Boolean, searchText: String) {
         Box(
             Modifier
                 .then(shape)
+                .then(if (zoom == null) Modifier else Modifier.imageGestures(zoom))
                 .clip(RoundedCornerShape(20.dp))
                 .background(MemegetColors.SurfaceVariant),
         ) {
             if (meme.kind == "video" && active) {
                 val startAt = remember(meme.id, searchText) { lineFraction(meme.transcript, searchText) }
-                VideoPlayerView(uri = meme.uri, startAt = startAt)
+                VideoPlayerView(uri = meme.uri, startAt = startAt, onControlsVisible = onControlsVisible, onError = onError)
             } else {
                 val source = if (meme.kind == "video" && meme.thumbUri.isNotEmpty()) meme.thumbUri else meme.uri
                 val request = remember(source) { ImageRequest.Builder(context).data(source).crossfade(120).build() }
+                // A neighbouring image can fail before the pager settles. A failed video poster is not a playback error.
+                var loadFailed by remember(source) { mutableStateOf(false) }
+                if (active && loadFailed) LaunchedEffect(Unit) { onError() }
                 AsyncImage(
                     model = request,
                     contentDescription = meme.name,
@@ -377,7 +515,13 @@ private fun MediaCard(meme: Meme, active: Boolean, searchText: String) {
                         val size = state.painter.intrinsicSize
                         if (aspect == null && size.width > 0f && size.height > 0f) aspect = size.width / size.height
                     },
-                    modifier = Modifier.fillMaxSize(),
+                    onError = { loadFailed = true },
+                    modifier = if (zoom == null) Modifier.fillMaxSize() else Modifier.fillMaxSize().graphicsLayer {
+                        scaleX = zoom.scale
+                        scaleY = zoom.scale
+                        translationX = zoom.pan.x
+                        translationY = zoom.pan.y
+                    },
                 )
             }
         }
