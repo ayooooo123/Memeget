@@ -118,11 +118,43 @@ class XLinkImportTest {
         assertTrue(failure.message.orEmpty().contains("403"))
     }
 
+    @Test
+    fun ignoresDownloadsBeyondFourItems() {
+        val files = (1..6).map { "$it.jpg" }
+        val ids = importPost(files, expectedDownloads = files.take(4)) { it.file.readText().toLong() }
+        assertEquals(listOf(1L, 2L, 3L, 4L), ids)
+    }
+
+    @Test
+    fun sharedLimitStopsBeforeNextRequestEvenIfSavingFailed() {
+        val files = listOf("1.jpg", "2.mp4", "3.jpg")
+        var notice = ""
+        val ids = importPost(files, onPartial = { notice = it }, limit = 2L, expectedDownloads = files.take(2)) {
+            if (it.file.readText() == "1") throw IOException("Save failed")
+            it.file.readText().toLong()
+        }
+        assertEquals(listOf(2L), ids)
+        assertTrue(notice.contains("1 of 3"))
+    }
+
+    @Test
+    fun crossingLimitDiscardsPartialFileAndStopsDownloads() {
+        val files = listOf("1.jpg", "22.mp4", "3.jpg")
+        var notice = ""
+        val ids = importPost(files, onPartial = { notice = it }, limit = 2L, expectedDownloads = files.take(2)) {
+            it.file.readText().toLong()
+        }
+        assertEquals(listOf(1L), ids)
+        assertTrue(notice.contains("limit"))
+    }
+
     private fun importPost(
         files: List<String>,
         refused: Set<String> = emptySet(),
         onPartial: (String) -> Unit = { throw AssertionError(it) },
         refusedOnce: Set<String> = emptySet(),
+        limit: Long = Long.MAX_VALUE,
+        expectedDownloads: List<String> = files,
         save: (LinkResolver.DownloadedMedia) -> Long,
     ): List<Long> = MockWebServer().use { server ->
         val downloads = ConcurrentLinkedQueue<String>()
@@ -166,14 +198,17 @@ class XLinkImportTest {
         val cache = Files.createTempDirectory("x-import").toFile()
         try {
             runBlocking {
-                LinkResolver.importItems("https://mobile.x.com/i/web/status/42#cover.jpg", cache, client, onPartial = onPartial) { item ->
+                LinkResolver.importItems(
+                    "https://mobile.x.com/i/web/status/42#cover.jpg", cache, client,
+                    onPartial = onPartial, maxPostBytes = limit,
+                ) { item ->
                     assertEquals(listOf(item.file), cache.listFiles().orEmpty().toList())
                     save(item)
                 }
             }
         } finally {
             try {
-                assertEquals(files, downloads.toList())
+                assertEquals(expectedDownloads, downloads.toList())
                 assertEquals(1, postReads.get())
                 val allowed = setOf("api.vxtwitter.com", "pbs.twimg.com", "video.twimg.com")
                 assertEquals(emptySet<String>(), hosts.toSet() - allowed)

@@ -26,6 +26,17 @@ import java.util.regex.Pattern
 
 private const val MAX_DOWNLOAD_BYTES = 350L * 1024 * 1024 // 350 MiB safety cap
 
+private class DownloadBudget(private var remaining: Long = MAX_DOWNLOAD_BYTES) {
+    fun requireAvailable() {
+        if (remaining <= 0L) throw IOException("Media download limit reached.")
+    }
+
+    fun consume(bytes: Int) {
+        remaining -= bytes
+        if (remaining < 0L) throw IOException("Media download exceeded maximum limit.")
+    }
+}
+
 internal object LinkResolver {
 
     const val BROWSER_UA =
@@ -368,18 +379,20 @@ internal object LinkResolver {
         client: OkHttpClient = defaultClient,
         onProgress: ((Long, Long, String) -> Unit)? = null,
         onPartial: (String) -> Unit,
+        maxPostBytes: Long = MAX_DOWNLOAD_BYTES,
         save: suspend (DownloadedMedia) -> Long,
     ): List<Long> {
         val first = resolveMediaRef(rawUrl, client, onProgress)
         val rest = first.ubitInfo?.moreItems.orEmpty()
         val total = 1 + rest.size
+        val budget = DownloadBudget(minOf(maxPostBytes, MAX_DOWNLOAD_BYTES))
         val ids = ArrayList<Long>(total)
         var firstFailure: Exception? = null
         for (index in 0 until total) {
             currentCoroutineContext().ensureActive()
             try {
                 val ref = if (index == 0) first else mediaRef(rest[index - 1])
-                val downloaded = download(ref, cacheDir, client, onProgress)
+                val downloaded = downloadWithBudget(ref, cacheDir, client, onProgress, budget)
                 try {
                     ids.add(save(downloaded))
                 } finally {
@@ -404,7 +417,16 @@ internal object LinkResolver {
         cacheDir: File,
         client: OkHttpClient = defaultClient,
         onProgress: ((downloadedBytes: Long, totalBytes: Long, stage: String) -> Unit)? = null,
+    ): DownloadedMedia = downloadWithBudget(ref, cacheDir, client, onProgress, DownloadBudget())
+
+    private fun downloadWithBudget(
+        ref: MediaRef,
+        cacheDir: File,
+        client: OkHttpClient,
+        onProgress: ((Long, Long, String) -> Unit)?,
+        budget: DownloadBudget,
     ): DownloadedMedia {
+        budget.requireAvailable()
         cacheDir.mkdirs()
         val info = ref.ubitInfo
         val isXPost = info != null && tweetId(info.webpageUrl) != null
@@ -433,7 +455,7 @@ internal object LinkResolver {
             }
             val mimeType = contentType?.takeIf { it.startsWith("image/") || it.startsWith("video/") }
                 ?: ref.mimeType ?: MediaIoUtils.mimeForName(ref.url)
-            saveDownload(resp, ref, cacheDir, mimeType, slug, onProgress)
+            saveDownload(resp, ref, cacheDir, mimeType, slug, onProgress, budget)
         }
     }
 }
@@ -445,6 +467,7 @@ private fun saveDownload(
     mimeType: String,
     slug: Int,
     onProgress: ((Long, Long, String) -> Unit)?,
+    budget: DownloadBudget,
 ): LinkResolver.DownloadedMedia {
     val ext = MediaIoUtils.extForMime(mimeType)
 
@@ -459,7 +482,7 @@ private fun saveDownload(
     try {
         val input = body.byteStream()
         val totalBytes = FileOutputStream(tempFile).use { output ->
-            copyCapped(input, output, md) { onProgress?.invoke(it, expectedLen, "Downloading media…") }
+            copyCapped(input, output, md, budget) { onProgress?.invoke(it, expectedLen, "Downloading media…") }
         }
         if (totalBytes == 0L) throw IOException("Downloaded media was empty.")
         val digestHex = md.digest().joinToString("") { "%02x".format(it) }
@@ -476,6 +499,7 @@ private fun copyCapped(
     input: InputStream,
     output: OutputStream,
     digest: MessageDigest,
+    budget: DownloadBudget,
     onBytes: (Long) -> Unit,
 ): Long {
     var totalBytes = 0L
@@ -483,9 +507,7 @@ private fun copyCapped(
     var read: Int
     while (input.read(buffer).also { read = it } != -1) {
         totalBytes += read
-        if (totalBytes > MAX_DOWNLOAD_BYTES) {
-            throw IOException("Media download exceeded maximum limit (${MAX_DOWNLOAD_BYTES / (1024 * 1024)} MiB)")
-        }
+        budget.consume(read)
         digest.update(buffer, 0, read)
         output.write(buffer, 0, read)
         onBytes(totalBytes)

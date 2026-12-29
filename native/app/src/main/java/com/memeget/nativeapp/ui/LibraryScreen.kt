@@ -48,6 +48,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.State
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -78,6 +79,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -317,20 +319,28 @@ internal fun LibraryScreen(
     var checkLabel by rememberSaveable { mutableStateOf<String?>(null) }
     var checkIds by rememberSaveable { mutableStateOf<LongArray?>(null) }
     var checkMemes by remember { mutableStateOf<List<Meme>?>(null) }
+    // LongArray identity changes on restore. Keep the same review key until a new queue wins.
+    var checkGeneration by rememberSaveable { mutableLongStateOf(0L) }
+    var checkJob by remember { mutableStateOf<Job?>(null) }
     LaunchedEffect(checkIds) {
         val ids = checkIds
-        if (ids == null) {
-            checkMemes = null
-        } else if (checkMemes?.map { it.id } != ids.toList()) {
-            checkMemes = withContext(Dispatchers.IO) { ids.toList().mapNotNull { store.meme(it) } }
+        if (ids != null && checkMemes == null) {
+            restoreReviewQueue(
+                ids,
+                load = { queue -> withContext(Dispatchers.IO) { queue.toList().mapNotNull { store.meme(it) } } },
+                currentIds = { checkIds },
+                publish = { checkMemes = it },
+            )
         }
     }
     fun startFolderCheck(folder: MemeFolder) {
-        scope.launch {
+        checkJob?.cancel()
+        checkJob = scope.launch {
             val toCheck = withContext(Dispatchers.IO) {
                 val all = ArrayList<Meme>()
                 var cursor: PageCursor? = null
                 while (true) {
+                    ensureActive()
                     val page = store.page(256, cursor, null, folder.label)
                     all += page
                     if (page.size < 256) break
@@ -347,6 +357,7 @@ internal fun LibraryScreen(
             if (toCheck.isEmpty()) {
                 Toast.makeText(context, "Everything in “${folder.label}” is already checked", Toast.LENGTH_SHORT).show()
             } else {
+                checkGeneration++
                 checkMemes = toCheck
                 checkIds = toCheck.map { it.id }.toLongArray()
                 checkLabel = folder.label
@@ -1353,14 +1364,18 @@ internal fun LibraryScreen(
 
     val label = checkLabel
     val toCheck = checkMemes
-    if (label != null && toCheck != null) {
+    val generation = checkGeneration
+    if (label != null && toCheck != null) key(generation) {
         val labelKey = TagMerge.normalizeTagLabel(label)
         FolderReview(
             label = label,
             memes = toCheck,
-            onClose = { answers ->
+            onClose = close@{ answers ->
+                if (generation != checkGeneration) return@close
+                checkJob?.cancel()
                 checkLabel = null
                 checkIds = null
+                checkMemes = null
                 if (answers.isNotEmpty()) scope.launch {
                     // In order, each finished before the next, and all before the re-tag that learns from them.
                     val failed = withContext(NonCancellable) {

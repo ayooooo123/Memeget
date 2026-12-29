@@ -88,6 +88,24 @@ internal data class ReviewTally(val yes: Int, val no: Int, val skipped: Int, val
     val checked get() = answered + skipped
 }
 
+internal suspend fun restoreReviewQueue(
+    ids: LongArray,
+    load: suspend (LongArray) -> List<Meme>,
+    currentIds: () -> LongArray?,
+    publish: (List<Meme>) -> Unit,
+) {
+    val restored = load(ids)
+    if (currentIds() === ids) publish(restored)
+}
+
+internal fun undoReview(memes: List<Meme>, history: MutableList<Pair<Long, Boolean?>>, index: Int): Boolean {
+    val previous = memes.getOrNull(index - 1) ?: return false
+    val answer = history.indexOfLast { it.first == previous.id }
+    if (answer < 0) return false
+    history.removeAt(answer)
+    return true
+}
+
 /** A deleted card can still have an answer in the restored history, but can't be saved. */
 internal fun reviewTally(ids: Set<Long>, history: List<Pair<Long, Boolean?>>): ReviewTally {
     var yes = 0
@@ -140,9 +158,7 @@ internal fun FolderReview(
     }
 
     fun undo() {
-        if (busy || index == 0) return
-        val previous = memes[index - 1]
-        history.removeAt(history.indexOfLast { it.first == previous.id })
+        if (busy || !undoReview(memes, history, index)) return
         index--
         showSummary = false
     }

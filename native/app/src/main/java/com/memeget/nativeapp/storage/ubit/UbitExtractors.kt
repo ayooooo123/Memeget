@@ -471,13 +471,15 @@ internal object UbitExtractors {
     private fun JSONObject.nonBlankString(key: String): String? =
         (opt(key) as? String)?.trim()?.takeIf { it.isNotEmpty() }
 
+    private const val MAX_X_MEDIA = 4
+
     private fun twitterItems(tweetId: String, post: JSONObject, media: JSONArray?): UbitMediaInfo? {
         if (media == null || media.length() == 0) return null
         val title = post.nonBlankString("text")?.take(100) ?: "tweet_$tweetId"
         val author = post.nonBlankString("user_screen_name") ?: post.nonBlankString("user_name")
         val page = "https://x.com/i/status/$tweetId"
         val items = ArrayList<UbitMediaInfo>()
-        for (i in 0 until media.length()) {
+        for (i in 0 until minOf(media.length(), MAX_X_MEDIA)) {
             val entry = media.optJSONObject(i) ?: continue
             val item = twitterItem(entry, tweetId, items.size, title, author, page) ?: continue
             items.add(item)
