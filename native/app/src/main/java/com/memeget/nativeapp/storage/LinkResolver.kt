@@ -26,7 +26,7 @@ import java.util.regex.Pattern
 
 private const val MAX_DOWNLOAD_BYTES = 350L * 1024 * 1024 // 350 MiB safety cap
 
-private class DownloadBudget(private var remaining: Long = MAX_DOWNLOAD_BYTES) {
+internal class DownloadBudget(private var remaining: Long = MAX_DOWNLOAD_BYTES) {
     fun requireAvailable() {
         if (remaining <= 0L) throw IOException("Media download limit reached.")
     }
@@ -392,7 +392,7 @@ internal object LinkResolver {
             currentCoroutineContext().ensureActive()
             try {
                 val ref = if (index == 0) first else mediaRef(rest[index - 1])
-                val downloaded = downloadWithBudget(ref, cacheDir, client, onProgress, budget)
+                val downloaded = download(ref, cacheDir, client, onProgress, budget)
                 try {
                     ids.add(save(downloaded))
                 } finally {
@@ -417,14 +417,7 @@ internal object LinkResolver {
         cacheDir: File,
         client: OkHttpClient = defaultClient,
         onProgress: ((downloadedBytes: Long, totalBytes: Long, stage: String) -> Unit)? = null,
-    ): DownloadedMedia = downloadWithBudget(ref, cacheDir, client, onProgress, DownloadBudget())
-
-    private fun downloadWithBudget(
-        ref: MediaRef,
-        cacheDir: File,
-        client: OkHttpClient,
-        onProgress: ((Long, Long, String) -> Unit)?,
-        budget: DownloadBudget,
+        budget: DownloadBudget = DownloadBudget(),
     ): DownloadedMedia {
         budget.requireAvailable()
         cacheDir.mkdirs()
@@ -441,7 +434,6 @@ internal object LinkResolver {
                 onProgress = onProgress,
             )
         }
-        val slug = Math.abs(ref.url.hashCode()) % 1_000_000_000
         val req = Request.Builder()
             .url(ref.url)
             .header("User-Agent", if (isXPost) "MemeGet/1.0 (Android)" else BROWSER_UA)
@@ -455,7 +447,7 @@ internal object LinkResolver {
             }
             val mimeType = contentType?.takeIf { it.startsWith("image/") || it.startsWith("video/") }
                 ?: ref.mimeType ?: MediaIoUtils.mimeForName(ref.url)
-            saveDownload(resp, ref, cacheDir, mimeType, slug, onProgress, budget)
+            saveDownload(resp, ref, cacheDir, mimeType, onProgress, budget)
         }
     }
 }
@@ -465,7 +457,6 @@ private fun saveDownload(
     ref: LinkResolver.MediaRef,
     cacheDir: File,
     mimeType: String,
-    slug: Int,
     onProgress: ((Long, Long, String) -> Unit)?,
     budget: DownloadBudget,
 ): LinkResolver.DownloadedMedia {
@@ -475,6 +466,7 @@ private fun saveDownload(
     val expectedLen = body.contentLength()
     val md = MessageDigest.getInstance("SHA-256")
 
+    val slug = Math.abs(ref.url.hashCode()) % 1_000_000_000
     val base = (ref.fileName ?: "shared_$slug").replace(Regex("[^a-zA-Z0-9._-]"), "_")
     val finalFileName = if (base.lowercase(Locale.ROOT).endsWith(".$ext")) base else "$base.$ext"
     val tempFile = File.createTempFile("link_dl_", ".$ext", cacheDir)
