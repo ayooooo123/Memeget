@@ -4,8 +4,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
+import android.view.View
 import android.widget.Toast
-import android.view.LayoutInflater
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -29,7 +29,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -67,6 +67,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -75,6 +81,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
@@ -86,6 +93,7 @@ import coil.request.ImageRequest
 import com.memeget.nativeapp.data.TagMerge
 import com.memeget.nativeapp.knowledge.Titles
 import com.memeget.nativeapp.storage.MediaIoUtils
+import com.memeget.nativeapp.ui.MemegetIcons
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -134,10 +142,12 @@ internal fun ViewerModal(
 
     var confidenceState by remember { mutableStateOf<ConfidenceState>(ConfidenceState.Loading) }
 
-    var similarHits by remember { mutableStateOf<List<SearchHit>>(emptyList()) }
-    var loadingSimilar by remember { mutableStateOf(false) }
+    var similarHits by remember(meme.id) { mutableStateOf<List<SearchHit>>(emptyList()) }
+    var loadingSimilar by remember(meme.id) { mutableStateOf(true) }
+    var similarFailed by remember(meme.id) { mutableStateOf(false) }
     var currentMeme by remember(meme.id) { mutableStateOf(meme) }
-    var copying by remember(meme.id) { mutableStateOf(false) }
+    var running by remember { mutableStateOf<ViewerRequest?>(null) }
+    var failed by remember { mutableStateOf<ViewerRequest?>(null) }
 
     val dateFormat = remember {
         DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
@@ -180,13 +190,19 @@ internal fun ViewerModal(
         }
     }
 
-    // Keep loading of the similar-memes row keyed on the meme id only
-    LaunchedEffect(currentMeme.id) {
-        loadingSimilar = true
-        val similar = withContext(Dispatchers.IO) {
-            store.similar(currentMeme.id, limit = 24)
+    // Load once per meme or explicit retry, not on every store revision.
+    LaunchedEffect(currentMeme.id, loadingSimilar) {
+        if (!loadingSimilar) return@LaunchedEffect
+        similarFailed = false
+        try {
+            similarHits = withContext(Dispatchers.IO) {
+                store.similar(currentMeme.id, limit = 24)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            similarFailed = true
         }
-        similarHits = similar
         loadingSimilar = false
     }
 
@@ -235,51 +251,48 @@ internal fun ViewerModal(
             ConfidenceState.Loaded(entries)
         }
     }
-    fun copyCurrent() {
-        if (copying) return
-        copying = true
-        // The meme and search this copy is for, taken at the tap: the copy can take a while, and a swipe meanwhile
-        // moves the viewer to another meme.
-        val target = currentMeme
-        val copiedFrom = searchText
+
+    // A WebM conversion can outlast several swipes. Keep both the action and any retry tied to the tap.
+    fun perform(request: ViewerRequest) {
+        if (running != null) return
+        failed = null
+        running = request
+        val target = request.meme
         scope.launch {
             try {
-                files.copyToClipboard(target.uri, target.name)
-                runCatching { store.recordCopy(target.id, copiedFrom) }
-                val message = if (target.kind == "video") {
-                    "Video copied — paste in apps that accept videos"
-                } else {
-                    "Meme copied — paste it in another app"
+                when (request.action) {
+                    ViewerAction.Share -> files.share(context, listOf(target))
+                    ViewerAction.Copy -> {
+                        files.copyToClipboard(target.uri, target.name)
+                        runCatching { store.recordCopy(target.id, request.searchText) }
+                        val message = if (target.kind == "video") {
+                            "Video copied — paste in apps that accept videos"
+                        } else {
+                            "Meme copied — paste it in another app"
+                        }
+                        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                    }
+                    ViewerAction.Save -> {
+                        files.exportToDownloads(target.uri, target.name, MediaIoUtils.mimeForName(target.name))
+                        Toast.makeText(context, "Saved to Downloads", Toast.LENGTH_SHORT).show()
+                    }
                 }
-                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (failure: Exception) {
-                Toast.makeText(context, "Could not copy: ${failure.message}", Toast.LENGTH_LONG).show()
+            } catch (_: Exception) {
+                failed = request
             } finally {
-                copying = false
+                running = null
             }
         }
     }
 
-    // The memes a swipe moves through: the list the viewer opened from, plus any look-alike opened from inside it,
-    // placed right after the meme it was opened from.
-    var pageList by remember { mutableStateOf(pages.ifEmpty { listOf(meme) }) }
-    val pagerState = rememberPagerState(initialPage = pageList.indexOfFirst { it.id == meme.id }.coerceAtLeast(0)) { pageList.size }
-    LaunchedEffect(meme.id) {
-        val index = pageList.indexOfFirst { it.id == meme.id }
-        if (index < 0) {
-            val at = (pagerState.currentPage + 1).coerceAtMost(pageList.size)
-            pageList = pageList.take(at) + meme + pageList.drop(at)
-            // The pager lays the longer list out on the next frame; scrolling before then lands on the old list's
-            // page at that index, and the settle would open that meme instead.
-            withFrameNanos { }
-            withFrameNanos { }
-            pagerState.scrollToPage(at)
-        } else if (index != pagerState.currentPage) {
-            pagerState.scrollToPage(index)
-        }
-    }
+    // Only a settled page changes the selected meme, including when a thumbnail opens a look-alike.
+    val initialPage = remember { pages.indexOfFirst { it.id == meme.id } }
+    var pageList by remember { mutableStateOf(if (initialPage < 0) listOf(meme) + pages else pages) }
+    // The caller owns the selection. Never restore an old page number against a newly opened result list.
+    val pagerState = remember { PagerState(currentPage = initialPage.coerceAtLeast(0)) { pageList.size } }
+    val settled = !pagerState.isScrollInProgress && pageList.getOrNull(pagerState.settledPage)?.id == currentMeme.id
     val navigateToMeme by rememberUpdatedState(onNavigateToMeme)
     // The meme the viewer's details belong to right now. `currentMeme` is a new state for each meme, so this
     // long-lived collector must not read it: it would keep the first meme's, and swiping back to that meme would
@@ -295,8 +308,26 @@ internal fun ViewerModal(
     // look-alikes of whatever it ends on, skipping any meme already in it.
     var lookalikeTrail by remember { mutableStateOf(false) }
     var closeSheetSignal by remember { mutableIntStateOf(0) }
+    fun openSimilar(next: Meme) {
+        if (!settled) return
+        closeSheetSignal++
+        val index = pageList.indexOfFirst { it.id == next.id }
+        scope.launch {
+            if (index >= 0) {
+                pagerState.scrollToPage(index)
+            } else {
+                val at = pagerState.settledPage + 1
+                pageList = pageList.take(at) + next + pageList.drop(at)
+                // Wait for the new page to be laid out before scrolling to its index.
+                withFrameNanos { }
+                withFrameNanos { }
+                pagerState.scrollToPage(at)
+            }
+        }
+    }
     fun startLookalikeTrail() {
-        val here = pagerState.currentPage
+        if (!settled) return
+        val here = pagerState.settledPage
         val inList = pageList.take(here + 1).mapTo(HashSet()) { it.id }
         val next = similarHits.map { it.meme }.filter { inList.add(it.id) }
         if (next.isEmpty()) {
@@ -318,7 +349,14 @@ internal fun ViewerModal(
         snapshotFlow { pagerState.settledPage }.collect { page ->
             if (page < pageList.size - 3) return@collect
             val last = pageList.last()
-            val more = withContext(Dispatchers.IO) { store.similar(last.id, limit = 24) }
+            val more = try {
+                withContext(Dispatchers.IO) { store.similar(last.id, limit = 24) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                Toast.makeText(context, "Couldn’t load more look-alikes", Toast.LENGTH_SHORT).show()
+                return@collect
+            }
             val inList = pageList.mapTo(HashSet()) { it.id }
             val fresh = more.map { it.meme }.filter { inList.add(it.id) }
             if (fresh.isNotEmpty()) pageList = pageList + fresh
@@ -327,7 +365,6 @@ internal fun ViewerModal(
     val dockTitle = currentMeme.tags.maxByOrNull { it.score }?.label
         ?: currentMeme.caption.takeIf { it.isNotBlank() }?.substringBefore(',')?.take(40)
         ?: if (currentMeme.kind == "video") "Video" else "Meme"
-    val dockSubtitle = currentMeme.modifiedAt.takeIf { it > 0 }?.let { DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(it)) }.orEmpty()
 
     Dialog(
         onDismissRequest = onClose,
@@ -341,9 +378,12 @@ internal fun ViewerModal(
             pagerState = pagerState,
             current = currentMeme,
             title = dockTitle,
-            subtitle = dockSubtitle,
-            copying = copying,
-            onCopy = ::copyCurrent,
+            settled = settled,
+            quickActions = {
+                ViewerActions(running, enabled = settled) { action ->
+                    perform(ViewerRequest(action, currentMeme, searchText))
+                }
+            },
             onClose = onClose,
             searchText = searchText,
             closeSheetSignal = closeSheetSignal,
@@ -357,25 +397,18 @@ internal fun ViewerModal(
                         IconButton(onClick = { onRemix(currentMeme) }) {
                             Text("✎", color = MemegetColors.Volt, fontSize = 18.sp)
                         }
-                        IconButton(onClick = {
-                            scope.launch {
-                                try {
-                                    files.share(context, listOf(currentMeme))
-                                } catch (cancelled: CancellationException) {
-                                    throw cancelled
-                                } catch (e: Exception) {
-                                    Toast.makeText(context, "Could not share: ${e.message ?: e.toString()}", Toast.LENGTH_LONG).show()
-                                }
-                            }
-                        }) {
-                            Text("↗", color = MemegetColors.TextPrimary, fontSize = 18.sp)
-                        }
-                        IconButton(onClick = { showDeleteDialog = true }) {
-                            Text("🗑", color = MemegetColors.Danger, fontSize = 16.sp)
+                        IconButton(onClick = { showDeleteDialog = true }, enabled = running == null) {
+                            Icon(MemegetIcons.Delete, contentDescription = "Delete meme", tint = if (running == null) MemegetColors.Danger else MemegetColors.TextMuted)
                         }
                         Box {
                             IconButton(onClick = { showMoreMenu = true }) {
-                                Text("⋯", color = MemegetColors.TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                                Text(
+                                    text = "⋯",
+                                    modifier = Modifier.clearAndSetSemantics { contentDescription = "More actions" },
+                                    color = MemegetColors.TextPrimary,
+                                    fontSize = 20.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
                             }
                             DropdownMenu(
                                 expanded = showMoreMenu,
@@ -484,50 +517,20 @@ internal fun ViewerModal(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                onClick = { copyCurrent() },
-                                enabled = !copying,
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            ) {
-                                Text(if (copying) "Copying…" else "Copy meme", style = MaterialTheme.typography.labelSmall)
-                            }
-
-                            OutlinedButton(
-                                onClick = {
-                                    scope.launch {
-                                        try {
-                                            val mime = MediaIoUtils.mimeForName(currentMeme.name)
-                                            files.exportToDownloads(currentMeme.uri, currentMeme.name, mime)
-                                            Toast.makeText(context, "Saved to Downloads", Toast.LENGTH_SHORT).show()
-                                        } catch (cancelled: CancellationException) {
-                                            throw cancelled
-                                        } catch (e: Exception) {
-                                            Toast.makeText(context, "Could not export: ${e.message ?: e.toString()}", Toast.LENGTH_LONG).show()
-                                        }
-                                    }
-                                },
-                                enabled = !copying,
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            ) {
-                                Text("Download", style = MaterialTheme.typography.labelSmall)
-                            }
-
-                            OutlinedButton(
-                                onClick = {
-                                    coordinator.start(listOf(currentMeme.id))
-                                    Toast.makeText(context, "Re-analysis queued", Toast.LENGTH_SHORT).show()
-                                },
-                                enabled = !copying,
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            ) {
-                                Text("Re-analyze", style = MaterialTheme.typography.labelSmall)
-                            }
+                        OutlinedButton(
+                            onClick = {
+                                coordinator.start(listOf(currentMeme.id))
+                                Toast.makeText(context, "Re-analysis queued", Toast.LENGTH_SHORT).show()
+                            },
+                            enabled = running == null,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text("Re-analyze", style = MaterialTheme.typography.labelSmall)
                         }
 
                         Button(
                             onClick = { onRemix(currentMeme) },
-                            enabled = !copying,
+                            enabled = running == null,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = MemegetColors.Volt,
                                 contentColor = MemegetColors.Background,
@@ -551,7 +554,7 @@ internal fun ViewerModal(
                                     }
                                 }
                             },
-                            enabled = !copying,
+                            enabled = running == null,
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = MemegetColors.Warning),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                         ) {
@@ -820,6 +823,9 @@ internal fun ViewerModal(
                                         modifier = Modifier.size(20.dp),
                                     )
                                 }
+                            } else if (similarFailed) {
+                                Text("Couldn’t load similar memes", style = MaterialTheme.typography.bodyMedium)
+                                TextButton(onClick = { loadingSimilar = true }) { Text("Retry") }
                             } else if (similarHits.isEmpty()) {
                                 Text(
                                     text = "No similar memes found in current index.",
@@ -834,10 +840,7 @@ internal fun ViewerModal(
                                     items(similarHits, key = { it.meme.id }) { hit ->
                                         SimilarMemeThumbnail(
                                             hit = hit,
-                                            onClick = {
-                                                currentMeme = hit.meme
-                                                onNavigateToMeme(hit.meme)
-                                            },
+                                            onClick = { openSimilar(hit.meme) },
                                         )
                                     }
                                 }
@@ -848,6 +851,30 @@ internal fun ViewerModal(
                     }
                 }
             }
+        )
+    }
+
+    failed?.let { request ->
+        AlertDialog(
+            onDismissRequest = { failed = null },
+            title = { Text(request.action.failure) },
+            text = {
+                Text(
+                    request.meme.name.ifBlank { "This file" } + "\n" +
+                        if (request.action == ViewerAction.Save) {
+                            "Check that the file is available and your device has space."
+                        } else {
+                            "Check that the file is still available on this device."
+                        },
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { perform(request) }) { Text("Retry") }
+            },
+            dismissButton = {
+                TextButton(onClick = { failed = null }) { Text("Cancel") }
+            },
+            containerColor = MemegetColors.Surface,
         )
     }
 
@@ -1266,9 +1293,57 @@ internal fun ViewerModal(
     }
 }
 
-/** Plays [uri] on a loop. [startAt], a fraction of the clip, starts it a second before that point instead of the top. */
+private enum class ViewerAction(val label: String, val progress: String, val failure: String) {
+    Share("Share", "Preparing to share…", "Couldn’t share this file"),
+    Copy("Copy", "Copying…", "Couldn’t copy to the clipboard"),
+    Save("Save", "Saving to Downloads…", "Couldn’t save to Downloads"),
+}
+
+private class ViewerRequest(val action: ViewerAction, val meme: Meme, val searchText: String)
+
 @Composable
-internal fun VideoPlayerView(uri: String, startAt: Float? = null) {
+private fun ViewerActions(running: ViewerRequest?, enabled: Boolean, onAction: (ViewerAction) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().height(48.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+    ) {
+        if (running != null) {
+            CircularProgressIndicator(color = MemegetColors.Volt, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+            Text(
+                text = "${running.action.progress} ${running.meme.name}",
+                modifier = Modifier.padding(horizontal = 8.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                color = MemegetColors.TextPrimary,
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        } else {
+            ViewerAction.entries.forEach { action ->
+                TextButton(
+                    onClick = { onAction(action) },
+                    enabled = enabled,
+                    modifier = Modifier.weight(1f).height(48.dp),
+                    contentPadding = PaddingValues(0.dp),
+                ) {
+                    Text(
+                        text = action.label,
+                        modifier = Modifier.clearAndSetSemantics {
+                            contentDescription = if (action == ViewerAction.Save) "Save to Downloads" else "${action.label} meme"
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Plays [uri] on a loop. [startAt], a fraction of the clip, starts it a second before that point instead of the top. */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+@Composable
+internal fun VideoPlayerView(uri: String, startAt: Float?, onControlsVisible: (Boolean) -> Unit, onError: () -> Unit) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val exoPlayer = remember(uri) {
@@ -1282,8 +1357,16 @@ internal fun VideoPlayerView(uri: String, startAt: Float? = null) {
         }
     }
 
+    val reportError by rememberUpdatedState(onError)
     DisposableEffect(exoPlayer) {
-        onDispose { exoPlayer.release() }
+        val listener = object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) { reportError() }
+        }
+        exoPlayer.addListener(listener)
+        onDispose {
+            exoPlayer.removeListener(listener)
+            exoPlayer.release()
+        }
     }
 
     DisposableEffect(exoPlayer, startAt) {
@@ -1319,10 +1402,12 @@ internal fun VideoPlayerView(uri: String, startAt: Float? = null) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    val controlsVisible by rememberUpdatedState(onControlsVisible)
     AndroidView(
         factory = { ctx ->
-            // From a layout so the player draws on a TextureView, which the viewer's rounded card can clip.
-            (LayoutInflater.from(ctx).inflate(R.layout.viewer_player_view, null) as PlayerView).apply {
+            PlayerView(ctx).apply {
+                setEnableComposeSurfaceSyncWorkaround(true)
+                setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { controlsVisible(it == View.VISIBLE) })
                 useController = true
                 setShowNextButton(false)
                 setShowPreviousButton(false)
@@ -1358,16 +1443,14 @@ private fun DetailSection(
         ) {
             Text(
                 text = title,
+                modifier = Modifier.weight(1f),
                 style = MaterialTheme.typography.titleSmall,
                 color = MemegetColors.TextPrimary,
             )
             if (actionLabel != null && onAction != null) {
-                Text(
-                    text = actionLabel,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MemegetColors.Volt,
-                    modifier = Modifier.clickable { onAction() },
-                )
+                TextButton(onClick = onAction) {
+                    Text(actionLabel, style = MaterialTheme.typography.labelMedium)
+                }
             }
         }
         content()
@@ -1459,7 +1542,7 @@ private fun SimilarMemeThumbnail(
             .size(76.dp)
             .clip(RoundedCornerShape(6.dp))
             .background(MemegetColors.SurfaceVariant)
-            .clickable { onClick() },
+            .clickable(role = Role.Button, onClickLabel = "Open similar meme", onClick = onClick),
     ) {
         SubcomposeAsyncImage(
             model = ImageRequest.Builder(context)

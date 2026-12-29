@@ -12,12 +12,14 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -25,7 +27,8 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
@@ -60,13 +63,13 @@ internal fun MemeGrid(
     activeMemeId: Long?,
     onItemClick: (Meme) -> Unit,
     onItemLongClick: (Meme) -> Unit,
+    gridState: LazyGridState,
     onLoadMore: () -> Unit,
     hasMore: Boolean,
     isLoadingMore: Boolean,
     modifier: Modifier = Modifier,
     headerContent: (@Composable () -> Unit)? = null,
     emptyContent: (@Composable () -> Unit)? = null,
-    gridState: LazyGridState = rememberLazyGridState(),
     copiedMemeId: Long? = null,
     copyingMemeId: Long? = null,
     onQuickCopy: ((Meme) -> Unit)? = null,
@@ -75,42 +78,44 @@ internal fun MemeGrid(
 ) {
     val bottomBarSpace = if (bottomBar != null) BROWSE_BAR_SPACE else 0.dp
     val coroutineScope = rememberCoroutineScope()
-    val showTopButton by remember {
+    val showTopButton by remember(gridState) {
         derivedStateOf {
             gridState.firstVisibleItemIndex > 30
         }
     }
 
     // Detect when user scrolls near the end to trigger infinite keyset load
-    val shouldLoadMore by remember(hasMore, isLoadingMore, memes.size) {
+    val shouldLoadMore by remember(gridState, hasMore, isLoadingMore, memes.size) {
         derivedStateOf {
             if (!hasMore || isLoadingMore || memes.isEmpty()) {
                 false
             } else {
-                val lastVisibleIndex = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-                val totalItems = gridState.layoutInfo.totalItemsCount
-                lastVisibleIndex >= totalItems - 12
+                val layout = gridState.layoutInfo
+                val lastVisibleIndex = layout.visibleItemsInfo.lastOrNull()?.index
+                lastVisibleIndex != null && lastVisibleIndex >= layout.totalItemsCount - 12
             }
         }
     }
 
-    LaunchedEffect(shouldLoadMore) {
+    LaunchedEffect(gridState, shouldLoadMore, memes.size) {
         if (shouldLoadMore) {
             onLoadMore()
         }
     }
 
     if (memes.isEmpty() && !isLoadingMore && emptyContent != null) {
-        Column(modifier = modifier.fillMaxSize()) {
-            headerContent?.invoke()
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                contentAlignment = Alignment.Center,
+        // Let the actions and switcher scroll together on short screens instead of covering one another.
+        BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+            val available = if (maxHeight > bottomBarSpace) maxHeight - bottomBarSpace else 0.dp
+            Column(
+                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                emptyContent()
-                if (bottomBar != null) Box(Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp)) { bottomBar() }
+                headerContent?.invoke()
+                Box(Modifier.fillMaxWidth().heightIn(min = available), contentAlignment = Alignment.Center) {
+                    emptyContent()
+                }
+                if (bottomBar != null) Box(Modifier.padding(vertical = 12.dp)) { bottomBar() }
             }
         }
     } else {

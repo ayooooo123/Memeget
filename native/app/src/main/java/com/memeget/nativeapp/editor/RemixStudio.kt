@@ -15,17 +15,23 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import com.memeget.nativeapp.ui.MemegetIcons
 import androidx.compose.material3.AlertDialog
@@ -35,8 +41,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -49,17 +53,26 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.memeget.nativeapp.InferenceEngine
 import com.memeget.nativeapp.Meme
 import com.memeget.nativeapp.LibraryFiles
+import com.memeget.nativeapp.placedOnlyWhen
 import expo.modules.memegetbg.MemeImageRenderer
 import expo.modules.memegetbg.MemeMediaProbe
 import kotlinx.coroutines.CancellationException
@@ -67,6 +80,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -113,6 +127,10 @@ internal fun RemixStudio(
             EditorAssetStorage.cleanExpiredAssets(context)
         }
     }
+    var closing by remember { mutableStateOf(false) }
+    var journaledProject by remember { mutableStateOf<MemeEditProject?>(null) }
+    var draftSaveFailed by remember { mutableStateOf(false) }
+
     // Probe media and check draft journal on enter
     LaunchedEffect(meme.uri) {
         val probe = withContext(Dispatchers.IO) {
@@ -165,47 +183,62 @@ internal fun RemixStudio(
             // A draft equal to a fresh project carries no edits; drop it instead of
             // ambushing the next open with a pointless restore prompt.
             if (draftResult.restored) DraftJournalStore.discardDraft(context, sessionId)
+            journaledProject = defaultProj
             history = createProjectHistory(defaultProj)
             loadingState = StudioLoadingState.Ready
         }
     }
 
-    // Debounced autosave (only when in Ready state to never overwrite pending drafts)
-    val currentHistory = history
-    LaunchedEffect(currentHistory?.present, loadingState) {
-        if (loadingState !is StudioLoadingState.Ready) return@LaunchedEffect
-        val proj = currentHistory?.present ?: return@LaunchedEffect
-        val baseline = initialProject ?: return@LaunchedEffect
-        if (proj == baseline) {
-            // No edits worth restoring. Clear any stale draft so the next open
-            // starts clean instead of asking to restore the untouched default.
+    suspend fun writeDraft(project: MemeEditProject): Boolean {
+        // A cancelled write may already have reached disk. Don't skip a subsequent undo to the old value.
+        journaledProject = null
+        val saved = if (project == initialProject) {
             DraftJournalStore.discardDraft(context, sessionId)
-            return@LaunchedEffect
+            true
+        } else {
+            DraftJournalStore.saveDraft(
+                context, sessionId, project, sourceProbeResult?.byteSize, sourceProbeResult?.modifiedTimeMs
+            )
         }
-        delay(500)
-        val probe = sourceProbeResult
-        DraftJournalStore.saveDraft(
-            context = context,
-            sessionId = sessionId,
-            project = proj,
-            sourceByteSize = probe?.byteSize,
-            sourceModifiedTimeMs = probe?.modifiedTimeMs
-        )
+        if (saved) journaledProject = project
+        if (!saved && !draftSaveFailed) {
+            Toast.makeText(context, "Draft not saved. Check free space and try again.", Toast.LENGTH_LONG).show()
+        }
+        draftSaveFailed = !saved
+        return saved
     }
+
+    // Only completed gestures belong in a draft. The parent can remove this dialog during the debounce
+    // (notably on rotation), so flush the latest edit before the session goes away.
+    LaunchedEffect(sessionId) {
+        try {
+            snapshotFlow { if (closing) null else history?.let { it.transaction?.baseline ?: it.present } }
+                .collectLatest { project ->
+                    if (project == null || project == journaledProject) return@collectLatest
+                    if (project != initialProject) delay(500)
+                    if (!closing) writeDraft(project)
+                }
+        } finally {
+            val latest = history?.let { it.transaction?.baseline ?: it.present }
+            if (!closing && latest != null && latest != journaledProject) {
+                withContext(NonCancellable) { writeDraft(latest) }
+            }
+        }
+    }
+
+    val currentHistory = history
 
     // Restore draft prompt dialog
     val promptState = loadingState as? StudioLoadingState.PromptRestore
     if (promptState != null) {
         AlertDialog(
-            onDismissRequest = {
-                history = createProjectHistory(promptState.fresh)
-                loadingState = StudioLoadingState.Ready
-            },
+            onDismissRequest = onClose,
             title = { Text("Restore previous edits?", color = Color.White, fontWeight = FontWeight.Bold) },
             text = { Text("A previous unsaved editing session for this meme was recovered.", color = Color(0xFF8B949E)) },
             confirmButton = {
                 Button(
                     onClick = {
+                        journaledProject = promptState.restored
                         history = createProjectHistory(promptState.restored)
                         loadingState = StudioLoadingState.Ready
                     },
@@ -265,6 +298,8 @@ internal fun RemixStudio(
     var exportStage by remember { mutableStateOf("exporting") }
     var exportJob by remember { mutableStateOf<Job?>(null) }
     var showDiscardConfirmDialog by remember { mutableStateOf(false) }
+    var panelExpanded by remember { mutableStateOf(true) }
+    val focusManager = LocalFocusManager.current
     val stickerPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
             scope.launch {
@@ -277,8 +312,16 @@ internal fun RemixStudio(
                         assetUri = copiedUri.toString(),
                         keyframes = listOf(TransformKeyframe(center = NormalizedPoint(0.5f, 0.5f), scale = 1f))
                     )
-                    history = applyProjectAction(currentHistory, ProjectAction.AddLayer(layer))
-                    selectedLayerId = layer.id
+                    val live = checkNotNull(history)
+                    if (live.present.layers.size >= ProjectLimits.MAX_LAYERS) {
+                        Toast.makeText(context, "Layer limit reached. Delete a layer first.", Toast.LENGTH_LONG).show()
+                    } else {
+                        history = applyProjectAction(live, ProjectAction.AddLayer(layer))
+                        selectedLayerId = layer.id
+                        beforeMode = false
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
                 } catch (e: Exception) {
                     withContext(Dispatchers.Main) {
                         Toast.makeText(context, "Failed to load sticker: ${e.message}", Toast.LENGTH_SHORT).show()
@@ -307,7 +350,8 @@ internal fun RemixStudio(
                 when (destination) {
                     StudioExportDestination.LIBRARY -> {
                         val savedId = files.saveNew(uri, name, if (isVideo) "video" else "image")
-                        DraftJournalStore.discardDraft(context, sessionId)
+                        closing = true
+                        withContext(NonCancellable) { DraftJournalStore.discardDraft(context, sessionId) }
                         showExportDialog = false
                         onSaved(savedId)
                     }
@@ -320,7 +364,6 @@ internal fun RemixStudio(
                     }
                     StudioExportDestination.DOWNLOADS -> {
                         files.exportToDownloads(uri, name, if (isVideo) "video/mp4" else "image/png")
-                        DraftJournalStore.discardDraft(context, sessionId)
                         showExportDialog = false
                         Toast.makeText(context, "Exported to Downloads", Toast.LENGTH_SHORT).show()
                     }
@@ -336,69 +379,93 @@ internal fun RemixStudio(
         }
     }
 
-    // Leave without laundering an untouched project into a draft. Only real
-    // edits survive into the restore prompt.
-    fun exitStudio() {
+    fun exitStudio(discard: Boolean) {
+        if (closing) return
+        val project = checkNotNull(history).present
+        closing = true
         scope.launch {
-            val present = currentHistory.present
-            if (present == initialProject) {
-                DraftJournalStore.discardDraft(context, sessionId)
-            } else {
-                DraftJournalStore.saveDraft(context, sessionId, present)
+            val saved = withContext(NonCancellable) {
+                if (discard) {
+                    DraftJournalStore.discardDraft(context, sessionId)
+                    true
+                } else {
+                    // Explicit Keep also renews an older restored draft's expiry.
+                    (project == initialProject && project == journaledProject) || writeDraft(project)
+                }
             }
-            withContext(Dispatchers.Main) { onClose() }
+            if (saved && (discard || history?.present == project)) {
+                onClose()
+            } else {
+                closing = false
+                showDiscardConfirmDialog = true
+            }
         }
     }
 
-    // Intercept back button
+    fun requestExit() {
+        focusManager.clearFocus()
+        if (checkNotNull(history).present != initialProject) showDiscardConfirmDialog = true
+        else exitStudio(discard = false)
+    }
+
+    fun togglePanel() {
+        focusManager.clearFocus()
+        panelExpanded = !panelExpanded
+    }
+
     BackHandler {
-        if (isExporting) {
-            exportJob?.cancel()
-            showExportDialog = false
-            return@BackHandler
-        }
-        if (currentHistory.past.isNotEmpty()) {
-            showDiscardConfirmDialog = true
-        } else {
-            exitStudio()
+        when {
+            closing -> Unit
+            isExporting -> {
+                exportJob?.cancel()
+                showExportDialog = false
+            }
+            beforeMode -> beforeMode = false
+            panelExpanded -> togglePanel()
+            else -> requestExit()
         }
     }
 
-    // Discard confirm dialog
     if (showDiscardConfirmDialog) {
         AlertDialog(
-            onDismissRequest = { showDiscardConfirmDialog = false },
+            onDismissRequest = { if (!closing) showDiscardConfirmDialog = false },
             title = { Text("Exit Editor", color = Color.White, fontWeight = FontWeight.Bold) },
-            text = { Text("You have unsaved edits. Discard changes or keep draft for next time?", color = Color(0xFF8B949E)) },
+            text = {
+                Text(
+                    if (draftSaveFailed) "Draft not saved. Check free space and try again, or keep editing."
+                    else "Keep a draft for next time or discard your edits?",
+                    color = if (draftSaveFailed) Color(0xFFFF5252) else Color(0xFF8B949E)
+                )
+            },
             confirmButton = {
                 Button(
-                    onClick = {
-                        showDiscardConfirmDialog = false
-                        scope.launch {
-                            currentHistory.present.let { DraftJournalStore.saveDraft(context, sessionId, it) }
-                            withContext(Dispatchers.Main) { onClose() }
-                        }
-                    },
+                    onClick = { exitStudio(discard = false) },
+                    enabled = !closing,
+                    modifier = Modifier.heightIn(min = 48.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD8FF4A))
                 ) {
                     Text("Keep Draft & Exit", color = Color.Black, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
-                TextButton(onClick = {
-                    showDiscardConfirmDialog = false
-                    scope.launch {
-                        DraftJournalStore.discardDraft(context, sessionId)
-                        withContext(Dispatchers.Main) { onClose() }
-                    }
-                }) {
+                TextButton(
+                    onClick = { showDiscardConfirmDialog = false },
+                    enabled = !closing,
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
+                    Text("Keep Editing", color = Color.White)
+                }
+                TextButton(
+                    onClick = { exitStudio(discard = true) },
+                    enabled = !closing,
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) {
                     Text("Discard", color = Color(0xFFFF5252))
                 }
             },
             containerColor = Color(0xFF161B22)
         )
     }
-
 
     // Export Sheet / Dialog
     if (showExportDialog) {
@@ -469,15 +536,9 @@ internal fun RemixStudio(
         )
     }
 
-    // Main Studio Layout
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color(0xFF0E1116))
-            .safeDrawingPadding()
-    ) {
+    StudioLayout { panelHeight, compactInput ->
         // --- 1. Top Header Bar ---
-        Row(
+        if (!compactInput) Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(Color(0xFF161B22))
@@ -485,53 +546,28 @@ internal fun RemixStudio(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            IconButton(onClick = {
-                if (currentHistory.past.isNotEmpty()) showDiscardConfirmDialog = true
-                else exitStudio()
-            }) {
-                Icon(MemegetIcons.Close, contentDescription = "Close", tint = Color.White)
+            IconButton(onClick = { requestExit() }, enabled = !closing, modifier = Modifier.size(48.dp)) {
+                Icon(MemegetIcons.Close, contentDescription = "Close editor", tint = Color.White)
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                // Before / After Button
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(if (beforeMode) Color(0xFFD8FF4A) else Color(0xFF21262D))
-                        .clickable { beforeMode = !beforeMode }
-                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                ) {
-                    Text(
-                        if (beforeMode) "ORIGINAL" else "BEFORE",
-                        color = if (beforeMode) Color.Black else Color.White,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-
-                // Undo
-                IconButton(
-                    onClick = { history = undoProjectHistory(currentHistory) },
-                    enabled = canUndo(currentHistory)
-                ) {
-                    Icon(
-                        MemegetIcons.Undo,
-                        contentDescription = "Undo",
-                        tint = if (canUndo(currentHistory)) Color.White else Color(0xFF484F58)
-                    )
-                }
-
-                // Redo
-                IconButton(
-                    onClick = { history = redoProjectHistory(currentHistory) },
-                    enabled = canRedo(currentHistory)
-                ) {
-                    Icon(
-                        MemegetIcons.Redo,
-                        contentDescription = "Redo",
-                        tint = if (canRedo(currentHistory)) Color.White else Color(0xFF484F58)
-                    )
-                }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(if (beforeMode) Color(0xFFD8FF4A) else Color(0xFF21262D))
+                    .toggleable(value = beforeMode, role = Role.Button) {
+                        focusManager.clearFocus()
+                        beforeMode = it
+                    }
+                    .heightIn(min = 48.dp)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    if (beforeMode) "ORIGINAL" else "BEFORE",
+                    color = if (beforeMode) Color.Black else Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
             }
 
             // Export / Save Button
@@ -568,7 +604,14 @@ internal fun RemixStudio(
                 onUpdateLayer = { updated ->
                     history = applyProjectAction(checkNotNull(history), ProjectAction.UpdateLayer(updated))
                 },
-                onSelectLayer = { selectedLayerId = it },
+                onSelectLayer = { id ->
+                    if (id != selectedLayerId) focusManager.clearFocus()
+                    selectedLayerId = id
+                    val canExpandTextPanel = !panelExpanded && activeTool == "text" && id != null
+                    if (canExpandTextPanel && activeProject.layers.any { it.id == id && it is MemeEditLayer.Text }) {
+                        panelExpanded = true
+                    }
+                },
                 onUpdateBase = { updatedBase ->
                     history = applyProjectAction(checkNotNull(history), ProjectAction.SetBaseTransform(updatedBase))
                 },
@@ -588,10 +631,7 @@ internal fun RemixStudio(
                         points = listOf(startPt),
                         filled = drawSettings.filled
                     )
-                    val updatedLayer = drawLayer.copy(
-                        elements = drawLayer.elements + newElem,
-                        opacity = drawOpacity
-                    )
+                    val updatedLayer = drawLayer.copy(elements = drawLayer.elements + newElem)
                     history = if (hasLayer) {
                         applyProjectAction(liveHistory, ProjectAction.UpdateLayer(updatedLayer))
                     } else {
@@ -633,17 +673,12 @@ internal fun RemixStudio(
         }
 
         // --- 3. Active Tool Panel / Drawer ---
-        Surface(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(240.dp),
-            color = Color(0xFF161B22),
-            tonalElevation = 4.dp
-        ) {
-            when (activeTool) {
+        StudioDrawer(activeTool, panelExpanded, panelHeight) { tool ->
+            when (tool) {
                 "text" -> {
                     val sel = activeProject.layers.find { it.id == selectedLayerId } as? MemeEditLayer.Text
                     TextInspectorPanel(
+                        canAddLayer = activeProject.layers.size < ProjectLimits.MAX_LAYERS,
                         selectedLayer = sel,
                         onUpdateLayer = { updated ->
                             history = applyProjectAction(currentHistory, ProjectAction.UpdateLayer(updated))
@@ -657,8 +692,10 @@ internal fun RemixStudio(
                                 fontSize = 0.118f,
                                 style = TextStyle(preset = "impact")
                             )
-                            history = applyProjectAction(currentHistory, ProjectAction.AddLayer(newLayer))
+                            history = applyProjectAction(checkNotNull(history), ProjectAction.AddLayer(newLayer))
                             selectedLayerId = nextId
+                            beforeMode = false
+                            isPlaying = false
                         },
                         onDuplicateLayer = {
                             sel?.let {
@@ -686,9 +723,12 @@ internal fun RemixStudio(
                     )
                 }
                 "draw" -> {
+                    val drawing = activeProject.layers.firstOrNull { it is MemeEditLayer.Draw } as? MemeEditLayer.Draw
                     DrawToolPanel(
                         settings = drawSettings,
-                        opacity = drawOpacity,
+                        strokeCount = drawing?.elements?.size ?: 0,
+                        drawingInProgress = currentHistory.transaction != null,
+                        opacity = drawing?.opacity ?: drawOpacity,
                         onChangeSettings = { drawSettings = it },
                         onChangeOpacity = { newOp ->
                             drawOpacity = newOp
@@ -698,16 +738,13 @@ internal fun RemixStudio(
                             }
                         },
                         onUndoLast = {
-                            val drawLayer = activeProject.layers.find { it is MemeEditLayer.Draw } as? MemeEditLayer.Draw
-                            if (drawLayer != null && drawLayer.elements.isNotEmpty()) {
-                                val dropped = drawLayer.elements.dropLast(1)
-                                history = applyProjectAction(currentHistory, ProjectAction.SetDrawElements(drawLayer.id, dropped))
+                            if (drawing != null) {
+                                history = applyProjectAction(currentHistory, ProjectAction.SetDrawElements(drawing.id, drawing.elements.dropLast(1)))
                             }
                         },
                         onClearAll = {
-                            val drawLayer = activeProject.layers.find { it is MemeEditLayer.Draw } as? MemeEditLayer.Draw
-                            if (drawLayer != null) {
-                                history = applyProjectAction(currentHistory, ProjectAction.SetDrawElements(drawLayer.id, emptyList()))
+                            if (drawing != null) {
+                                history = applyProjectAction(currentHistory, ProjectAction.SetDrawElements(drawing.id, emptyList()))
                             }
                         }
                     )
@@ -888,7 +925,7 @@ internal fun RemixStudio(
                         engine = engine,
                         backgroundSpec = activeProject.background,
                         onUpdateBackground = { newBg ->
-                            history = applyProjectAction(currentHistory, ProjectAction.SetBackground(newBg))
+                            history = applyProjectAction(checkNotNull(history), ProjectAction.SetBackground(newBg))
                         },
                         onAddCutoutLayer = addCutout@ { result, subjectIdx, outline, shadow, duplicate ->
                             val cutout = if (subjectIdx != null && subjectIdx in result.subjects.indices) {
@@ -898,6 +935,12 @@ internal fun RemixStudio(
                             }
                             if (cutout == null || cutout.cutoutUri.isBlank() || cutout.bounds.width <= 0 || cutout.bounds.height <= 0) {
                                 Toast.makeText(context, "No subject cutout was produced", Toast.LENGTH_LONG).show()
+                                return@addCutout
+                            }
+                            val live = checkNotNull(history)
+                            val required = if (duplicate) 2 else 1
+                            if (live.present.layers.size + required > ProjectLimits.MAX_LAYERS) {
+                                Toast.makeText(context, "Not enough layer slots. Delete a layer first.", Toast.LENGTH_LONG).show()
                                 return@addCutout
                             }
                             val sourceCenter = NormalizedPoint(
@@ -942,10 +985,9 @@ internal fun RemixStudio(
                                     outlineScale = outline,
                                     shadowScale = 0f
                                 )
-                                val withDup = applyProjectAction(currentHistory, ProjectAction.AddLayer(duplicateLayer))
-                                history = applyProjectAction(withDup, ProjectAction.AddLayer(mainLayer))
+                                history = applyProjectAction(live, ProjectAction.AddLayers(listOf(duplicateLayer, mainLayer)))
                             } else {
-                                history = applyProjectAction(currentHistory, ProjectAction.AddLayer(mainLayer))
+                                history = applyProjectAction(live, ProjectAction.AddLayer(mainLayer))
                             }
                             selectedLayerId = mainLayer.id
                             Toast.makeText(context, "Cutout added as layer", Toast.LENGTH_SHORT).show()
@@ -1093,13 +1135,18 @@ internal fun RemixStudio(
         }
 
         // --- 4. Bottom Tool Rail ---
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(Color(0xFF0E1116))
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        if (!compactInput) StudioToolBar(
+            history = currentHistory,
+            onUndo = {
+                history = undoProjectHistory(checkNotNull(history))
+                beforeMode = false
+            },
+            onRedo = {
+                history = redoProjectHistory(checkNotNull(history))
+                beforeMode = false
+            },
+            expanded = panelExpanded,
+            onTogglePanel = { togglePanel() }
         ) {
             val tools = if (activeProject.source.kind == MediaEditKind.VIDEO) {
                 listOf(
@@ -1131,18 +1178,24 @@ internal fun RemixStudio(
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
                         .background(if (selected) Color(0xFFD8FF4A) else Color(0xFF21262D))
-                        .clickable {
+                        .selectable(selected = selected, role = Role.Tab) {
+                            focusManager.clearFocus()
                             // Cropping or painting over a moving frame is a fight; freeze it first.
                             if (toolId == "transform" || toolId == "remove") isPlaying = false
                             activeTool = toolId
+                            panelExpanded = true
+                            beforeMode = false
                         }
-                        .padding(horizontal = 14.dp, vertical = 8.dp)
+                        .heightIn(min = 48.dp)
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.Center
                 ) {
                     Text(
                         label,
+                        modifier = Modifier.clearAndSetSemantics { contentDescription = label.substringAfter(' ') },
                         color = if (selected) Color.Black else Color.White,
                         fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
                     )
                 }
             }
@@ -1152,14 +1205,124 @@ internal fun RemixStudio(
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
                     .background(Color(0xFF21262D))
-                    .clickable { stickerPickerLauncher.launch("image/*") }
-                    .padding(horizontal = 14.dp, vertical = 8.dp)
+                    .clickable(role = Role.Button, onClickLabel = "Add sticker") {
+                        focusManager.clearFocus()
+                        stickerPickerLauncher.launch("image/*")
+                    }
+                    .heightIn(min = 48.dp)
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center
             ) {
                 Text(
                     "★ Sticker",
                     color = Color.White,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold
+                )
+            }
+        }
+    }
+}
+
+@kotlin.OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun StudioLayout(content: @Composable ColumnScope.(Dp, Boolean) -> Unit) {
+    // safeDrawing includes the IME. On a short landscape keyboard viewport, give the field both bars' space.
+    BoxWithConstraints(Modifier.fillMaxSize().background(Color(0xFF0E1116)).safeDrawingPadding()) {
+        val compactInput = WindowInsets.isImeVisible && maxHeight < 250.dp
+        val panelHeight = if (compactInput) minOf(maxHeight, 160.dp)
+            else minOf(240.dp, maxOf(96.dp, (maxHeight - 120.dp) * 0.55f))
+        Column(Modifier.fillMaxSize()) { content(panelHeight, compactInput) }
+    }
+}
+
+@Composable
+private fun StudioDrawer(
+    activeTool: String,
+    expanded: Boolean,
+    height: Dp,
+    panel: @Composable (String) -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth().height(if (expanded) height else 0.dp).placedOnlyWhen(expanded),
+        color = Color(0xFF161B22),
+        tonalElevation = 4.dp
+    ) {
+        // These two panels own unfinished input and results outside project history. Keep visited panels
+        // composed but unplaced, just as the library stays alive behind Settings.
+        Box {
+            RetainedPanel(activeTool == "replace-text") { panel("replace-text") }
+            RetainedPanel(activeTool == "subject") { panel("subject") }
+            if (activeTool != "replace-text" && activeTool != "subject") panel(activeTool)
+        }
+    }
+}
+
+@Composable
+private fun RetainedPanel(visible: Boolean, content: @Composable () -> Unit) {
+    var visited by remember { mutableStateOf(visible) }
+    if (visible && !visited) LaunchedEffect(Unit) { visited = true }
+    if (visited || visible) Box(Modifier.placedOnlyWhen(visible)) { content() }
+}
+
+@Composable
+private fun StudioToolBar(
+    history: ProjectHistory,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
+    expanded: Boolean,
+    onTogglePanel: () -> Unit,
+    tools: @Composable () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        HistoryButton(true, history.past.size, history.transaction == null && canUndo(history), onUndo)
+        HistoryButton(false, history.future.size, canRedo(history), onRedo)
+        Row(
+            modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) { tools() }
+        IconButton(
+            onClick = onTogglePanel,
+            modifier = Modifier.size(48.dp).semantics {
+                stateDescription = if (expanded) "Expanded" else "Collapsed"
+            }
+        ) {
+            Icon(
+                if (expanded) MemegetIcons.KeyboardArrowDown else MemegetIcons.KeyboardArrowUp,
+                contentDescription = if (expanded) "Hide tool panel" else "Show tool panel",
+                tint = Color.White
+            )
+        }
+    }
+}
+
+@Composable
+private fun HistoryButton(undo: Boolean, count: Int, enabled: Boolean, onClick: () -> Unit) {
+    val label = if (undo) "Undo" else "Redo"
+    IconButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier.size(48.dp).semantics {
+            if (enabled) stateDescription = if (count == 1) "1 step available" else "$count steps available"
+        }
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Icon(
+                if (undo) MemegetIcons.Undo else MemegetIcons.Redo,
+                contentDescription = label,
+                modifier = Modifier.size(22.dp),
+                tint = if (enabled) Color.White else Color(0xFF8B949E)
+            )
+            if (enabled) {
+                Text(
+                    "$count",
+                    modifier = Modifier.clearAndSetSemantics {},
+                    color = Color(0xFFD8FF4A),
+                    fontSize = 11.sp,
+                    lineHeight = 13.sp
                 )
             }
         }

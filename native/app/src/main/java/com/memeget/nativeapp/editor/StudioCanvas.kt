@@ -534,8 +534,8 @@ internal fun StudioCanvas(
                                 onDragStart = { offset ->
                                     onBeginTransaction()
                                     val pt = NormalizedPoint(
-                                        (offset.x / canvasWidth).coerceIn(0f, 1f),
-                                        (offset.y / canvasHeight).coerceIn(0f, 1f)
+                                        (offset.x / size.width).coerceIn(0f, 1f),
+                                        (offset.y / size.height).coerceIn(0f, 1f)
                                     )
                                     activePoints = listOf(pt)
                                     onStartDrawStroke(pt)
@@ -543,8 +543,8 @@ internal fun StudioCanvas(
                                 onDrag = { change, _ ->
                                     change.consume()
                                     val pt = NormalizedPoint(
-                                        (change.position.x / canvasWidth).coerceIn(0f, 1f),
-                                        (change.position.y / canvasHeight).coerceIn(0f, 1f)
+                                        (change.position.x / size.width).coerceIn(0f, 1f),
+                                        (change.position.y / size.height).coerceIn(0f, 1f)
                                     )
                                     activePoints = if (drawSettings.shape == DrawShape.FREE) {
                                         DrawToolCore.appendFreehandPoint(activePoints, pt)
@@ -602,7 +602,7 @@ internal fun StudioCanvas(
                                 .offset(leftDp, topDp)
                                 .size(widthDp, heightDp)
                                 .border(1.5.dp, Color(0xFFD8FF4A))
-                                .pointerInput(selectedLayer.id) {
+                                .pointerInput(selectedLayer.id, canvasWidth, canvasHeight) {
                                     var gestureLayer = selectedLayer
                                     var gestureTimeUs = playheadUs
                                     detectDragGestures(
@@ -647,7 +647,7 @@ internal fun StudioCanvas(
                                     .offset(12.dp, 12.dp)
                                     .clip(CircleShape)
                                     .background(Color(0xFFD8FF4A))
-                                    .pointerInput(selectedLayer.id) {
+                                    .pointerInput(selectedLayer.id, canvasWidth, canvasHeight) {
                                         var gestureLayer = selectedLayer
                                         var gestureTimeUs = playheadUs
                                         detectDragGestures(
@@ -743,7 +743,7 @@ internal fun StudioCanvas(
                                 .offset(leftDp, topDp)
                                 .size(widthDp, heightDp)
                                 .border(1.5.dp, Color(0xFF58A6FF))
-                                .pointerInput(selectedLayer.id) {
+                                .pointerInput(selectedLayer.id, canvasWidth, canvasHeight) {
                                     var gestureLayer = selectedLayer
                                     detectDragGestures(
                                         onDragStart = {
@@ -773,7 +773,7 @@ internal fun StudioCanvas(
                                     .offset(10.dp, 10.dp)
                                     .clip(CircleShape)
                                     .background(Color(0xFF58A6FF))
-                                    .pointerInput(selectedLayer.id) {
+                                    .pointerInput(selectedLayer.id, canvasWidth, canvasHeight) {
                                         var gestureLayer = selectedLayer
                                         detectDragGestures(
                                             onDragStart = {
@@ -824,7 +824,7 @@ internal fun StudioCanvas(
                                 .offset(leftDp, topDp)
                                 .size(widthDp, heightDp)
                                 .border(1.5.dp, Color(0xFF3FB950))
-                                .pointerInput(selectedLayer.id) {
+                                .pointerInput(selectedLayer.id, canvasWidth, canvasHeight) {
                                     var gestureLayer = selectedLayer
                                     var gestureTimeUs = playheadUs
                                     detectDragGestures(
@@ -867,7 +867,7 @@ internal fun StudioCanvas(
                                     .offset(12.dp, 12.dp)
                                     .clip(CircleShape)
                                     .background(Color(0xFF3FB950))
-                                    .pointerInput(selectedLayer.id) {
+                                    .pointerInput(selectedLayer.id, canvasWidth, canvasHeight) {
                                         var gestureLayer = selectedLayer
                                         var gestureTimeUs = playheadUs
                                         detectDragGestures(
@@ -926,7 +926,7 @@ internal fun StudioCanvas(
                                 .offset(leftDp, topDp)
                                 .size(sizeDp)
                                 .border(1.5.dp, Color(0xFFE36209))
-                                .pointerInput(selectedLayer.id) {
+                                .pointerInput(selectedLayer.id, canvasWidth, canvasHeight) {
                                     var gestureLayer = selectedLayer
                                     var gestureTimeUs = playheadUs
                                     detectDragGestures(
@@ -969,7 +969,7 @@ internal fun StudioCanvas(
                                     .offset(12.dp, 12.dp)
                                     .clip(CircleShape)
                                     .background(Color(0xFFE36209))
-                                    .pointerInput(selectedLayer.id) {
+                                    .pointerInput(selectedLayer.id, canvasWidth, canvasHeight) {
                                         var gestureLayer = selectedLayer
                                         var gestureTimeUs = playheadUs
                                         detectDragGestures(
@@ -1045,7 +1045,7 @@ internal fun StudioCanvas(
                         .offset(leftDp, topDp)
                         .size(widthDp, heightDp)
                         .border(2.dp, Color(0xFFFFCC00))
-                        .pointerInput(Unit) {
+                        .pointerInput(canvasWidth, canvasHeight) {
                             detectDragGestures(
                                 onDragStart = {
                                     startRect = checkNotNull(ocrRegionState.value)
@@ -1070,7 +1070,7 @@ internal fun StudioCanvas(
                             .offset(10.dp, 10.dp)
                             .clip(CircleShape)
                             .background(Color(0xFFFFCC00))
-                            .pointerInput(Unit) {
+                            .pointerInput(canvasWidth, canvasHeight) {
                                 detectDragGestures(
                                     onDragStart = {
                                         startRect = checkNotNull(ocrRegionState.value)

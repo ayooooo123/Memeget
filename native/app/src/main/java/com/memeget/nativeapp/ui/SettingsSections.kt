@@ -11,9 +11,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -21,6 +21,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -32,11 +33,19 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -57,30 +66,173 @@ import java.text.DateFormat
 import java.util.Calendar
 import java.util.Date
 
+/** Image analysis and OCR report a moving batch boundary, not the size of the library. */
+internal fun WorkProgress.settingsFraction(library: EnrichmentCounts?): Float? {
+    if (!running) return null
+    if (stage == "embedding" || stage == "reading text") {
+        if (library == null || library.total == 0) return null
+        return library.indexed.toFloat() / library.total
+    }
+    return if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else null
+}
+
+private fun indexStageTitle(stage: String): String = when (stage) {
+    "idle" -> "Not running"
+    "indexing" -> "Preparing to index"
+    "embedding" -> "Analyzing images"
+    "reading text" -> "Reading text in images"
+    "preparing media" -> "Opening media"
+    "camera roll gate" -> "Checking the camera roll"
+    "meme layout check" -> "Checking image layouts"
+    "d1 meme check" -> "Checking text for memes"
+    "visual meme check" -> "Checking images for memes"
+    "local description" -> "Writing captions"
+    "local transcription" -> "Transcribing videos"
+    "visual embedding" -> "Preparing visual matches"
+    "caption embedding" -> "Making captions searchable"
+    "reviewing candidates" -> "Reviewing matches"
+    "retag" -> "Re-tagging the library"
+    else -> indexOutcomeTitle(stage)
+}
+
+private fun indexOutcomeTitle(stage: String): String = when (stage) {
+    "paused" -> "Work paused"
+    "cancelled" -> "Work stopped"
+    "failed" -> "Run failed"
+    "complete" -> "Last run finished"
+    else -> stage
+}
+
+@Composable
+internal fun IndexSession(
+    progress: WorkProgress,
+    coordinator: IndexCoordinator,
+    library: EnrichmentCounts?,
+    model: ModelProgress? = null,
+) {
+    val scope = rememberCoroutineScope()
+    val stage = progress.stage
+    val title = indexStageTitle(stage)
+    Text(
+        text = title,
+        style = MaterialTheme.typography.bodyMedium,
+        fontWeight = FontWeight.SemiBold,
+        color = if (progress.running) MemegetColors.Volt else MemegetColors.TextPrimary,
+        // Only the main card announces changes, not its copy beside the enrichment controls.
+        modifier = if (model != null) Modifier.semantics { liveRegion = LiveRegionMode.Polite } else Modifier,
+    )
+    if (model != null) ModelActivity(model)
+    if (progress.running) {
+        RunningIndexSession(progress, coordinator, library, title)
+    } else {
+        val reason = progress.error?.takeIf { it.isNotBlank() } ?: progress.detail
+        if (reason.isNotBlank()) {
+            val modelError = model?.error
+            Text(
+                text = if (!modelError.isNullOrBlank() && reason.startsWith(modelError)) {
+                    "Work that needs this model is still queued."
+                } else reason,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (stage == "complete") MemegetColors.TextSecondary else MemegetColors.Warning,
+            )
+        }
+        // Stop clears the coordinator's re-tag request. Keep the pending queue independently accessible.
+        if (reason.startsWith("Re-tagging")) {
+            OutlinedButton(
+                onClick = { scope.launch { coordinator.retag() } },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Resume re-tagging")
+            }
+        }
+        Button(
+            onClick = { coordinator.start(emptyList(), untilDone = true) },
+            modifier = Modifier.fillMaxWidth(),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MemegetColors.Volt,
+                contentColor = MemegetColors.Background,
+            ),
+        ) {
+            Text(
+                when {
+                    reason.startsWith("Re-tagging") -> "Run pending work"
+                    stage == "failed" -> "Retry pending work"
+                    stage == "paused" || stage == "cancelled" -> "Resume indexing"
+                    else -> "Run pending work"
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun RunningIndexSession(
+    progress: WorkProgress,
+    coordinator: IndexCoordinator,
+    library: EnrichmentCounts?,
+    title: String,
+) {
+    val stage = progress.stage
+    val fraction = progress.settingsFraction(library)
+    if (fraction != null) {
+        val libraryProgress = stage == "embedding" || stage == "reading text"
+        val unit = when (stage) {
+            "retag" -> "memes"
+            "local description" -> "captions"
+            "local transcription" -> "transcripts"
+            else -> "in this batch"
+        }
+        if (!libraryProgress) {
+            Text(
+                text = "${progress.done} of ${progress.total} $unit",
+                style = MaterialTheme.typography.bodySmall,
+                color = MemegetColors.TextSecondary,
+            )
+        }
+        LinearProgressIndicator(
+            progress = { fraction },
+            modifier = Modifier.fillMaxWidth().semantics {
+                contentDescription = if (libraryProgress) "Library indexed" else title
+            },
+            color = MemegetColors.Volt,
+            trackColor = MemegetColors.SurfaceVariant,
+        )
+    } else {
+        LinearProgressIndicator(
+            modifier = Modifier.fillMaxWidth().semantics { contentDescription = title },
+            color = MemegetColors.Volt,
+            trackColor = MemegetColors.SurfaceVariant,
+        )
+    }
+    if (progress.detail.isNotBlank() && stage != "retag") {
+        Text(progress.detail, style = MaterialTheme.typography.bodySmall, color = MemegetColors.TextSecondary)
+    }
+    OutlinedButton(onClick = { coordinator.cancel() }, modifier = Modifier.fillMaxWidth()) {
+        Text(if (stage == "retag") "Stop re-tagging" else "Stop indexing", color = MemegetColors.Danger)
+    }
+}
+
 @Composable
 internal fun EnrichmentSection(
     store: LibraryStore,
     files: LibraryFiles,
     coordinator: IndexCoordinator,
+    progress: WorkProgress,
+    enrichmentCounts: EnrichmentCounts,
+    visionEnabled: Boolean,
+    audioEnabled: Boolean,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val revision by store.revision.collectAsState()
-    val progress by coordinator.progress.collectAsState()
 
-    var enrichmentCounts by remember { mutableStateOf(EnrichmentCounts()) }
     var errorCounts by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
-    var visionEnabled by remember { mutableStateOf(false) }
-    var audioEnabled by remember { mutableStateOf(false) }
-    var showRedoTranscriptsDialog by remember { mutableStateOf(false) }
+    var showRedoTranscriptsDialog by rememberSaveable { mutableStateOf(false) }
     var generatingPosters by remember { mutableStateOf(false) }
 
     LaunchedEffect(revision) {
         withContext(Dispatchers.IO) {
-            enrichmentCounts = store.enrichmentCounts()
             errorCounts = store.errorCounts()
-            visionEnabled = store.setting("vision.enabled") == "1"
-            audioEnabled = store.setting("audio.enabled") == "1"
         }
     }
 
@@ -92,81 +244,25 @@ internal fun EnrichmentSection(
             color = MemegetColors.TextPrimary,
         )
 
-        if (progress.running) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "Working: ${progress.headline()}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MemegetColors.Volt,
-                )
-                OutlinedButton(
-                    onClick = { coordinator.cancel() },
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                ) {
-                    Text("Stop", color = MemegetColors.Danger)
-                }
-            }
-        } else if (progress.stage in setOf("paused", "failed", "cancelled")) {
-            // A tap that stops at once (low battery, a warm phone, a model that can't be fetched) says why.
-            val reason = progress.error ?: progress.detail
-            if (reason.isNotBlank()) {
-                Text(
-                    text = "Last run stopped: $reason",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MemegetColors.Warning,
-                )
-            }
+        val runningOrPaused = progress.running || progress.stage == "paused"
+        if (runningOrPaused || progress.stage == "failed" || progress.stage == "cancelled") {
+            IndexSession(progress, coordinator, enrichmentCounts)
         }
 
+        // The coordinator temporarily marks the in-flight caption or transcript failed for crash recovery.
         if (visionEnabled) {
             Text(
-                text = "Captions: ${enrichmentCounts.captionsWaiting} waiting · ${enrichmentCounts.captionsFailed} failed",
+                text = if (progress.running && progress.stage == "local description") {
+                    "Captions: ${enrichmentCounts.captionsDone} ready"
+                } else {
+                    "Captions: ${enrichmentCounts.captionsDone} ready · ${enrichmentCounts.captionsWaiting} waiting · ${enrichmentCounts.captionsFailed} failed"
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MemegetColors.TextSecondary,
             )
-            if (enrichmentCounts.captionsFailed > 0) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Button(
-                        onClick = { coordinator.start(emptyList(), untilDone = true) },
-                        enabled = enrichmentCounts.captionsWaiting > 0 && !progress.running,
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MemegetColors.Volt,
-                            contentColor = MemegetColors.Background,
-                        ),
-                    ) {
-                        Text(
-                            text = "Caption ${enrichmentCounts.captionsWaiting} memes now",
-                            fontSize = 13.sp,
-                        )
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            scope.launch {
-                                store.requeueFailedEnrichment("vision")
-                                coordinator.start(emptyList(), untilDone = true)
-                            }
-                        },
-                        enabled = !progress.running,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text(
-                            text = "Retry ${enrichmentCounts.captionsFailed} failed",
-                            fontSize = 13.sp,
-                        )
-                    }
-                }
-            } else {
+            if (enrichmentCounts.captionsWaiting > 0 && !progress.running) {
                 Button(
                     onClick = { coordinator.start(emptyList(), untilDone = true) },
-                    enabled = enrichmentCounts.captionsWaiting > 0 && !progress.running,
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MemegetColors.Volt,
@@ -174,6 +270,19 @@ internal fun EnrichmentSection(
                     ),
                 ) {
                     Text("Caption ${enrichmentCounts.captionsWaiting} memes now")
+                }
+            }
+            if (enrichmentCounts.captionsFailed > 0 && !progress.running) {
+                OutlinedButton(
+                    onClick = {
+                        scope.launch {
+                            store.requeueFailedEnrichment("vision")
+                            coordinator.start(emptyList(), untilDone = true)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Retry ${enrichmentCounts.captionsFailed} failed captions")
                 }
             }
         } else {
@@ -186,49 +295,17 @@ internal fun EnrichmentSection(
 
         if (audioEnabled) {
             Text(
-                text = "Transcripts: ${enrichmentCounts.transcriptsWaiting} waiting · ${enrichmentCounts.transcriptsFailed} failed",
+                text = if (progress.running && progress.stage == "local transcription") {
+                    "Transcripts: ${enrichmentCounts.transcriptsDone} ready"
+                } else {
+                    "Transcripts: ${enrichmentCounts.transcriptsDone} ready · ${enrichmentCounts.transcriptsWaiting} waiting · ${enrichmentCounts.transcriptsFailed} failed"
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MemegetColors.TextSecondary,
             )
-            if (enrichmentCounts.transcriptsFailed > 0) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Button(
-                        onClick = { coordinator.start(emptyList(), untilDone = true) },
-                        enabled = enrichmentCounts.transcriptsWaiting > 0 && !progress.running,
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MemegetColors.Volt,
-                            contentColor = MemegetColors.Background,
-                        ),
-                    ) {
-                        Text(
-                            text = "Transcribe ${enrichmentCounts.transcriptsWaiting} videos now",
-                            fontSize = 13.sp,
-                        )
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            scope.launch {
-                                store.requeueFailedEnrichment("audio")
-                                coordinator.start(emptyList(), untilDone = true)
-                            }
-                        },
-                        enabled = !progress.running,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text(
-                            text = "Retry ${enrichmentCounts.transcriptsFailed} failed",
-                            fontSize = 13.sp,
-                        )
-                    }
-                }
-            } else {
+            if (enrichmentCounts.transcriptsWaiting > 0 && !progress.running) {
                 Button(
                     onClick = { coordinator.start(emptyList(), untilDone = true) },
-                    enabled = enrichmentCounts.transcriptsWaiting > 0 && !progress.running,
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MemegetColors.Volt,
@@ -236,6 +313,19 @@ internal fun EnrichmentSection(
                     ),
                 ) {
                     Text("Transcribe ${enrichmentCounts.transcriptsWaiting} videos now")
+                }
+            }
+            if (enrichmentCounts.transcriptsFailed > 0 && !progress.running) {
+                OutlinedButton(
+                    onClick = {
+                        scope.launch {
+                            store.requeueFailedEnrichment("audio")
+                            coordinator.start(emptyList(), untilDone = true)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Retry ${enrichmentCounts.transcriptsFailed} failed transcripts")
                 }
             }
 
@@ -303,7 +393,7 @@ internal fun EnrichmentSection(
         if (errorCounts.isNotEmpty()) {
             val errString = errorCounts.entries.joinToString(" · ") { "${it.key} ${it.value}" }
             Text(
-                text = "Errors: $errString",
+                text = "Error history (includes past attempts): $errString",
                 style = MaterialTheme.typography.bodySmall,
                 color = MemegetColors.Danger,
             )
@@ -337,8 +427,8 @@ internal fun TaughtConceptsSection(
     val labelRevision by store.labelRevision.collectAsState()
     var exemplars by remember { mutableStateOf<List<Exemplar>>(emptyList()) }
     var tagCounts by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
-    var expanded by remember { mutableStateOf(false) }
-    var forgetLabelTarget by remember { mutableStateOf<String?>(null) }
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    var forgetLabelTarget by rememberSaveable { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(labelRevision) {
@@ -356,7 +446,9 @@ internal fun TaughtConceptsSection(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable { expanded = !expanded },
+                .clickable(role = Role.Button) { expanded = !expanded }
+                .heightIn(min = 48.dp)
+                .semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" },
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -368,6 +460,7 @@ internal fun TaughtConceptsSection(
             )
             Text(
                 text = if (expanded) "▴" else "▾",
+                modifier = Modifier.clearAndSetSemantics {},
                 color = MemegetColors.TextSecondary,
                 fontSize = 16.sp,
             )
@@ -437,11 +530,15 @@ internal fun TaughtConceptsSection(
 
                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                 TextButton(onClick = { onSearchTag(displayLabel) }) {
-                                    Text("View", style = MaterialTheme.typography.labelSmall)
+                                    Text(
+                                        "View", style = MaterialTheme.typography.labelSmall,
+                                        modifier = Modifier.clearAndSetSemantics { contentDescription = "View memes tagged $displayLabel" },
+                                    )
                                 }
                                 TextButton(onClick = { forgetLabelTarget = displayLabel }) {
                                     Text(
                                         text = "Forget",
+                                        modifier = Modifier.clearAndSetSemantics { contentDescription = "Forget tag $displayLabel" },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MemegetColors.Danger,
                                     )
@@ -479,7 +576,7 @@ internal fun TeachingPacksSection(
 ) {
     val labelRevision by store.labelRevision.collectAsState()
     var exemplars by remember { mutableStateOf<List<Exemplar>>(emptyList()) }
-    var forgetPackTarget by remember { mutableStateOf<String?>(null) }
+    var forgetPackTarget by rememberSaveable { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(labelRevision) {
@@ -525,6 +622,7 @@ internal fun TeachingPacksSection(
                     IconButton(onClick = { forgetPackTarget = pack }) {
                         Text(
                             text = "✕",
+                            modifier = Modifier.clearAndSetSemantics { contentDescription = "Remove pack $pack" },
                             color = MemegetColors.Danger,
                             fontSize = 16.sp,
                             fontWeight = FontWeight.Bold,
@@ -606,7 +704,12 @@ internal fun TeachingImportDialog(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.Center,
                     ) {
-                        CircularProgressIndicator(color = MemegetColors.Volt)
+                        CircularProgressIndicator(
+                            color = MemegetColors.Volt,
+                            modifier = Modifier.semantics {
+                                contentDescription = if (currentStep is TeachingImportStep.Peeking) "Reading teaching pack" else "Importing teaching pack"
+                            },
+                        )
                     }
                 },
                 containerColor = MemegetColors.Surface,
@@ -770,6 +873,7 @@ private val REGISTERED_MODELS = listOf(
     registered("Search: Text Embedding", ModelRegistry.S2_TEXT),
     registered("Search: Text Tokenizer", ModelRegistry.S2_TOKENIZER),
     registered("Visual Similarity", ModelRegistry.DINO_MODEL),
+    registered("Camera Roll Meme Check", ModelRegistry.D1_OMNI_DECISION_MODEL),
     registered("OCR: Text Detection", ModelRegistry.OCR_CRAFT),
     registered("OCR: Text Recognition", ModelRegistry.OCR_CRNN),
     registered("Audio Transcription", ModelRegistry.WHISPER_MODEL),
@@ -796,7 +900,55 @@ private sealed interface ModelFileState {
 private fun megabytes(bytes: Long): Long = (bytes + 524_288L) / (1024L * 1024L)
 
 @Composable
-internal fun ModelsSection(progress: ModelProgress) {
+private fun ModelActivity(progress: ModelProgress) {
+    if (!progress.loading && progress.error == null) return
+    val converting = progress.name == ModelRegistry.MINICPM_V47_PROJECTOR_F16.id
+    val feature = if (converting) "AI Captions Visual Projector" else {
+        REGISTERED_MODELS.firstOrNull { it.id == progress.name }?.feature ?: progress.name
+    }
+    if (progress.loading) {
+        val fraction = progress.fraction.coerceIn(0f, 1f)
+        val label = if (fraction == 0f || converting) "Preparing $feature" else "Downloading $feature"
+        Text(
+            text = if (fraction == 0f || converting) label else "$label · ${(fraction * 100).toInt()}%",
+            style = MaterialTheme.typography.bodySmall,
+            color = MemegetColors.Volt,
+        )
+        val bar = Modifier.fillMaxWidth().semantics { contentDescription = label }
+        if (fraction == 0f || converting) {
+            LinearProgressIndicator(modifier = bar, color = MemegetColors.Volt)
+        } else {
+            LinearProgressIndicator(progress = { fraction }, modifier = bar, color = MemegetColors.Volt)
+        }
+    } else {
+        Text(
+            text = "$feature isn’t ready. ${progress.error}",
+            style = MaterialTheme.typography.bodySmall,
+            color = MemegetColors.Warning,
+        )
+        Text(
+            text = "Check your connection and free space. Run pending work to retry indexing models, or use the affected feature again.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MemegetColors.TextSecondary,
+        )
+    }
+}
+
+private fun readModelFileState(modelsDir: File, info: RegisteredModelInfo): ModelFileState {
+    val finished = listOfNotNull(info.filename, info.sourceFilename)
+        .map { File(modelsDir, it) }
+        .firstOrNull { it.isFile && it.length() > 0 }
+    val part = File(modelsDir, "${info.sourceFilename ?: info.filename}.part")
+    return when {
+        finished != null -> ModelFileState.Present(finished.length())
+        part.isFile && part.length() > 0 && info.expectedBytes > 0 ->
+            ModelFileState.Partial(part.length().toFloat() / info.expectedBytes)
+        else -> ModelFileState.Absent
+    }
+}
+
+@Composable
+internal fun ModelsSection(progress: ModelProgress, primaryModel: String) {
     val context = LocalContext.current
     var states by remember { mutableStateOf<List<ModelFileState>>(emptyList()) }
 
@@ -804,18 +956,7 @@ internal fun ModelsSection(progress: ModelProgress) {
     LaunchedEffect(progress.name, progress.loading, progress.error) {
         states = withContext(Dispatchers.IO) {
             val modelsDir = File(context.filesDir, "memeget_models")
-            REGISTERED_MODELS.map { info ->
-                val finished = listOfNotNull(info.filename, info.sourceFilename)
-                    .map { File(modelsDir, it) }
-                    .firstOrNull { it.isFile && it.length() > 0 }
-                val part = File(modelsDir, "${info.sourceFilename ?: info.filename}.part")
-                when {
-                    finished != null -> ModelFileState.Present(finished.length())
-                    part.isFile && part.length() > 0 && info.expectedBytes > 0 ->
-                        ModelFileState.Partial(part.length().toFloat() / info.expectedBytes)
-                    else -> ModelFileState.Absent
-                }
-            }
+            REGISTERED_MODELS.map { info -> readModelFileState(modelsDir, info) }
         }
     }
 
@@ -827,38 +968,48 @@ internal fun ModelsSection(progress: ModelProgress) {
             color = MemegetColors.TextPrimary,
         )
         Text(
-            text = "Each model downloads the first time a feature needs it. A stopped download picks up where it left off.",
+            text = "Models download when needed. To resume a partial download, use that feature again or run pending work under Search index.",
             style = MaterialTheme.typography.bodySmall,
             color = MemegetColors.TextSecondary,
         )
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            REGISTERED_MODELS.zip(states).forEach { (info, state) ->
-                val live = progress.name == info.id
+            states.forEachIndexed { index, state ->
+                val info = REGISTERED_MODELS[index]
+                val converting = info.sourceFilename != null && progress.name == ModelRegistry.MINICPM_V47_PROJECTOR_F16.id
+                val live = progress.name == info.id || converting
                 val (status, color) = when {
-                    state is ModelFileState.Present -> "Downloaded (${megabytes(state.bytes)} MB)" to MemegetColors.Success
+                    live && progress.error != null -> "Could not prepare model" to MemegetColors.Danger
+                    live && progress.loading && (converting || progress.fraction == 0f) -> "Preparing…" to MemegetColors.Volt
                     live && progress.loading -> "Downloading ${(progress.fraction * 100).toInt()}%" to MemegetColors.Volt
-                    live && progress.error != null -> "Download failed" to MemegetColors.Danger
-                    state is ModelFileState.Partial -> "Paused at ${(state.fraction * 100).toInt()}%" to MemegetColors.TextSecondary
+                    state is ModelFileState.Present -> "Downloaded (${megabytes(state.bytes)} MB)" to MemegetColors.Success
+                    state is ModelFileState.Partial -> "Paused at ${(state.fraction.coerceIn(0f, 1f) * 100).toInt()}%" to MemegetColors.TextSecondary
                     else -> "Not downloaded yet (${megabytes(info.expectedBytes)} MB)" to MemegetColors.TextMuted
                 }
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
                         text = info.feature,
+                        modifier = Modifier.weight(1f),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MemegetColors.TextPrimary,
                     )
                     Text(
                         text = status,
+                        modifier = Modifier.weight(1f),
                         style = MaterialTheme.typography.labelSmall,
                         color = color,
                     )
                 }
             }
         }
+        Text(
+            text = "Primary model: $primaryModel",
+            style = MaterialTheme.typography.bodySmall,
+            color = MemegetColors.TextSecondary,
+        )
     }
 }
 
@@ -926,15 +1077,19 @@ internal fun AboutSection() {
             style = MaterialTheme.typography.bodyMedium,
             fontWeight = FontWeight.SemiBold,
             color = MemegetColors.Volt,
-            modifier = Modifier.clickable {
-                val intent = Intent(
-                    android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                    Uri.fromParts("package", context.packageName, null),
-                ).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(role = Role.Button) {
+                    val intent = Intent(
+                        android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", context.packageName, null),
+                    ).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(intent)
                 }
-                context.startActivity(intent)
-            },
+                .heightIn(min = 48.dp)
+                .padding(vertical = 12.dp),
         )
         Text(
             text = "Memeget Native ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",

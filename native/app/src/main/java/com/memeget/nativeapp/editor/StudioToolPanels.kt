@@ -22,18 +22,26 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import com.memeget.nativeapp.ui.MemegetIcons
 import androidx.compose.material3.AlertDialog
@@ -53,6 +61,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -63,8 +72,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -72,6 +88,7 @@ import androidx.compose.ui.unit.sp
 import com.memeget.nativeapp.InferenceEngine
 import com.memeget.nativeapp.TextRegion
 import expo.modules.memegetbg.SubjectCutoutResult
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -144,24 +161,37 @@ internal fun TextInspectorPanel(
     onAddTextLayer: () -> Unit,
     onDuplicateLayer: () -> Unit,
     onDeleteLayer: () -> Unit,
+    canAddLayer: Boolean,
     modifier: Modifier = Modifier
 ) {
+    var focusNewLayer by remember { mutableStateOf(false) }
     if (selectedLayer == null) {
         Column(
             modifier = modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(16.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text("No text layer selected", color = Color(0xFF8B949E), fontSize = 14.sp)
+            Text(
+                if (canAddLayer) "Tap a caption to edit it, or add one." else "Layer limit reached. Delete a layer to add text.",
+                color = Color(0xFF8B949E),
+                fontSize = 14.sp
+            )
             Spacer(modifier = Modifier.height(12.dp))
             Button(
-                onClick = onAddTextLayer,
+                onClick = {
+                    focusNewLayer = true
+                    onAddTextLayer()
+                },
+                enabled = canAddLayer,
+                modifier = Modifier.heightIn(min = 48.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD8FF4A))
             ) {
-                Icon(MemegetIcons.Add, contentDescription = null, tint = Color.Black)
+                val tint = if (canAddLayer) Color.Black else Color(0xFF8B949E)
+                Icon(MemegetIcons.Add, contentDescription = null, tint = tint)
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("Add Text Layer", color = Color.Black, fontWeight = FontWeight.Bold)
+                Text("Add Text Layer", color = tint, fontWeight = FontWeight.Bold)
             }
         }
         return
@@ -204,18 +234,12 @@ internal fun TextInspectorPanel(
 
         Spacer(modifier = Modifier.height(12.dp))
 
-        // Text Input Field
-        OutlinedTextField(
+        CaptionInput(
             value = selectedLayer.text,
             onValueChange = { onUpdateLayer(selectedLayer.copy(text = it)) },
-            label = { Text("Meme Text") },
-            modifier = Modifier.fillMaxWidth(),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedTextColor = Color.White,
-                unfocusedTextColor = Color.White,
-                focusedBorderColor = Color(0xFFD8FF4A),
-                unfocusedBorderColor = Color(0xFF30363D)
-            )
+            layerId = selectedLayer.id,
+            focusNewLayer = focusNewLayer,
+            onFocusHandled = { focusNewLayer = false }
         )
 
         Spacer(modifier = Modifier.height(12.dp))
@@ -409,13 +433,17 @@ internal fun TextInspectorPanel(
         Spacer(modifier = Modifier.height(16.dp))
 
         // Actions: Duplicate, Delete
+        if (!canAddLayer) {
+            Text("Layer limit reached. Delete a layer to duplicate this caption.", color = Color(0xFF8B949E), fontSize = 12.sp)
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             OutlinedButton(
                 onClick = onDuplicateLayer,
-                modifier = Modifier.weight(1f),
+                enabled = canAddLayer,
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White)
             ) {
                 Icon(MemegetIcons.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -434,6 +462,74 @@ internal fun TextInspectorPanel(
             }
         }
     }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CaptionInput(
+    value: String,
+    onValueChange: (String) -> Unit,
+    layerId: String,
+    focusNewLayer: Boolean,
+    onFocusHandled: () -> Unit
+) {
+    val focusManager = LocalFocusManager.current
+    val requester = remember { FocusRequester() }
+    val inputArea = remember { BringIntoViewRequester() }
+    var focused by remember { mutableStateOf(false) }
+    var input by remember(layerId) {
+        val selection = if (focusNewLayer) TextRange(0, value.length) else TextRange(value.length)
+        mutableStateOf(TextFieldValue(value, selection))
+    }
+    // History owns the text. Keep IME composition and cursor changes local, never as undo steps.
+    val displayed = if (input.text == value) input else TextFieldValue(value, input.selection)
+    if (displayed !== input) SideEffect { input = displayed }
+
+    LaunchedEffect(layerId) {
+        if (focusNewLayer) {
+            requester.requestFocus()
+            onFocusHandled()
+        }
+    }
+    val keyboardOpen = WindowInsets.isImeVisible
+    LaunchedEffect(focused, keyboardOpen, layerId) {
+        if (focused && keyboardOpen) {
+            delay(300)
+            inputArea.bringIntoView()
+        }
+    }
+
+    OutlinedTextField(
+        value = displayed,
+        onValueChange = {
+            val textChanged = it.text != input.text
+            input = it
+            if (textChanged) onValueChange(it.text)
+        },
+        label = { Text("Meme Text") },
+        modifier = Modifier
+            .fillMaxWidth()
+            .focusRequester(requester)
+            .onFocusChanged { focused = it.isFocused }
+            .bringIntoViewRequester(inputArea),
+        maxLines = if (keyboardOpen) 2 else 3,
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+        keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
+        trailingIcon = {
+            // Some multiline keyboards keep Enter for line breaks rather than displaying Done.
+            if (focused) {
+                IconButton(onClick = { focusManager.clearFocus() }, modifier = Modifier.size(48.dp)) {
+                    Icon(MemegetIcons.KeyboardArrowDown, contentDescription = "Finish editing caption", tint = Color.White)
+                }
+            }
+        },
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedTextColor = Color.White,
+            unfocusedTextColor = Color.White,
+            focusedBorderColor = Color(0xFFD8FF4A),
+            unfocusedBorderColor = Color(0xFF30363D)
+        )
+    )
 }
 
 @Composable
@@ -553,6 +649,8 @@ internal fun TransformInspectorPanel(
 internal fun DrawToolPanel(
     settings: DrawSettings,
     opacity: Float,
+    strokeCount: Int,
+    drawingInProgress: Boolean,
     onChangeSettings: (DrawSettings) -> Unit,
     onChangeOpacity: (Float) -> Unit,
     onUndoLast: () -> Unit,
@@ -689,20 +787,30 @@ internal fun DrawToolPanel(
 
         Spacer(modifier = Modifier.height(12.dp))
 
+        val canRemove = strokeCount > 0 && !drawingInProgress
+        if (!canRemove) {
+            Text(
+                if (drawingInProgress) "Finish the stroke first." else "No strokes yet. Draw on the canvas to start.",
+                color = Color(0xFF8B949E),
+                fontSize = 12.sp
+            )
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             OutlinedButton(
                 onClick = onUndoLast,
-                modifier = Modifier.weight(1f),
+                enabled = canRemove,
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White)
             ) {
                 Text("Undo Stroke")
             }
             OutlinedButton(
                 onClick = onClearAll,
-                modifier = Modifier.weight(1f),
+                enabled = canRemove,
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFFF5252))
             ) {
                 Text("Clear All")

@@ -100,6 +100,7 @@ internal data class UbitMediaInfo(
     val imageFallbackMime: String? = null,
     val preferredFileStem: String? = null,
     val sessionCookies: Map<String, Map<String, String>> = emptyMap(),
+    val moreItems: List<UbitMediaInfo> = emptyList(),
 )
 
 internal data class UbitSelectedStreams(
